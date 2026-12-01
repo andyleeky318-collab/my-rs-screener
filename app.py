@@ -22906,11 +22906,33 @@ def _ftd_file_status(res):
     return "na"
 
 
+def _ftd_fill_last_bar(df, ticker):
+    """Yahoo's daily history sometimes leaves the latest bar's prices empty (NaN)
+    for hours after the close, which would drop that day from the scan. Fill it
+    from the quote, which has the official regular-session values, but only when
+    the quote is for that same date."""
+    if df.empty or not df.iloc[-1][["Open", "High", "Low", "Close"]].isna().any():
+        return df
+    try:
+        q = yf.Ticker(ticker).info
+        q_date = pd.Timestamp(q["regularMarketTime"], unit="s", tz="UTC").tz_convert("America/New_York").date()
+        if q_date != pd.Timestamp(df.index[-1]).date():
+            return df
+        df = df.copy()
+        df.loc[df.index[-1], ["Open", "High", "Low", "Close", "Volume"]] = [
+            q["regularMarketOpen"], q["regularMarketDayHigh"], q["regularMarketDayLow"],
+            q["regularMarketPrice"], q["regularMarketVolume"],
+        ]
+    except Exception:
+        pass                                 # soft-fail: the empty bar is dropped as before
+    return df
+
+
 @st.cache_data(ttl=3600)
 def compute_follow_through_day(ticker):
     df = yf.download(ticker, period="2y", interval="1d", progress=False, auto_adjust=True)
     df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
-    df = df[["Open", "High", "Low", "Close", "Volume"]].dropna()
+    df = _ftd_fill_last_bar(df[["Open", "High", "Low", "Close", "Volume"]], ticker).dropna()
     df = df[df["Volume"] > 0]
     if len(df) < FTD_PEAK_LOOKBACK + 5:
         return None
