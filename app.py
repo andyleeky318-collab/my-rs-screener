@@ -22818,6 +22818,8 @@ except Exception as _conf_e:
 # ==============================================================================
 FTD_TICKERS = ["SPY", "QQQ", "SMH", "IWM"]
 FTD_MIN_GAIN_PCT = 1.2       # "strong gain" (article gives no number; 1.2% is IBD's usual floor)
+# Per-ticker overrides of FTD_MIN_GAIN_PCT; tickers not listed use the default.
+FTD_MIN_GAIN_PCT_BY_TICKER = {"SPY": 1.0, "QQQ": 1.1}
 FTD_MIN_DAY = 4              # earliest rally-attempt day that can be an FTD
 FTD_CORRECTION_PCT = 10.0    # drawdown from the peak that counts as a correction
 FTD_PEAK_LOOKBACK = 252      # ~1 year of sessions for the peak
@@ -22826,7 +22828,11 @@ FTD_MIN_INDEXES = 1          # IBD: one major index's FTD (S&P or Nasdaq) is eno
 FTD_HISTORY_PUBLIC_FILEPATH = "ftd_history.txt"
 
 
-def _ftd_scan(df):
+def _ftd_min_gain(ticker):
+    return FTD_MIN_GAIN_PCT_BY_TICKER.get(ticker, FTD_MIN_GAIN_PCT)
+
+
+def _ftd_scan(df, min_gain_pct=FTD_MIN_GAIN_PCT):
     """Run the IBD follow-through-day state machine over a daily OHLCV frame.
     Returns dict: ftd_dates (list of 'YYYY-MM-DD'), today_ftd (bool),
     state ('uptrend' / 'correction'), rally_day (int, 0 = no attempt yet)."""
@@ -22867,7 +22873,7 @@ def _ftd_scan(df):
             continue
         rally_day += 1
         gain_pct = (close[i] / close[i - 1] - 1) * 100
-        if rally_day >= FTD_MIN_DAY and gain_pct >= FTD_MIN_GAIN_PCT and vol[i] > vol[i - 1]:
+        if rally_day >= FTD_MIN_DAY and gain_pct >= min_gain_pct and vol[i] > vol[i - 1]:
             ftd_dates.append(dates[i])
             state, rally_day, last_ftd_i = "uptrend", 0, i
 
@@ -22902,7 +22908,7 @@ def compute_follow_through_day(ticker):
     df = df[df["Volume"] > 0]
     if len(df) < FTD_PEAK_LOOKBACK + 5:
         return None
-    return _ftd_scan(df)
+    return _ftd_scan(df, _ftd_min_gain(ticker))
 
 
 def _ftd_box_html(ticker, res):
@@ -23027,7 +23033,9 @@ st.markdown("---")
 st.markdown(
     "#### 📈 Follow-Through Day (IBD) "
     "<span style='font-size:12px;font-weight:normal;color:#888;'>"
-    f"(rally day {FTD_MIN_DAY}+, up ≥{FTD_MIN_GAIN_PCT:g}% on higher volume, "
+    f"(rally day {FTD_MIN_DAY}+, up ≥"
+    + " / ".join(f"{_ftd_min_gain(t):g}% {t}" for t in FTD_TICKERS)
+    + " on higher volume, "
     f"only while in correction: ≥{FTD_CORRECTION_PCT:g}% off {FTD_PEAK_LOOKBACK}-day high)</span>",
     unsafe_allow_html=True,
 )
