@@ -24094,3 +24094,309 @@ try:
             }).iloc[::-1], use_container_width=True, hide_index=True)
 except Exception as _lh_e:
     st.warning(f"Leveraged ETF Heat Gauge unavailable right now: {_lh_e}")
+
+
+
+# ==============================================================================
+# GAP TRACKER (bottom of page) — do stocks that gap up keep the gain?
+# Universe = KNOWN_STOCKS (ticker_dfs_shared) + every INDUSTRIES ticker from
+# download_industry_ohlc (both are cache hits of downloads made above, nothing
+# new is fetched). Leveraged ETFs and index symbols are left out.
+# A gapper = open >= GAP_MIN_PCT above the prior close, prior close >= $5 and
+# 20-day avg $ volume (before the gap) >= GAP_MIN_DOLLAR_VOL.
+# Hold D+k = close k sessions later is above the gap-day close (only gappers
+# with k finished sessions count). Gap filled = low traded back to the prior
+# close on the gap day or any of the next 5 sessions.
+# Additive only: own functions, everything wrapped so it can't break the page.
+# ==============================================================================
+GAP_MIN_PCT = 4.0
+GAP_MIN_PRICE = 5.0
+GAP_MIN_DOLLAR_VOL = 5e6
+GAP_HORIZONS = (1, 3, 5, 10)
+GAP_KEY_HORIZON = 3
+GAP_FILL_DAYS = 5
+GAP_WINDOWS = (10, 20, 60)
+
+
+def _gap_collect_panels():
+    """Open/High/Low/Close/Volume panels (dates x tickers) from data already downloaded above."""
+    skip = set(LEVERAGED_ETF_MAP) if "LEVERAGED_ETF_MAP" in globals() else set()
+    cols = {f: {} for f in ("Open", "High", "Low", "Close", "Volume")}
+
+    def add(t, getter):
+        t = str(t).strip().upper()
+        if not t or t.startswith("^") or t in skip or t in cols["Close"]:
+            return
+        try:
+            parts = {f: pd.to_numeric(getter(f), errors="coerce") for f in cols}
+        except Exception:
+            return
+        if parts["Close"].notna().sum() < 30:
+            return
+        for f, s in parts.items():
+            cols[f][t] = s
+
+    for t, df in (ticker_dfs_shared or {}).items():
+        if isinstance(df, pd.DataFrame) and all(c in df.columns for c in cols):
+            add(t, lambda f, df=df: df[f])
+    for _ind, tickers in INDUSTRIES.items():
+        try:
+            data = download_industry_ohlc(tuple(tickers))   # cache hit
+        except Exception:
+            continue
+        if data is None or not len(data):
+            continue
+        for t in tickers:
+            try:
+                if isinstance(data.columns, pd.MultiIndex):
+                    if t not in data["Close"].columns:
+                        continue
+                    add(t, lambda f, t=t: data[f][t])
+                elif len(tickers) == 1:
+                    add(t, lambda f: data[f])
+            except Exception:
+                continue
+
+    panels = {}
+    for f, d in cols.items():
+        p = pd.DataFrame(d)
+        idx = pd.to_datetime(p.index)
+        if getattr(idx, "tz", None) is not None:
+            idx = idx.tz_localize(None)
+        p.index = idx
+        p = p[~p.index.duplicated(keep="last")].sort_index()
+        panels[f] = p
+    return panels
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def compute_gap_events(_panels, cache_key):
+    """One row per gapper with forward results. cache_key = (tickers, last date)."""
+    C, O, L, V = (_panels[f] for f in ("Close", "Open", "Low", "Volume"))
+    # Keep sessions where most of the universe traded (drops odd partial rows).
+    counts = C.notna().sum(axis=1)
+    keep = counts >= 0.5 * counts.max()
+    C, O, L, V = (p.loc[keep] for p in (C, O, L, V))
+
+    prev_c = C.shift(1)
+    gap = O / prev_c - 1
+    avg_dv = (C * V).rolling(20, min_periods=15).mean().shift(1)
+    is_gap = (gap * 100 >= GAP_MIN_PCT) & (prev_c >= GAP_MIN_PRICE) & (avg_dv >= GAP_MIN_DOLLAR_VOL)
+
+    out = {
+        "gap_pct": gap * 100,
+        "day0_pct": (C / prev_c - 1) * 100,
+        "prev_close": prev_c,
+        "gap_close": C,
+    }
+    for k in GAP_HORIZONS:
+        out[f"fwd{k}"] = (C.shift(-k) / C - 1) * 100
+    # Lowest low from the gap day through D+GAP_FILL_DAYS (NaN until all those sessions exist).
+    out["min_low_fill"] = L[::-1].rolling(GAP_FILL_DAYS + 1, min_periods=GAP_FILL_DAYS + 1).min()[::-1]
+    # For the tracker: lowest low from the gap day through today.
+    out["min_low_since"] = L[::-1].cummin()[::-1]
+    last_close = C.ffill().iloc[-1]
+
+    rows, cols = np.nonzero(is_gap.fillna(False).to_numpy(dtype=bool))
+    if len(rows) == 0:
+        return pd.DataFrame(), list(C.index)
+    ev = pd.DataFrame({"Date": C.index[rows], "Ticker": C.columns[cols]})
+    for name, frame in out.items():
+        ev[name] = frame.to_numpy(dtype=float)[rows, cols]
+    ev["last_close"] = ev["Ticker"].map(last_close)
+    ev["filled5"] = (ev["min_low_fill"] <= ev["prev_close"]).astype(float).where(ev["min_low_fill"].notna())
+    pos = {d: i for i, d in enumerate(C.index)}
+    ev["sessions_since"] = len(C.index) - 1 - ev["Date"].map(pos)
+    return ev, list(C.index)
+
+
+def _gap_window_stats(ev, sessions, n):
+    """Stats for gappers whose gap day is within the last n sessions."""
+    days = sessions[-n:]
+    prev_days = sessions[-2 * n:-n]
+    cur = ev[ev["Date"].isin(days)]
+    prev = ev[ev["Date"].isin(prev_days)]
+    k = GAP_KEY_HORIZON
+
+    def hold(df, h):
+        m = df[f"fwd{h}"].dropna()
+        return (100 * (m > 0).mean() if len(m) else None), len(m)
+
+    stats = {"n_days": n, "n_gappers": len(cur), "holds": {}, "prev_hold": hold(prev, k)[0]}
+    for h in GAP_HORIZONS:
+        stats["holds"][h] = hold(cur, h)
+    m = cur[f"fwd{k}"].dropna()
+    stats["avg_move"] = m.mean() if len(m) else None
+    f = cur["filled5"].dropna()
+    stats["fill_pct"] = 100 * f.mean() if len(f) else None
+    stats["fill_n"] = len(f)
+    # Per gap day D+k hold rate (finished gappers only), for the sparkline.
+    spark = []
+    for d in days:
+        dm = cur.loc[cur["Date"] == d, f"fwd{k}"].dropna()
+        spark.append(100 * (dm > 0).mean() if len(dm) else None)
+    stats["spark"] = spark
+    return stats
+
+
+def _gap_color(pct):
+    if pct is None:
+        return "#8a8f98"
+    return "#3dd56d" if pct >= 55 else ("#efb03a" if pct >= 40 else "#f2899a")
+
+
+def _gap_spark_svg(vals, color):
+    w, h, pad = 600, 90, 8
+    pts = [(i, v) for i, v in enumerate(vals) if v is not None]
+    n = max(len(vals) - 1, 1)
+
+    def x(i):
+        return pad + i / n * (w - 2 * pad)
+
+    def y(v):
+        return pad + (100 - v) / 100 * (h - 2 * pad)
+
+    line = " ".join(f"{x(i):.1f},{y(v):.1f}" for i, v in pts)
+    poly = (f"<polyline points='{line}' fill='none' stroke='#efb03a' stroke-width='2.5' "
+            f"vector-effect='non-scaling-stroke' stroke-linejoin='round'/>") if len(pts) > 1 else ""
+    dot = "".join(f"<circle cx='{x(i):.1f}' cy='{y(v):.1f}' r='3.5' fill='{color}'/>" for i, v in pts[-1:])
+    return (
+        f"<svg viewBox='0 0 {w} {h}' preserveAspectRatio='none' style='width:100%;height:90px;display:block'>"
+        f"<line x1='{pad}' x2='{w - pad}' y1='{y(50):.1f}' y2='{y(50):.1f}' stroke='#4a4f58' "
+        f"stroke-dasharray='6 6' vector-effect='non-scaling-stroke'/>{poly}{dot}</svg>"
+    )
+
+
+def _gap_cohort_html(s):
+    k = GAP_KEY_HORIZON
+    key_pct, key_n = s["holds"][k]
+    if key_n < 5:
+        verdict, vcolor = "Too early", "#8a8f98"
+    else:
+        vcolor = _gap_color(key_pct)
+        verdict = "Strong" if key_pct >= 55 else ("Mixed" if key_pct >= 40 else "Weak")
+    prev_txt = (f"{s['prev_hold']:.0f}% in the {s['n_days']} days before"
+                if s["prev_hold"] is not None else "no data for the days before")
+    key_txt = f"{key_pct:.0f}%" if key_pct is not None else "--"
+    card = "background:#13161b;border:1px solid #2a2f36;border-radius:14px;padding:14px 16px;"
+    small = "font-size:12px;color:#8a8f98;"
+    big = "font-size:26px;font-weight:800;"
+    tiles = ""
+    for h in GAP_HORIZONS:
+        p, n_ = s["holds"][h]
+        val = "--" if p is None else f"{p:.0f}%"
+        tiles += (f"<div style='{card}'><div style='{small}'>Hold D+{h}</div>"
+                  f"<div style='{big}color:{_gap_color(p)}'>{val}</div>"
+                  f"<div style='{small}'>{n_} gappers</div></div>")
+    am = s["avg_move"]
+    am_color = "#8a8f98" if am is None else ("#3dd56d" if am > 0 else "#f2899a")
+    am_txt = "--" if am is None else f"{am:+.1f}%"
+    fp = s["fill_pct"]
+    fp_color = "#8a8f98" if fp is None else ("#f2899a" if fp >= 60 else ("#efb03a" if fp >= 40 else "#3dd56d"))
+    fp_txt = "--" if fp is None else f"{fp:.0f}%"
+    return f"""
+<div style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:#e6e6e6">
+  <div style="{card}margin-bottom:10px">
+    <div style="font-size:34px;font-weight:800;color:{vcolor}">{verdict}</div>
+    <div style="{small}line-height:1.6;margin:4px 0 8px">
+      <b style="color:#cfd3da">{key_txt}</b> of {key_n} gappers closed above their gap-day close {k} sessions later
+      &bull; last {s['n_days']} gap days, {s['n_gappers']} gappers &bull; {prev_txt}
+    </div>
+    {_gap_spark_svg(s['spark'], vcolor)}
+    <div style="{small}font-size:11px">D+{k} hold rate by gap day (dashed = 50%); recent days fill in as they finish</div>
+  </div>
+  <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:8px">{tiles}</div>
+  <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
+    <div style="{card}"><div style="{small}">Avg move at D+{k}</div>
+      <div style="{big}color:{am_color}">{am_txt}</div>
+      <div style="{small}">from the gap-day close</div></div>
+    <div style="{card}"><div style="{small}">Gap filled by D+{GAP_FILL_DAYS}</div>
+      <div style="{big}color:{fp_color}">{fp_txt}</div>
+      <div style="{small}">traded back to prior close ({s['fill_n']} gappers)</div></div>
+  </div>
+</div>"""
+
+
+def _gap_tracker_df(ev, sessions, n):
+    cur = ev[ev["Date"].isin(sessions[-n:])].copy()
+    if cur.empty:
+        return cur
+    since = (cur["last_close"] / cur["gap_close"] - 1) * 100
+    filled = cur["min_low_since"] <= cur["prev_close"]
+    status = np.where(filled, "Filled", np.where(since > 0, "Holding", "Below gap close"))
+    out = pd.DataFrame({
+        "Ticker": cur["Ticker"],
+        "Gap date": pd.to_datetime(cur["Date"]).dt.date,
+        "Gap %": cur["gap_pct"].round(1),
+        "Gap-day chg %": cur["day0_pct"].round(1),
+        "Since gap close %": since.round(1),
+        "Sessions": cur["sessions_since"].astype(int),
+        "Status": status,
+    })
+    return out.sort_values(["Gap date", "Gap %"], ascending=[False, False])
+
+
+def _gap_status_style(v):
+    return {"Holding": "color:#3dd56d", "Filled": "color:#f2899a",
+            "Below gap close": "color:#efb03a"}.get(v, "")
+
+
+def _gap_sign_style(v):
+    if pd.isna(v):
+        return ""
+    return "color:#3dd56d" if v > 0 else ("color:#f2899a" if v < 0 else "")
+
+
+st.markdown("---")
+st.markdown(
+    "#### 🕳️ Gap Tracker "
+    "<span style='font-size:12px;font-weight:normal;color:#888;'>"
+    f"(market follow-through · stocks opening ≥{GAP_MIN_PCT:.0f}% above the prior close, "
+    f"price ≥${GAP_MIN_PRICE:.0f}, 20-day avg $ vol ≥${GAP_MIN_DOLLAR_VOL / 1e6:.0f}M · "
+    "KNOWN_STOCKS + all industry tickers)</span>",
+    unsafe_allow_html=True,
+)
+try:
+    _gt_panels = timed("gap_collect_panels", _gap_collect_panels)
+    _gt_close = _gt_panels["Close"]
+    if _gt_close.empty:
+        st.info("Gap Tracker: no price data available.")
+    else:
+        _gt_key = (tuple(sorted(_gt_close.columns)), str(_gt_close.index[-1]))
+        _gt_ev, _gt_sessions = timed("compute_gap_events", compute_gap_events, _gt_panels, _gt_key)
+        if _gt_ev.empty:
+            st.info("Gap Tracker: no gappers found in the downloaded history.")
+        else:
+            _gt_tab_c, _gt_tab_t = st.tabs(["Cohorts", "Tracker"])
+            with _gt_tab_c:
+                for _gt_tab, _gt_n in zip(st.tabs([f"{n} days" for n in GAP_WINDOWS]), GAP_WINDOWS):
+                    with _gt_tab:
+                        st.markdown(_gap_cohort_html(_gap_window_stats(_gt_ev, _gt_sessions, _gt_n)),
+                                    unsafe_allow_html=True)
+            with _gt_tab_t:
+                for _gt_tab, _gt_n in zip(st.tabs([f"{n} days" for n in GAP_WINDOWS]), GAP_WINDOWS):
+                    with _gt_tab:
+                        _gt_df = _gap_tracker_df(_gt_ev, _gt_sessions, _gt_n)
+                        if _gt_df.empty:
+                            st.info("No gappers in this window.")
+                            continue
+                        _gt_counts = _gt_df["Status"].value_counts()
+                        st.caption(" · ".join(f"{s}: {_gt_counts.get(s, 0)}"
+                                              for s in ("Holding", "Below gap close", "Filled")))
+                        st.dataframe(
+                            _gt_df.style
+                                .map(_gap_status_style, subset=["Status"])
+                                .map(_gap_sign_style, subset=["Since gap close %", "Gap-day chg %"])
+                                .format({"Gap %": "{:.1f}", "Gap-day chg %": "{:+.1f}",
+                                         "Since gap close %": "{:+.1f}"}),
+                            use_container_width=True, hide_index=True, height=420,
+                        )
+            st.caption(
+                f"Universe: {_gt_close.shape[1]} tickers · last session {pd.Timestamp(_gt_sessions[-1]).date()} · "
+                f"Hold D+k = close k sessions after the gap is above the gap-day close; only gappers with "
+                f"k finished sessions count. Gap filled = low reached the prior close on the gap day or "
+                f"within the next {GAP_FILL_DAYS} sessions. Tracker status: Filled = low reached the prior "
+                f"close any time since the gap."
+            )
+except Exception as _gt_e:
+    st.warning(f"Gap Tracker unavailable right now: {_gt_e}")
