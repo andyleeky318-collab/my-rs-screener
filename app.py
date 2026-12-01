@@ -10196,6 +10196,566 @@ if not value_trap_hist.empty:
     )
 
 # ==============================================================================
+# FIRST PULLBACK AFTER NEW HIGH — read-only; reuses ticker_dfs_shared.
+# Logic (per ticker, on its latest bar):
+#   1. Breakout: first bar of the most recent new-high streak where Close exceeds
+#      the highest High of the prior 260 bars, and that bar is within the last
+#      FPB_LOOKBACK bars. Pivot = that prior 260-bar high (the breakout level).
+#   2. Pullback: latest bar's Low comes back to the pivot area (Low <= pivot*(1+tol)).
+#   3. "First": no bar between the breakout and today has already touched the
+#      pivot area, and no close since the breakout fell below pivot*(1-tol)
+#      (the breakout must still be holding).
+# Soft-fail; never affects other sections.
+# ==============================================================================
+FPB_LOOKBACK = 20
+FPB_52W_BARS = 260
+FPB_PIVOT_TOL = 0.03
+
+
+def _compute_first_pullback_after_high(ticker_dfs, tickers, lookback=FPB_LOOKBACK,
+                                       bars_52w=FPB_52W_BARS, tol=FPB_PIVOT_TOL):
+    hits = []
+    for t in tickers:
+        df = ticker_dfs.get(t) if isinstance(ticker_dfs, dict) else None
+        if df is None or not all(c in df for c in ("High", "Low", "Close")):
+            continue
+        if not liq_ok(df):  # price $20..$3000, 50d avg $vol >= $20M
+            continue
+        d = df[["High", "Low", "Close"]].dropna()
+        n = len(d)
+        if n < bars_52w + lookback + 1:
+            continue
+        hi = d["High"].values
+        lo = d["Low"].values
+        cl = d["Close"].values
+
+        def _is_nh(i):
+            return i >= bars_52w and cl[i] > hi[i - bars_52w:i].max()
+
+        bo = None
+        for i in range(n - 1 - lookback, n - 1):  # breakout can't be today
+            if _is_nh(i):
+                bo = i
+                break
+        if bo is None:
+            continue
+        while bo > bars_52w and _is_nh(bo - 1):  # walk back to start of streak
+            bo -= 1
+        if n - 1 - bo > lookback:
+            continue
+        pivot = float(hi[bo - bars_52w:bo].max())
+        upper = pivot * (1 + tol)
+        lower = pivot * (1 - tol)
+        post_lo = lo[bo + 1:]
+        post_cl = cl[bo + 1:]
+        if len(post_lo) == 0:
+            continue
+        if (post_cl < lower).any():          # breakout failed
+            continue
+        if (post_lo[:-1] <= upper).any():    # pivot already retested earlier
+            continue
+        if post_lo[-1] <= upper:             # today is the first pullback to pivot
+            hits.append(t)
+    return sorted(hits)
+
+
+st.markdown("---")
+try:
+    _fpb_hits = _compute_first_pullback_after_high(
+        ticker_dfs_shared, sorted(set(KNOWN_STOCKS))
+    )
+    st.markdown(
+        f"<h3 style='margin-bottom:0;'>First Pullback After New High <span style='color:{'#FF6B6B' if len(_fpb_hits) == 0 else 'inherit'}; font-weight:bold;'>({len(_fpb_hits)})</span> "
+        "<span style='font-size:12px;font-weight:normal;color:#888;'>if market permitted "
+        f"(New 52-week high breakout within last {FPB_LOOKBACK} bars; today is the first "
+        f"pullback to the breakout pivot area (±{FPB_PIVOT_TOL * 100:.0f}%) with the breakout still holding.)</span></h3>",
+        unsafe_allow_html=True,
+    )
+    if _fpb_hits:
+        st.markdown(
+            "".join(setup_badge(_t) for _t in _fpb_hits),
+            unsafe_allow_html=True,
+        )
+    else:
+        #st.write("None")
+        st.info("None")
+except Exception as _fpb_e:
+    st.warning(f"First Pullback After New High unavailable right now: {_fpb_e}")
+
+
+# ==============================================================================
+# 21EMA / 50MA CONFLUENCE PULLBACK — KNOWN_STOCKS that already qualify for the
+# 21ema_cloud setup (the normal 21ema pullback, cloud21ema_all), PLUS one more
+# condition: the 21 EMA sits near the 50 SMA so the two act as one support
+# zone (confluence). "Near" = |EMA21 - SMA50| <= CONFLUENCE_MAX_ATR x ATR(14),
+# using the same EMA21 (close), SMA50 (close) and ATR(14) definitions as the
+# 21ema_cloud / buyable logic. Read-only: no other section's lists change.
+# ==============================================================================
+CONFLUENCE_MAX_ATR = 1.0
+
+
+def _compute_ema21_ma50_confluence(ticker_dfs, tickers, max_atr):
+    """Return [(ticker, gap_in_ATR)] where the 21 EMA is within max_atr x
+    ATR(14) of the 50 SMA on the latest bar, tightest confluence first."""
+    hits = []
+    for t in tickers:
+        df = ticker_dfs.get(t)
+        if df is None or len(df) < 50 or not {"High", "Low", "Close"} <= set(df.columns):
+            continue
+        if not liq_ok(df):  # price $20..$3000, 50d avg $vol >= $20M
+            continue
+        close, high, low = df["Close"], df["High"], df["Low"]
+        ema21 = close.ewm(span=21, adjust=False).mean().iloc[-1]
+        sma50 = close.rolling(50).mean().iloc[-1]
+        tr = pd.concat([
+            high - low,
+            (high - close.shift(1)).abs(),
+            (low - close.shift(1)).abs()
+        ], axis=1).max(axis=1)
+        atr14 = tr.rolling(14).mean().iloc[-1]
+        if pd.isna(ema21) or pd.isna(sma50) or pd.isna(atr14) or atr14 <= 0:
+            continue
+        gap_atr = abs(ema21 - sma50) / atr14
+        if gap_atr <= max_atr:
+            hits.append((t, float(gap_atr)))
+    return sorted(hits, key=lambda x: (x[1], x[0]))
+
+
+st.markdown("---")
+try:
+    _conf_universe = sorted(set(cloud21ema_all) & set(KNOWN_STOCKS))
+    _conf_hits = _compute_ema21_ma50_confluence(
+        ticker_dfs_shared, _conf_universe, CONFLUENCE_MAX_ATR
+    )
+    st.markdown(
+        f"<h3 style='margin-bottom:0;'>21EMA + 50MA Confluence Pullback <span style='color:{'#FF6B6B' if len(_conf_hits) == 0 else 'inherit'}; font-weight:bold;'>({len(_conf_hits)})</span> "
+        "<span style='font-size:12px;font-weight:normal;color:#888;'>"
+        f"(21ema_cloud pullback, 21 EMA within {CONFLUENCE_MAX_ATR:g} ATR of 50 MA)</span></h3>",
+        unsafe_allow_html=True,
+    )
+    if _conf_hits:
+        st.markdown(
+            "".join(setup_badge(_t) for _t, _gap in _conf_hits),
+            unsafe_allow_html=True,
+        )
+    else:
+        st.info("None")
+except Exception as _conf_e:
+    st.warning(f"21EMA + 50MA Confluence Pullback unavailable right now: {_conf_e}")
+
+# ==============================================================================
+# BOTTOM HUNT — long bottom wick, closing below its own 50-day MA, with the
+# low poking far (>=1.5 ATR) below that MA. Ported from the user's Pine v5
+# snippet. Read-only, additive.
+# ==============================================================================
+@st.cache_data(ttl=3600)
+def compute_bottom_hunt(stocks_list, ticker_dfs, wick_pct=70.0, ma_len=50, atr_mult_threshold=1.5):
+    matches = []
+    for ticker in stocks_list:
+        try:
+            df = ticker_dfs.get(ticker)
+            if df is None or len(df) < ma_len + 15:
+                continue
+
+            close = df['Close']
+            open_ = df['Open']
+            high = df['High']
+            low = df['Low']
+
+            ma = close.rolling(ma_len).mean()
+
+            tr = pd.concat([
+                high - low,
+                (high - close.shift(1)).abs(),
+                (low - close.shift(1)).abs()
+            ], axis=1).max(axis=1)
+            atr_val = tr.rolling(14).mean()
+
+            c = close.iloc[-1]
+            o = open_.iloc[-1]
+            h = high.iloc[-1]
+            l = low.iloc[-1]
+            m = ma.iloc[-1]
+            atr_today = atr_val.iloc[-1]
+
+            if pd.isna(m) or pd.isna(atr_today) or atr_today == 0:
+                continue
+
+            below_ma = c < m
+
+            dist_from_ma = m - l  # how far the low poked below the MA
+            atr_multiple = dist_from_ma / atr_today
+            far_from_ma = atr_multiple >= atr_mult_threshold
+
+            range_total = h - l
+            body_bot = min(o, c)
+            bottom_wick = body_bot - l
+            bottom_wick_pct = (bottom_wick / range_total * 100) if range_total > 0 else 0
+
+            # cond1: ADR% band (same filter used elsewhere in the dashboard)
+            adr_pct = 100 * ((high / low).rolling(20).mean() - 1)
+            adr_today = adr_pct.iloc[-1]
+            cond1 = pd.notna(adr_today) and (2.95 <= adr_today < 8.05)
+
+            # dollarVolM >= 20 (50-day avg volume * close, in $M) — same as KY Indicator
+            dollar_vol_m = df['Volume'].rolling(50).mean().iloc[-1] * c / 1_000_000
+            dollar_vol_ok = pd.notna(dollar_vol_m) and dollar_vol_m >= 20
+
+            if (bottom_wick_pct >= wick_pct and below_ma and far_from_ma
+                    and 20 <= c < 3000 and cond1 and dollar_vol_ok):
+                matches.append(ticker)
+
+        except Exception:
+            continue
+
+    return sorted(matches)
+
+
+st.markdown("---")
+
+with st.spinner("Scanning for Bottom Hunt setups..."):
+    bottom_hunt_list = timed(
+        "compute_bottom_hunt",
+        compute_bottom_hunt,
+        stocks_tuple, ticker_dfs_shared
+    )
+
+render_section_header_with_copy(
+    lambda: st.markdown(
+        f"<h4>🎯 Bottom Hunt Shooting Star <span style='color:{'#FF6B6B' if len(bottom_hunt_list) == 0 else 'inherit'}; font-weight:bold;'>({len(bottom_hunt_list)})</span> "
+        "<span style='color:#888; font-size:12px; font-weight:normal;'>"
+        "(<span style='color:#FF4B4B;'>Red glow</span> = Top 20 industry, "
+        "<span style='color:#00FF00;'>Lime glow</span> = also in Value Trap, "
+        "red border if also Top 20 industry)</span></h4>",
+        unsafe_allow_html=True,
+    ),
+    bottom_hunt_list
+)
+
+if bottom_hunt_list:
+    bh_industry_counts, bh_ticker_industry = build_leader_industry_map(bottom_hunt_list, INDUSTRIES)
+    # Tickers that are ALSO in Value Trap (vt_list holds (ticker, atr) tuples)
+    _bh_vt_set = {item[0] if isinstance(item, tuple) else item for item in globals().get("vt_list", [])}
+    html_bh = ""
+    for sym in bottom_hunt_list:
+        industries = bh_ticker_industry.get(sym, [])
+        ranks = [industry_rank_map[ind] for ind in industries if ind in industry_rank_map]
+        is_top20_industry = any(r <= 20 for r in ranks) if ranks else False
+        if sym in _bh_vt_set:
+            # Lime glow = also in Value Trap; border stays red when also Top 20 industry
+            _bh_border = "#FF4B4B" if is_top20_industry else "#00FF00"
+            glow_style = f"box-shadow:0 0 8px 2px #00FF00; border:1px solid {_bh_border};"
+        elif is_top20_industry:
+            glow_style = "box-shadow:0 0 8px 2px #FF4B4B; border:1px solid #FF4B4B;"
+        else:
+            glow_style = ""
+        html_bh += setup_badge(sym, extra_style=glow_style)
+    st.markdown(html_bh, unsafe_allow_html=True)
+else:
+    st.info("None")
+
+# ==============================================================================
+# GAP UP 10%+ UNFILLED (LAST 30 DAYS) — ported from Pine v6 indicator.
+# Tracks the most recent qualifying gap-up bar's low, persisting until price
+# trades back below it (filled) or falls outside the lookback window. Flags
+# tickers where the gap is still unfilled, we're past the gap day itself, and
+# today's close has drifted back down to within riskPct of the gap low.
+# Read-only, additive.
+# ==============================================================================
+@st.cache_data(ttl=3600)
+def compute_gap_up_unfilled(stocks_list, ticker_dfs, gap_pct=5.0, risk_pct=5.0, lookback_bars=30, min_price=20):
+    matches = []
+    for ticker in stocks_list:
+        try:
+            df = ticker_dfs.get(ticker)
+            if df is None or len(df) < lookback_bars + 5:
+                continue
+
+            close = df['Close'].to_numpy()
+            high = df['High'].to_numpy()
+            low = df['Low'].to_numpy()
+            n = len(close)
+
+            gap_low = np.nan
+            gap_bar_idx = None
+            gap_unfilled = False
+
+            for i in range(1, n):
+                gap_up_pct = (low[i] - high[i - 1]) / high[i - 1] * 100
+                is_gap_up = gap_up_pct >= gap_pct
+
+                if is_gap_up:
+                    gap_low = low[i]
+                    gap_bar_idx = i
+                    gap_unfilled = True
+
+                if gap_unfilled and not np.isnan(gap_low) and low[i] < gap_low:
+                    gap_unfilled = False
+                    gap_low = np.nan
+                    gap_bar_idx = None
+
+            # ── Evaluate state at the LAST bar (mirrors barstate.islast) ──
+            last_idx = n - 1
+            if gap_bar_idx is None:
+                continue
+
+            bars_since_gap = last_idx - gap_bar_idx
+            within_lookback = bars_since_gap <= lookback_bars
+            still_unfilled = gap_unfilled and within_lookback
+
+            is_gap_up_today = (low[last_idx] - high[last_idx - 1]) / high[last_idx - 1] * 100 >= gap_pct
+            still_unfilled_after_gap_day = still_unfilled and not is_gap_up_today
+
+            if np.isnan(gap_low):
+                continue
+            close_to_gap_low_pct = (close[last_idx] - gap_low) / gap_low * 100
+            near_gap_low = 0 <= close_to_gap_low_pct <= risk_pct
+
+            still_unfilled_near_low = still_unfilled_after_gap_day and near_gap_low
+
+            # KY baseCond2 ($20M avg $vol, <3000, >50MA & >=200MA, ADR band)
+            if (still_unfilled_near_low and close[last_idx] >= min_price
+                    and base_cond2_ok(df['Close'], df['High'], df['Low'], df['Volume'])):
+                matches.append(ticker)
+
+        except Exception:
+            continue
+
+    return sorted(matches)
+
+
+st.markdown("---")
+
+with st.spinner("Scanning for Gap Up Unfilled setups..."):
+    gap_up_unfilled_list = timed(
+        "compute_gap_up_unfilled",
+        compute_gap_up_unfilled,
+        stocks_tuple, ticker_dfs_shared
+    )
+
+render_section_header_with_copy(
+    lambda: st.markdown(f"<h4>🧡 Gap Up Unfilled (Risk/Reward, EP/PEAD/DEP) <span style='color:{'#FF6B6B' if len(gap_up_unfilled_list) == 0 else 'inherit'}; font-weight:bold;'>({len(gap_up_unfilled_list)})</span></h4>", unsafe_allow_html=True),
+    gap_up_unfilled_list
+)
+
+if gap_up_unfilled_list:
+    gu_industry_counts, gu_ticker_industry = build_leader_industry_map(gap_up_unfilled_list, INDUSTRIES)
+    html_gu = ""
+    for sym in gap_up_unfilled_list:
+        industries = gu_ticker_industry.get(sym, [])
+        ranks = [industry_rank_map[ind] for ind in industries if ind in industry_rank_map]
+        is_top20_industry = any(r <= 20 for r in ranks) if ranks else False
+        glow_style = (
+            "box-shadow:0 0 8px 2px #FF4B4B; border:1px solid #FF4B4B;"
+            if is_top20_industry else ""
+        )
+        html_gu += setup_badge(sym, extra_style=glow_style)
+    st.markdown(html_gu, unsafe_allow_html=True)
+else:
+    st.info("None")
+# ==============================================================================
+# FUNDAMENTAL — William O'Neil EPS & Sales filter, ported from Pine v6
+# "EPS & Sales (O'Neil Filter)". Latest reported quarter vs same quarter a
+# year ago (YoY):
+#   1. EPS growth  >= min_eps %
+#   2. EPS > 0 in both quarters (a shrinking loss is not growth)
+#   3. Sales growth >= min_sales %
+#   4/5. Optional (OFF by default) EPS / Sales growth accelerating vs prior qtr
+# EPS = reported (adjusted) EPS per earnings event (same series as Pine's
+# earnings.actual). Sales = quarterly Total Revenue. Fetched once per 12h
+# (fundamentals only change on earnings), in parallel. Read-only, additive.
+# Badge "new" (gold) = latest earnings released within the last 7 days AND the
+# stock did not pass on the prior quarter (i.e. newly entered the list).
+# ==============================================================================
+def _oneil_pct(cur, prev):
+    if cur is None or prev is None or pd.isna(cur) or pd.isna(prev) or prev == 0:
+        return None
+    return (cur - prev) / abs(prev) * 100
+
+
+def _oneil_pass(eps, sal, L, R, min_eps, min_sales, need_acc_eps, need_acc_sales):
+    """Evaluate O'Neil test with eps[L] as latest EPS event and sal[R] as latest
+    revenue quarter. Mirrors the Pine 'pass' logic exactly (incl. sz >= 6)."""
+    if L < 5 or R < 4:
+        return False
+    eps0, eps4 = eps[L], eps[L - 4]
+    sal0, sal4 = sal[R], sal[R - 4]
+    gE = _oneil_pct(eps0, eps4)
+    gS = _oneil_pct(sal0, sal4)
+    eps_ok = gE is not None and eps0 > 0 and eps4 > 0 and gE >= min_eps
+    sal_ok = gS is not None and gS >= min_sales
+    acc_e = True
+    if need_acc_eps:
+        gEp = _oneil_pct(eps[L - 1], eps[L - 5])
+        acc_e = gEp is not None and gE is not None and gE > gEp
+    acc_s = True
+    if need_acc_sales:
+        gSp = _oneil_pct(sal[R - 1], sal[R - 5]) if R >= 5 else None
+        acc_s = gSp is not None and gS is not None and gS > gSp
+    return bool(eps_ok and sal_ok and acc_e and acc_s)
+
+
+def _fetch_oneil_one(sym, min_eps, min_sales, need_acc_eps, need_acc_sales):
+    """Returns (passes_now, is_new) or None if data unavailable."""
+    t = yf.Ticker(sym)
+    try:
+        ed = t.get_earnings_dates(limit=12)
+    except Exception:
+        time.sleep(1.5)                      # one retry (Yahoo throttling)
+        ed = yf.Ticker(sym).get_earnings_dates(limit=12)
+    if ed is None or ed.empty or "Reported EPS" not in ed.columns:
+        return None
+    ed = ed[ed["Reported EPS"].notna()].copy()
+    if ed.empty:
+        return None
+    ed.index = pd.to_datetime(ed.index, utc=True)
+    ed = ed.sort_index()
+    ed = ed[~ed.index.normalize().duplicated(keep="last")]   # one event per day
+    eps = [float(v) for v in ed["Reported EPS"].tolist()][-9:]  # Pine maxKeep = nQ+5
+    eps_dates = list(ed.index)[-9:]
+
+    q = t.quarterly_income_stmt
+    if q is None or q.empty or "Total Revenue" not in q.index:
+        return None
+    rev = q.loc["Total Revenue"].dropna()
+    rev.index = pd.to_datetime(rev.index)
+    rev = rev.sort_index()
+    if len(rev) < 5:
+        return None
+    sal = [float(v) for v in rev.tolist()]
+    rev_dates = list(rev.index)
+
+    # Revenue YoY must compare quarters ~1 year apart (no missing quarters).
+    def _yoy_ok(r):
+        return r >= 4 and 330 <= (rev_dates[r] - rev_dates[r - 4]).days <= 400
+
+    L, R = len(eps) - 1, len(sal) - 1
+    if not _yoy_ok(R):
+        return None
+    # Latest revenue quarter must belong to the latest earnings report
+    # (period end within 0..120 days before the release), else data is stale.
+    lag = (eps_dates[L].tz_convert(None).normalize() - rev_dates[R].normalize()).days
+    if not (0 <= lag <= 120):
+        return None
+
+    passes = _oneil_pass(eps, sal, L, R, min_eps, min_sales, need_acc_eps, need_acc_sales)
+    if not passes:
+        return (False, False)
+
+    days_since = (pd.Timestamp.now(tz="UTC") - eps_dates[L]).days
+    prev_pass = _yoy_ok(R - 1) and _oneil_pass(
+        eps, sal, L - 1, R - 1, min_eps, min_sales, need_acc_eps, need_acc_sales
+    )
+    is_new = days_since <= 7 and not prev_pass
+    return (True, is_new)
+
+
+@st.cache_resource(show_spinner=False)
+def _oneil_store():
+    """Process-wide per-ticker result store: {key: (fetched_ts, result)}.
+    Only successful fetches are stored, so throttled tickers retry next run."""
+    return {}
+
+
+def compute_oneil_fundamental(stocks_tuple_in, min_eps=25.0, min_sales=25.0,
+                              need_acc_eps=False, need_acc_sales=False,
+                              ttl_sec=43200, err_retry_sec=900, max_err_per_run=25):
+    """Per-ticker cached O'Neil scan. Successful results live 12h; failed
+    (rate-limited) tickers are retried after 15 min, and a run stops calling
+    Yahoo after max_err_per_run errors so page reruns never hang."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    store = _oneil_store()
+    params = (min_eps, min_sales, need_acc_eps, need_acc_sales)
+    now = time.time()
+    syms = sorted(set(stocks_tuple_in))
+
+    def _stale(sym):
+        entry = store.get((sym, params))
+        if entry is None:
+            return True
+        age = now - entry[0]
+        return age > (err_retry_sec if entry[1] == "ERR" else ttl_sec)
+
+    todo = [s_ for s_ in syms if _stale(s_)]
+    lock = threading.Lock()
+    run_err = [0]
+
+    def _safe(sym):
+        if run_err[0] >= max_err_per_run:        # circuit breaker: Yahoo throttling
+            return sym, "ERR"
+        try:
+            return sym, _fetch_oneil_one(sym, *params)
+        except Exception:
+            with lock:
+                run_err[0] += 1
+            return sym, "ERR"
+
+    if todo:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for sym, res in ex.map(_safe, todo):
+                prev = store.get((sym, params))
+                if res == "ERR" and prev is not None and prev[1] != "ERR":
+                    # keep last good result; make it due for retry in err_retry_sec
+                    store[(sym, params)] = (now - ttl_sec + err_retry_sec, prev[1])
+                else:
+                    store[(sym, params)] = (now, res)
+
+    passed, new_syms, n_err = [], [], 0
+    for sym in syms:
+        res = store.get((sym, params), (0, "ERR"))[1]
+        if res == "ERR":
+            n_err += 1
+        elif res and res[0]:
+            passed.append(sym)
+            if res[1]:
+                new_syms.append(sym)
+    return passed, new_syms, n_err
+
+
+st.markdown("---")
+
+try:
+    with st.spinner("Scanning O'Neil fundamentals (EPS & Sales)..."):
+        oneil_list, oneil_new, oneil_err = timed(
+            "compute_oneil_fundamental",
+            compute_oneil_fundamental,
+            tuple(sorted(set(stocks_tuple)))
+        )
+    # Liquidity gate: price $20..$3000 and 50d avg $vol >= $20M
+    oneil_list = [s_ for s_ in oneil_list if liq_ok(ticker_dfs_shared.get(s_))]
+    oneil_new = [s_ for s_ in oneil_new if s_ in oneil_list]
+
+    render_section_header_with_copy(
+        lambda: st.markdown(f"#### 📑 Fundamental — O'Neil EPS & Sales ≥25% YoY ({len(oneil_list)})"),
+        oneil_list
+    )
+
+    if oneil_err:
+        st.caption(f"⚠️ {oneil_err} tickers could not be loaded from Yahoo (rate limit) — retried automatically after 15 min.")
+
+    if oneil_list:
+        _oneil_new_set = set(oneil_new)
+        _oneil_rank_map = industry_rank_map if "industry_rank_map" in globals() else {}
+        on_industry_counts, on_ticker_industry = build_leader_industry_map(oneil_list, INDUSTRIES)
+        html_on = ""
+        for sym in oneil_list:
+            industries = on_ticker_industry.get(sym, [])
+            ranks = [_oneil_rank_map[ind] for ind in industries if ind in _oneil_rank_map]
+            is_top20_industry = any(r <= 20 for r in ranks) if ranks else False
+            glow_style = (
+                "box-shadow:0 0 8px 2px #FF4B4B; border:1px solid #FF4B4B;"
+                if is_top20_industry else ""
+            )
+            html_on += setup_badge(sym, is_new=(sym in _oneil_new_set), extra_style=glow_style)
+        st.markdown(html_on, unsafe_allow_html=True)
+    else:
+        st.info("No stocks currently meet the O'Neil EPS & Sales criteria.")
+except Exception as _e:
+    st.warning(f"Fundamental section error: {_e}")
+
+# ==============================================================================
 # 19. 10x ATR ABOVE MA50 — dollar distance from 50-day MA >= 10x ATR(14)
 # ==============================================================================
 # st.markdown("---")
@@ -17555,28 +18115,311 @@ Keep it tight, data-driven, cite the actual % numbers, no fluff, no disclaimers.
         st.dataframe(finviz_perf_df.sort_values("1W", ascending=False), use_container_width=True, hide_index=True)
 
 # ==============================================================================
-# 27. LEVERAGED ETF BULL/BEAR TABLE — badge colored by underlying's setup category
-# NOTE: financecharts.com's screener blocks automated fetches (bot detection),
-# so this uses a curated list of major/liquid leveraged & single-stock ETFs
-# (Direxion/ProShares/GraniteShares/T-Rex) instead of scraping that page live.
-# This corner of the ETF market delists/splits often — verify periodically.
+# FOLLOW-THROUGH DAY (IBD) — SPY / QQQ / SMH / IWM
+#
+# IBD rules ("What Is A Follow-Through Day?", investors.com, 03/23/2026):
+#   * Only looked for DURING A MARKET CORRECTION. In a confirmed uptrend there
+#     is nothing to "follow through" from, so no FTD is checked.
+#   * Rally attempt Day 1 = the index closes up from the previous session.
+#     Neither volume nor the size of the gain matters.
+#   * The attempt stays alive only while the index does not undercut the
+#     rally low (the lowest low of the correction, which Day 1 bounced from).
+#     Down days in between are fine. A new low voids the attempt, becomes the
+#     new rally low, and the count restarts at the next up close.
+#   * FTD = on Day 4 or later of the attempt (no upper limit; IBD's examples
+#     are Day 8 and Day 16), a strong gain on volume higher than the previous
+#     day. The article doesn't put a number on "strong", so FTD_MIN_GAIN_PCT
+#     is a setting. The market is then back in a "confirmed uptrend".
+#   * Treated here as failed if the index later undercuts that rally low,
+#     which puts it back in correction (a new rally attempt is needed).
+# The article doesn't define when a correction begins, so the objective
+# proxy used here is: close falls FTD_CORRECTION_PCT or more below its
+# highest close of the last FTD_PEAK_LOOKBACK sessions, counting only closes
+# since the most recent FTD.
+#
+# ftd_history.txt in the PUBLIC repo: same format/pattern as dist_history.txt.
+# One line per trading day, "YYYY-MM-DD,<value>", from FTD_FILE_TICKERS
+# (SPY, QQQ) only — SMH / IWM boxes are display only:
+#   yes = FTD today, or the trading day right after an FTD
+#   no  = in correction (no rally attempt yet, or attempt with no FTD today)
+#   na  = rest of the uptrend (not searching for an FTD)
+# SPY + QQQ combined: yes if at least FTD_MIN_INDEXES say yes, else no if
+# either is in correction, else na.
+# Lazy write, soft-fail.
 # ==============================================================================
-#st.markdown("---")
-# Copy button (filled in later, once the colored-badge tickers are known —
-# see _lev_colored_tickers below) sits in the adjacent narrow column.
-_lev_col_title, _lev_col_copy = st.columns([30, 1])
-_lev_title_ph = _lev_col_title.empty()
-_lev_copy_ph = _lev_col_copy.empty()
-_lev_title_ph.markdown(
-    """
-    <h4>
-        🎢 Leveraged ETF Bull / Bear Table
-        <span style="color:#888; font-size:12px;">(Require precision + conducive market conditions)</span>
-    </h4>
-    """,
-    unsafe_allow_html=True
-)
+FTD_TICKERS = ["SPY", "QQQ", "SMH", "IWM"]
+FTD_MIN_GAIN_PCT = 1.2       # "strong gain" (article gives no number; 1.2% is IBD's usual floor)
+# Per-ticker overrides of FTD_MIN_GAIN_PCT; tickers not listed use the default.
+FTD_MIN_GAIN_PCT_BY_TICKER = {"SPY": 1.0, "QQQ": 1.1}
+FTD_MIN_DAY = 4              # earliest rally-attempt day that can be an FTD
+FTD_CORRECTION_PCT = 10.0    # drawdown from the peak that counts as a correction
+FTD_PEAK_LOOKBACK = 252      # ~1 year of sessions for the peak
+FTD_FILE_TICKERS = ["SPY", "QQQ"]   # only these decide ftd_history.txt yes/no
+FTD_MIN_INDEXES = 1          # IBD: one major index's FTD (S&P or Nasdaq) is enough
+FTD_HISTORY_PUBLIC_FILEPATH = "ftd_history.txt"
 
+
+def _ftd_min_gain(ticker):
+    return FTD_MIN_GAIN_PCT_BY_TICKER.get(ticker, FTD_MIN_GAIN_PCT)
+
+
+def _ftd_scan(df, min_gain_pct=FTD_MIN_GAIN_PCT):
+    """Run the IBD follow-through-day state machine over a daily OHLCV frame.
+    Returns dict: ftd_dates (list of 'YYYY-MM-DD'), today_ftd (bool),
+    state ('uptrend' / 'correction'), rally_day (int, 0 = no attempt yet)."""
+    close = df["Close"].to_numpy(dtype=float)
+    high = df["High"].to_numpy(dtype=float)
+    low = df["Low"].to_numpy(dtype=float)
+    vol = df["Volume"].to_numpy(dtype=float)
+    dates = [pd.Timestamp(d).date().isoformat() for d in df.index]
+    n = len(df)
+
+    state = "uptrend"
+    rally_low = None      # lowest low of the current / last correction (the rally low)
+    rally_day = 0         # 0 = no rally attempt running
+    last_ftd_i = 0        # bar index of the most recent FTD
+    ftd_dates = []
+
+    for i in range(1, n):
+        up_close = close[i] > close[i - 1]
+
+        if state == "uptrend":
+            # FTD failure: undercutting the rally low the FTD came from = back in correction.
+            failed = rally_low is not None and low[i] < rally_low
+            # Peak = highest close of the last FTD_PEAK_LOOKBACK sessions, but
+            # never older than the last FTD: a new correction needs a fresh
+            # drop from the new rally's high, not from the pre-correction high.
+            start = max(0, i - FTD_PEAK_LOOKBACK + 1, last_ftd_i)
+            peak = close[start:i + 1].max()
+            if failed or close[i] <= peak * (1 - FTD_CORRECTION_PCT / 100):
+                state, rally_day, rally_low = "correction", 0, low[i]
+            continue
+
+        # state == "correction"
+        if low[i] < rally_low:
+            # New correction low: any running attempt is void, and this is the
+            # new rally low the next attempt has to hold.
+            rally_low, rally_day = low[i], 0
+        if rally_day == 0:
+            if up_close:                     # Day 1: any up close, size/volume irrelevant
+                rally_day = 1
+            continue
+        rally_day += 1
+        # Rounded to 2 decimals like TradingView's displayed change, so e.g.
+        # 1.09987% (shown as 1.10%) passes a 1.1% threshold.
+        gain_pct = round((close[i] / close[i - 1] - 1) * 100, 2)
+        if rally_day >= FTD_MIN_DAY and gain_pct >= min_gain_pct and vol[i] > vol[i - 1]:
+            ftd_dates.append(dates[i])
+            state, rally_day, last_ftd_i = "uptrend", 0, i
+
+    return {
+        "ftd_dates": ftd_dates,
+        "today_ftd": bool(ftd_dates) and ftd_dates[-1] == dates[-1],
+        "state": state,
+        "rally_day": rally_day,
+        "last_date": dates[-1] if dates else None,
+        # trading days since the last FTD (0 = today), None if no FTD found
+        "bars_since_ftd": (n - 1 - last_ftd_i) if ftd_dates else None,
+    }
+
+
+def _ftd_file_status(res):
+    """yes / no / na for one ticker on its latest bar:
+    yes = FTD today, or the trading day right after an FTD (still in uptrend)
+    no  = in correction (with or without a rally attempt running)
+    na  = rest of the uptrend (not searching for an FTD)"""
+    if res["state"] == "correction":
+        return "no"
+    if res["bars_since_ftd"] in (0, 1):
+        return "yes"
+    return "na"
+
+
+def _ftd_fill_last_bar(df, ticker):
+    """Yahoo's daily history sometimes leaves the latest bar's prices empty (NaN)
+    for hours after the close, which would drop that day from the scan. Fill it
+    from the quote, which has the official regular-session values, but only when
+    the quote is for that same date."""
+    if df.empty or not df.iloc[-1][["Open", "High", "Low", "Close"]].isna().any():
+        return df
+    try:
+        q = yf.Ticker(ticker).info
+        q_date = pd.Timestamp(q["regularMarketTime"], unit="s", tz="UTC").tz_convert("America/New_York").date()
+        if q_date != pd.Timestamp(df.index[-1]).date():
+            return df
+        df = df.copy()
+        df.loc[df.index[-1], ["Open", "High", "Low", "Close", "Volume"]] = [
+            q["regularMarketOpen"], q["regularMarketDayHigh"], q["regularMarketDayLow"],
+            q["regularMarketPrice"], q["regularMarketVolume"],
+        ]
+    except Exception:
+        pass                                 # soft-fail: the empty bar is dropped as before
+    return df
+
+
+@st.cache_data(ttl=3600)
+def compute_follow_through_day(ticker):
+    df = yf.download(ticker, period="2y", interval="1d", progress=False, auto_adjust=True)
+    df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
+    df = _ftd_fill_last_bar(df[["Open", "High", "Low", "Close", "Volume"]], ticker).dropna()
+    df = df[df["Volume"] > 0]
+    if len(df) < FTD_PEAK_LOOKBACK + 5:
+        return None
+    return _ftd_scan(df, _ftd_min_gain(ticker))
+
+
+def _ftd_box_html(ticker, res):
+    if res is None:
+        bg, border, text_color = "#1e1e1e", "#333", "#888"
+        big, sub = "--", "data unavailable"
+    else:
+        if res["today_ftd"]:
+            bg, border, text_color = "#0d2818", "#1a4a2e", "#00e676"
+        else:
+            bg, border, text_color = "#1e1e1e", "#333", "#888"
+        big = res["ftd_dates"][-1] if res["ftd_dates"] else "--"
+        if res["today_ftd"]:
+            sub = "Follow-through day TODAY"
+        elif res["state"] == "uptrend":
+            sub = "Uptrend · not looking for an FTD"
+        elif res["rally_day"] > 0:
+            sub = f"Correction · rally attempt day {res['rally_day']}"
+        else:
+            sub = "Correction · no rally attempt yet"
+    return f"""
+    <div style="background:{bg}; border:2px solid {border}; border-radius:8px;
+                padding:12px; min-height:102px;">
+        <div style="font-size:14px; font-weight:bold; color:{text_color}; margin-bottom:6px;">
+            {ticker} Follow-Through Day
+        </div>
+        <div style="font-size:22px; font-weight:900; color:{text_color}; margin-bottom:6px;">
+            {big}
+        </div>
+        <div style="font-size:11px; color:#ccc; line-height:1.4; word-wrap:break-word;">
+            last FTD · {sub}
+        </div>
+    </div>
+    """
+
+
+@st.cache_resource(show_spinner=False)
+def _ftd_history_memo():
+    """Process-wide memo of the last (date, value) successfully saved."""
+    return {}
+
+
+_FTD_HISTORY_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}),(yes|no|na)$")
+
+
+def _parse_ftd_history_txt(text):
+    """Like _parse_dist_history_txt, but also keeps 'na' lines."""
+    rows = {}
+    for line in text.splitlines():
+        m = _FTD_HISTORY_LINE_RE.match(line.strip())
+        if m:
+            rows[m.group(1)] = m.group(2)
+    return rows
+
+
+def save_ftd_history_to_public_repo(date_str, value):
+    """Upsert 'date_str,value' into ftd_history.txt (public repo). Same pattern
+    as save_dist_history_to_public_repo."""
+    repo   = st.secrets.get("GITHUB_PUBLIC_REPO")
+    branch = st.secrets.get("GITHUB_PUBLIC_BRANCH", "main")
+    if not repo or not (st.secrets.get("GITHUB_PUBLIC_TOKEN") or st.secrets.get("GITHUB_TOKEN")):
+        return False
+
+    url = f"{GITHUB_API}/repos/{repo}/contents/{FTD_HISTORY_PUBLIC_FILEPATH}"
+    resp = requests.get(url, headers=_github_public_headers(), params={"ref": branch}, timeout=10)
+
+    sha, rows = None, {}
+    if resp.status_code == 200:
+        data = resp.json()
+        sha = data.get("sha")
+        rows = _parse_ftd_history_txt(base64.b64decode(data["content"]).decode())
+    elif resp.status_code != 404:
+        return False
+
+    if rows.get(date_str) == value:
+        return True                      # lazy: nothing changed, no commit
+
+    rows[date_str] = value
+    content_str = "\n".join(f"{d},{rows[d]}" for d in sorted(rows))   # same format as dist_history.txt
+    payload = {
+        "message": f"Update Follow-Through Day history — {date_str},{value}",
+        "content": base64.b64encode(content_str.encode()).decode(),
+        "branch": branch,
+    }
+    if sha:
+        payload["sha"] = sha
+    put_resp = requests.put(url, headers=_github_public_headers(), json=payload, timeout=10)
+    return put_resp.status_code in (200, 201)
+
+
+def _persist_ftd_history(ftd_results):
+    # Only SPY / QQQ decide the file's yes/no; SMH / IWM boxes are display only.
+    valid = [ftd_results.get(t) for t in FTD_FILE_TICKERS if ftd_results.get(t) is not None]
+    if not valid:
+        return False
+    statuses = [_ftd_file_status(r) for r in valid]
+    if statuses.count("yes") >= FTD_MIN_INDEXES:
+        value = "yes"
+    elif "no" in statuses:
+        value = "no"
+    else:
+        value = "na"
+    spy = ftd_results.get("SPY")
+    date_str = (spy or valid[0])["last_date"]
+
+    memo = _ftd_history_memo()
+    if memo.get("last") == (date_str, value):
+        return True
+    try:
+        ok = save_ftd_history_to_public_repo(date_str, value)
+    except Exception as _exc:
+        notify_github_push_failure("ftd_history.txt", _exc)
+        raise
+    if not ok:
+        notify_github_push_failure("ftd_history.txt", "GitHub error or config missing")
+    if ok:
+        memo["last"] = (date_str, value)
+    return ok
+
+
+st.markdown("---")
+st.markdown(
+    "#### 📈 Follow-Through Day (IBD) "
+    "<span style='font-size:12px;font-weight:normal;color:#888;'>"
+    f"(rally day {FTD_MIN_DAY}+, up ≥"
+    + " / ".join(f"{_ftd_min_gain(t):g}% {t}" for t in FTD_TICKERS)
+    + " on higher volume, "
+    f"only while in correction: ≥{FTD_CORRECTION_PCT:g}% off {FTD_PEAK_LOOKBACK}-day high)</span>",
+    unsafe_allow_html=True,
+)
+try:
+    _ftd_results = {}
+    for _t in FTD_TICKERS:
+        try:
+            _ftd_results[_t] = timed(f"compute_ftd_{_t}", compute_follow_through_day, _t)
+        except Exception:
+            _ftd_results[_t] = None
+    for _col, _t in zip(st.columns(4), FTD_TICKERS):
+        with _col:
+            st.markdown(_ftd_box_html(_t, _ftd_results[_t]), unsafe_allow_html=True)
+    try:
+        timed("save_ftd_history_to_public_repo", _persist_ftd_history, _ftd_results)
+    except Exception:
+        pass   # soft-fail: never affect the rest of the page
+except Exception as _ftd_e:
+    st.warning(f"Follow-Through Day unavailable right now: {_ftd_e}")
+
+
+# ==============================================================================
+# LEVERAGED ETF UNIVERSE + $-VOLUME TIERS — data only (no display).
+# Kept here because Leveraged ETF Heat Gauge and Gap Tracker below use
+# LEVERAGED_ETF_MAP / VOL_TIERS. The Bull / Bear Table itself is rendered at
+# the very bottom of the page (section 27).
+# ==============================================================================
 LEVERAGED_ETF_MAP = {
     # ── Index / broad market ──
     "TQQQ": ("QQQ", "bull"),  "SQQQ": ("QQQ", "bear"),
@@ -17725,121 +18568,12 @@ LEVERAGED_ETF_MAP = {
 # Drop any placeholder Nones (kept above only to show what was explicitly checked and skipped)
 LEVERAGED_ETF_MAP = {t: v for t, v in LEVERAGED_ETF_MAP.items() if v is not None}
 
-@st.cache_data(ttl=3600)
-def fetch_leveraged_etf_dollar_volume(lev_tuple):
-    """20-day avg dollar volume (Close * Volume) per ticker. Silently skips
-    any ticker yfinance can't resolve (delisted/renamed) instead of failing."""
-    try:
-        raw = yf.download(list(lev_tuple), period="1mo", interval="1d",
-                           progress=False, auto_adjust=True)
-    except Exception:
-        return {}
-    result = {}
-    for t in lev_tuple:
-        try:
-            if isinstance(raw.columns, pd.MultiIndex):
-                c = raw['Close'][t].dropna()
-                v = raw['Volume'][t].dropna()
-            else:
-                c = raw['Close'].dropna()
-                v = raw['Volume'].dropna()
-            if c.empty or v.empty:
-                continue
-            dv = (c * v).tail(20).mean()
-            if pd.notna(dv) and dv > 0:
-                result[t] = float(dv)
-        except Exception:
-            continue
-    return result
-
-_lev_tickers_tuple = tuple(LEVERAGED_ETF_MAP.keys())
-lev_dollar_vol = timed(
-    "fetch_leveraged_etf_dollar_volume", fetch_leveraged_etf_dollar_volume, _lev_tickers_tuple
-)
-
-def _lev_badge(display_sym, underlying_sym, direction):
-    """Colored like setup_badge(), but keyed off the UNDERLYING ticker's
-    current setup category — only applied to the Bull side. Bear badges
-    always use the neutral red styling regardless of underlying setup."""
-    if direction == "bull":
-        if underlying_sym in ma50bounce_all:
-            return (f'<div class="ticker-badge orange-badge">'
-                    f'<span style="color:#111111;font-weight:bold;">{display_sym}</span></div>')
-        if underlying_sym in cloudwick_all:
-            return (f'<div class="ticker-badge aqua-badge">'
-                    f'<span style="color:#000000;font-weight:bold;">{display_sym}</span></div>')
-        if underlying_sym in cloud21ema_all:
-            return (f'<div class="ticker-badge purple-badge">'
-                    f'<span style="color:#000000;font-weight:bold;">{display_sym}</span></div>')
-        if underlying_sym in cloud_valid_syms:
-            return (f'<div class="ticker-badge" style="background-color:#378ADD;border:1px solid #378ADD;">'
-                    f'<span style="color:#111111;font-weight:bold;">{display_sym}</span></div>')
-
-    default_bg, default_border, default_color = (
-        ("#1b3a2e", "#2e7d52", "#9be8b8") if direction == "bull" else ("#3a1b1b", "#a13a3a", "#f0a8a8")
-    )
-    return (f'<div class="ticker-badge" style="background-color:{default_bg};border:1px solid {default_border};">'
-            f'<span style="color:{default_color};font-weight:bold;">{display_sym}</span></div>')
-
-def _lev_has_colored_bg(underlying_sym):
-    """True exactly when _lev_badge() above would give this ticker's BULL
-    badge one of the special setup-category backgrounds (orange/aqua/purple/
-    blue) instead of the plain neutral bull-green — bear badges never get
-    these colors, so bear tickers are always excluded."""
-    return underlying_sym in (ma50bounce_all | cloudwick_all | cloud21ema_all | cloud_valid_syms)
-
 VOL_TIERS = [
     (">$500M", lambda v: v > 500_000_000),
     ("$100M – $500M", lambda v: 100_000_000 <= v <= 500_000_000),
     ("<$100M", lambda v: v < 100_000_000),
 ]
 
-bull_map = {t: u for t, (u, d) in LEVERAGED_ETF_MAP.items() if d == "bull"}
-bear_map = {t: u for t, (u, d) in LEVERAGED_ETF_MAP.items() if d == "bear"}
-
-rows_html = ""
-_lev_colored_tickers = []
-for tier_label, tier_fn in VOL_TIERS:
-    bull_syms = sorted([t for t in bull_map if t in lev_dollar_vol and tier_fn(lev_dollar_vol[t])],
-                        key=lambda t: -lev_dollar_vol[t])
-    bear_syms = sorted([t for t in bear_map if t in lev_dollar_vol and tier_fn(lev_dollar_vol[t])],
-                        key=lambda t: -lev_dollar_vol[t])
-    _lev_colored_tickers.extend(t for t in bull_syms if _lev_has_colored_bg(bull_map[t]))
-    bull_html = "".join(_lev_badge(t, bull_map[t], "bull") for t in bull_syms) or "<span style='color:#555;'>—</span>"
-    bear_html = "".join(_lev_badge(t, bear_map[t], "bear") for t in bear_syms) or "<span style='color:#555;'>—</span>"
-    rows_html += (
-        f"<tr>"
-        f"<td style='padding:8px;color:#888;font-weight:bold;white-space:nowrap;vertical-align:top;'>{tier_label}</td>"
-        f"<td style='padding:8px;vertical-align:top;'>{bull_html}</td>"
-        f"<td style='padding:8px;vertical-align:top;'>{bear_html}</td>"
-        f"</tr>"
-    )
-
-if _lev_colored_tickers:
-    with _lev_copy_ph.container():
-        render_copy_button(_lev_colored_tickers)
-
-st.markdown(
-    f"""
-    <div style="overflow-x:auto; background:#0e1117; border-radius:6px;">
-    <table style="width:100%; border-collapse:collapse;">
-    <thead><tr>
-    <th style="text-align:left; padding:8px; width:130px;">Avg $ Volume</th>
-    <th style="text-align:left; padding:8px; color:#00FF00;">🟢 Bull</th>
-    <th style="text-align:left; padding:8px; color:#FF4B4B;">🔴 Bear</th>
-    </tr></thead>
-    <tbody>{rows_html}</tbody>
-    </table>
-    </div>
-    """,
-    unsafe_allow_html=True
-)
-# st.caption(
-#     "Badge color follows the underlying ticker's current setup (aqua=21ema_wick, "
-#     "purple=21ema_cloud, orange=50ma_bounce, blue=cloud_valid); neutral green/red "
-#     "otherwise. Curated list, not live-scraped from financecharts.com — verify "
-#     "tickers before trading, this corner of the ETF market delists/splits often."
-# )
 
 # ==============================================================================
 # 24. MCCLELLAN OSCILLATOR (MCO) & SUMMATION INDEX (MCSI) — BREADTH TIMING
@@ -19622,7 +20356,13 @@ def _max_only_colors(values, base="#29B5E8", outlier="#FF4B4B"):
     return colors
 
 
-def _render_bar_chart(title, df, date_col, value_col, colors, height=110, days=30):
+def _render_bar_chart(title, df, date_col, value_col, colors, height=110, days=30,
+                      special_title_color=None, low_title_color=None):
+    """special_title_color: if given, the chart title uses this color whenever the
+    latest bar has a special (non-default) color — highest / lowest of the window
+    or a z-score outlier. Otherwise the title stays the default grey.
+    low_title_color: if given, used instead when that special latest bar is a NEW
+    LOW (latest value == lowest of the series the bar colors were computed on)."""
     if df is None or not isinstance(df, pd.DataFrame) or df.empty or date_col not in df.columns:
         st.caption(f"**{title}** — no data")
         return
@@ -19630,6 +20370,13 @@ def _render_bar_chart(title, df, date_col, value_col, colors, height=110, days=3
     plot_colors = colors[-len(plot_df):] if colors else ["#29B5E8"] * len(plot_df)
     if plot_colors and plot_colors[-1] in _LAZY_ALERT_COLORS:
         _lazy_chart_alerts.append(title)
+    _title_color = "#cccccc"
+    if special_title_color and plot_colors and plot_colors[-1] != "#29B5E8":
+        _title_color = special_title_color
+        if low_title_color and value_col in df.columns:
+            _vals_t = pd.Series(df[value_col]).astype(float)
+            if len(_vals_t) and _vals_t.iloc[-1] == _vals_t.min():
+                _title_color = low_title_color
 
     fig = go.Figure()
     fig.add_trace(go.Bar(
@@ -19637,7 +20384,7 @@ def _render_bar_chart(title, df, date_col, value_col, colors, height=110, days=3
         marker_color=plot_colors, showlegend=False,
     ))
     fig.update_layout(
-        title=dict(text=title, font=dict(size=11, color="#cccccc"), x=0.01, y=0.95),
+        title=dict(text=title, font=dict(size=11, color=_title_color), x=0.01, y=0.95),
         height=height,
         margin=dict(l=4, r=4, t=24, b=18),
         plot_bgcolor="rgba(20,22,30,1)",
@@ -19710,7 +20457,7 @@ else:
 # ── 2. RS Leader Count (z-score + max/min highlight) ────────────────────────
 if isinstance(globals().get("leader_hist", None), pd.DataFrame) and not leader_hist.empty:
     _colors = _zscore_outlier_colors(leader_hist["Leader Count"], check_max=True, check_min=True)
-    _render_bar_chart("RS Leader = Long term", leader_hist, "Date", "Leader Count", _colors, height=_NARROW_HEIGHT, days=_compare_days)
+    _render_bar_chart("RS Leader = Long term", leader_hist, "Date", "Leader Count", _colors, height=_NARROW_HEIGHT, days=_compare_days, special_title_color="#00FF00", low_title_color="#FF4B4B")
 else:
     st.caption("**RS Leader Count** — no data")
 
@@ -19720,7 +20467,7 @@ if isinstance(globals().get("tml_hist", None), pd.DataFrame) and not tml_hist.em
         tml_hist["TML Count"], check_max=True, check_min=True,
         max_color="#FFD700", min_color="#FF4B4B"
     )
-    _render_bar_chart("True Market Leader = A+ Leader on weakness is a gift", tml_hist, "Date", "TML Count", _colors, height=_NARROW_HEIGHT, days=_compare_days)
+    _render_bar_chart("True Market Leader = A+ Leader on weakness is a gift", tml_hist, "Date", "TML Count", _colors, height=_NARROW_HEIGHT, days=_compare_days, special_title_color="#00FF00", low_title_color="#FF4B4B")
 else:
     st.caption("**True Market Leader Count** — no data")
 
@@ -19729,21 +20476,21 @@ st.markdown("---")
 # ── 13. Change of Character (z-score + max-only highlight) ──────────────────
 if isinstance(globals().get("coc_hist", None), pd.DataFrame) and not coc_hist.empty:
     _colors = _zscore_outlier_colors(coc_hist["CoC Count"], check_max=True, check_min=False)
-    _render_bar_chart("Change of Character", coc_hist, "Date", "CoC Count", _colors, height=_NARROW_HEIGHT, days=_compare_days)
+    _render_bar_chart("Change of Character", coc_hist, "Date", "CoC Count", _colors, height=_NARROW_HEIGHT, days=_compare_days, special_title_color="#00FF00")
 else:
     st.caption("**Change of Character Count** — no data")
 
 # ── Gap Up Count ──────────────────────────────────────────────────────────
 if isinstance(globals().get("gap_up_down_hist", None), pd.DataFrame) and not gap_up_down_hist.empty:
     _colors = _zscore_outlier_colors(gap_up_down_hist["Gap Up Count"], check_max=True, check_min=False)
-    _render_bar_chart("Gap Up", gap_up_down_hist, "Date", "Gap Up Count", _colors, height=_NARROW_HEIGHT, days=_compare_days)
+    _render_bar_chart("Gap Up", gap_up_down_hist, "Date", "Gap Up Count", _colors, height=_NARROW_HEIGHT, days=_compare_days, special_title_color="#00FF00")
 else:
     st.caption("**Gap Up Count** — no data")
 
 # ── Biggest Up Count ─────────────────────────────────────────────────────
 if isinstance(globals().get("biggest_move_hist", None), pd.DataFrame) and not biggest_move_hist.empty:
     _colors_up = _zscore_outlier_colors(biggest_move_hist["Biggest Up Count"], check_max=True, check_min=False)
-    _render_bar_chart("Biggest Up", biggest_move_hist, "Date", "Biggest Up Count", _colors_up, height=_NARROW_HEIGHT, days=_compare_days)
+    _render_bar_chart("Biggest Up", biggest_move_hist, "Date", "Biggest Up Count", _colors_up, height=_NARROW_HEIGHT, days=_compare_days, special_title_color="#00FF00")
 else:
     st.caption("**Biggest Up Count** — no data")
 
@@ -19753,35 +20500,35 @@ st.markdown("---")
 # ── 14. Breakdown of Character (z-score + max-only highlight) ───────────────
 if isinstance(globals().get("boc_hist", None), pd.DataFrame) and not boc_hist.empty:
     _colors = _zscore_outlier_colors(boc_hist["BoC Count"], check_max=True, check_min=False)
-    _render_bar_chart("Breakdown of Characters", boc_hist, "Date", "BoC Count", _colors, height=_NARROW_HEIGHT, days=_compare_days)
+    _render_bar_chart("Breakdown of Characters", boc_hist, "Date", "BoC Count", _colors, height=_NARROW_HEIGHT, days=_compare_days, special_title_color="#FF4B4B")
 else:
     st.caption("**Breakdown of Character Count** — no data")
 
 # ── Gap Down Count ────────────────────────────────────────────────────────
 if isinstance(globals().get("gap_up_down_hist", None), pd.DataFrame) and not gap_up_down_hist.empty:
     _colors = _zscore_outlier_colors(gap_up_down_hist["Gap Down Count"], check_max=True, check_min=False)
-    _render_bar_chart("Gap Down", gap_up_down_hist, "Date", "Gap Down Count", _colors, height=_NARROW_HEIGHT, days=_compare_days)
+    _render_bar_chart("Gap Down", gap_up_down_hist, "Date", "Gap Down Count", _colors, height=_NARROW_HEIGHT, days=_compare_days, special_title_color="#FF4B4B")
 else:
     st.caption("**Gap Down Count** — no data")
 
 # ── Biggest Down Count ───────────────────────────────────────────────────
 if isinstance(globals().get("biggest_move_hist", None), pd.DataFrame) and not biggest_move_hist.empty:
     _colors_down = _zscore_outlier_colors(biggest_move_hist["Biggest Down Count"], check_max=True, check_min=False)
-    _render_bar_chart("Biggest Down", biggest_move_hist, "Date", "Biggest Down Count", _colors_down, height=_NARROW_HEIGHT, days=_compare_days)
+    _render_bar_chart("Biggest Down", biggest_move_hist, "Date", "Biggest Down Count", _colors_down, height=_NARROW_HEIGHT, days=_compare_days, special_title_color="#FF4B4B")
 else:
     st.caption("**Biggest Down Count** — no data")
 
 # ── 9. Volatility (z-score + max-only highlight) ────────────────────────────
 if isinstance(globals().get("volatility_hist", None), pd.DataFrame) and not volatility_hist.empty:
     _colors = _zscore_outlier_colors(volatility_hist["Volatility Count"], check_max=True, check_min=False)
-    _render_bar_chart("Volatility", volatility_hist, "Date", "Volatility Count", _colors, height=_NARROW_HEIGHT, days=_compare_days)
+    _render_bar_chart("Volatility", volatility_hist, "Date", "Volatility Count", _colors, height=_NARROW_HEIGHT, days=_compare_days, special_title_color="#FF4B4B")
 else:
     st.caption("**Volatility Count** — no data")
 
 # ── 8. Value Trap (z-score + max-only highlight) ────────────────────────────
 if isinstance(globals().get("value_trap_hist", None), pd.DataFrame) and not value_trap_hist.empty:
     _colors = _zscore_outlier_colors(value_trap_hist["Value Trap Count"], check_max=True, check_min=False)
-    _render_bar_chart("Value Trap = MAG7 & MOAT", value_trap_hist, "Date", "Value Trap Count", _colors, height=_NARROW_HEIGHT, days=_compare_days)
+    _render_bar_chart("Value Trap = MAG7 & MOAT", value_trap_hist, "Date", "Value Trap Count", _colors, height=_NARROW_HEIGHT, days=_compare_days, special_title_color="#FF4B4B")
 else:
     st.caption("**Value Trap Count** — no data")
 
@@ -19801,37 +20548,37 @@ else:
 # ── 10. Gapper (z-score + max/min highlight) ────────────────────────────────
 if isinstance(globals().get("gapper_hist", None), pd.DataFrame) and not gapper_hist.empty:
     _colors = _zscore_outlier_colors(gapper_hist["Gapper Count"], check_max=True, check_min=True)
-    _render_bar_chart("Gapper = Earning Season Drift", gapper_hist, "Date", "Gapper Count", _colors, height=_NARROW_HEIGHT, days=_compare_days)
+    _render_bar_chart("Gapper = Earning Season Drift", gapper_hist, "Date", "Gapper Count", _colors, height=_NARROW_HEIGHT, days=_compare_days, special_title_color="#00FF00", low_title_color="#FF4B4B")
 else:
     st.caption("**Gapper Count** — no data")
 
 # ── 12. Early Bull (z-score + max-only highlight) ───────────────────────────
 if isinstance(globals().get("early_bull_hist", None), pd.DataFrame) and not early_bull_hist.empty:
     _colors = _zscore_outlier_colors(early_bull_hist["Early Bull Count"], check_max=True, check_min=False)
-    _render_bar_chart("Early Bull = Stage 1 -> 2", early_bull_hist, "Date", "Early Bull Count", _colors, height=_NARROW_HEIGHT, days=_compare_days)
+    _render_bar_chart("Early Bull = Stage 1 -> 2", early_bull_hist, "Date", "Early Bull Count", _colors, height=_NARROW_HEIGHT, days=_compare_days, special_title_color="#00FF00")
 else:
     st.caption("**Early Bull Count** — no data")
 
 # ── 4. Two Botak (z-score + max-only highlight) ─────────────────────────────
 if isinstance(globals().get("two_botak_hist", None), pd.DataFrame) and not two_botak_hist.empty:
     _colors = _zscore_outlier_colors(two_botak_hist["Two Botak Count"], check_max=True, check_min=False)
-    _render_bar_chart("Two Botak = Short term Group burst", two_botak_hist, "Date", "Two Botak Count", _colors, height=_NARROW_HEIGHT, days=_compare_days)
+    _render_bar_chart("Two Botak = Short term Group burst", two_botak_hist, "Date", "Two Botak Count", _colors, height=_NARROW_HEIGHT, days=_compare_days, special_title_color="#00FF00")
 else:
     st.caption("**Two Botak Count** — no data")
 
 # ── 5/6. 2x / 3x Engulfing (max-only, no z-score, matches original) ────────
 if isinstance(globals().get("engulf_hist", None), pd.DataFrame) and not engulf_hist.empty:
     _colors_2x = _max_only_colors(engulf_hist["2x Engulfing Count"])
-    _render_bar_chart("2x Engulfing = HL", engulf_hist, "Date", "2x Engulfing Count", _colors_2x, height=_NARROW_HEIGHT, days=_compare_days)
+    _render_bar_chart("2x Engulfing = HL", engulf_hist, "Date", "2x Engulfing Count", _colors_2x, height=_NARROW_HEIGHT, days=_compare_days, special_title_color="#00FF00")
     _colors_3x = _max_only_colors(engulf_hist["3x Engulfing Count"])
-    _render_bar_chart("3x Engulfing = HL", engulf_hist, "Date", "3x Engulfing Count", _colors_3x, height=_NARROW_HEIGHT, days=_compare_days)
+    _render_bar_chart("3x Engulfing = HL", engulf_hist, "Date", "3x Engulfing Count", _colors_3x, height=_NARROW_HEIGHT, days=_compare_days, special_title_color="#00FF00")
 else:
     st.caption("**2x/3x Engulfing Count** — no data")
 
 # ── 7. PowerTrend (z-score + max/min highlight) ─────────────────────────────
 if isinstance(globals().get("powertrend_hist", None), pd.DataFrame) and not powertrend_hist.empty:
     _colors = _zscore_outlier_colors(powertrend_hist["PowerTrend Count"], check_max=True, check_min=True)
-    _render_bar_chart("PowerTrend = Thematic Parabolic", powertrend_hist, "Date", "PowerTrend Count", _colors, height=_NARROW_HEIGHT, days=_compare_days)
+    _render_bar_chart("PowerTrend = Thematic Parabolic", powertrend_hist, "Date", "PowerTrend Count", _colors, height=_NARROW_HEIGHT, days=_compare_days, special_title_color="#00FF00", low_title_color="#FF4B4B")
 else:
     st.caption("**PowerTrend Count** — no data")
 
@@ -19897,7 +20644,8 @@ if isinstance(globals().get("valid_breakout_history_v1", None), pd.DataFrame) an
     )
     _render_bar_chart(
         "Breakout Count", valid_breakout_history_v1, "Date", "Valid Breakout Count",
-        _colors, height=_NARROW_HEIGHT, days=_compare_days
+        _colors, height=_NARROW_HEIGHT, days=_compare_days,
+        special_title_color="#00FF00",
     )
 else:
     st.caption("**Breakout Count** — no data")
@@ -21535,405 +22283,6 @@ if _timing_log:
     st.caption(f"Total measured wall-clock time: **{total_str}** across {len(_timing_log)} tracked calls")
 
 # ==============================================================================
-# BOTTOM HUNT — long bottom wick, closing below its own 50-day MA, with the
-# low poking far (>=1.5 ATR) below that MA. Ported from the user's Pine v5
-# snippet. Read-only, additive.
-# ==============================================================================
-@st.cache_data(ttl=3600)
-def compute_bottom_hunt(stocks_list, ticker_dfs, wick_pct=70.0, ma_len=50, atr_mult_threshold=1.5):
-    matches = []
-    for ticker in stocks_list:
-        try:
-            df = ticker_dfs.get(ticker)
-            if df is None or len(df) < ma_len + 15:
-                continue
-
-            close = df['Close']
-            open_ = df['Open']
-            high = df['High']
-            low = df['Low']
-
-            ma = close.rolling(ma_len).mean()
-
-            tr = pd.concat([
-                high - low,
-                (high - close.shift(1)).abs(),
-                (low - close.shift(1)).abs()
-            ], axis=1).max(axis=1)
-            atr_val = tr.rolling(14).mean()
-
-            c = close.iloc[-1]
-            o = open_.iloc[-1]
-            h = high.iloc[-1]
-            l = low.iloc[-1]
-            m = ma.iloc[-1]
-            atr_today = atr_val.iloc[-1]
-
-            if pd.isna(m) or pd.isna(atr_today) or atr_today == 0:
-                continue
-
-            below_ma = c < m
-
-            dist_from_ma = m - l  # how far the low poked below the MA
-            atr_multiple = dist_from_ma / atr_today
-            far_from_ma = atr_multiple >= atr_mult_threshold
-
-            range_total = h - l
-            body_bot = min(o, c)
-            bottom_wick = body_bot - l
-            bottom_wick_pct = (bottom_wick / range_total * 100) if range_total > 0 else 0
-
-            # cond1: ADR% band (same filter used elsewhere in the dashboard)
-            adr_pct = 100 * ((high / low).rolling(20).mean() - 1)
-            adr_today = adr_pct.iloc[-1]
-            cond1 = pd.notna(adr_today) and (2.95 <= adr_today < 8.05)
-
-            # dollarVolM >= 20 (50-day avg volume * close, in $M) — same as KY Indicator
-            dollar_vol_m = df['Volume'].rolling(50).mean().iloc[-1] * c / 1_000_000
-            dollar_vol_ok = pd.notna(dollar_vol_m) and dollar_vol_m >= 20
-
-            if (bottom_wick_pct >= wick_pct and below_ma and far_from_ma
-                    and 20 <= c < 3000 and cond1 and dollar_vol_ok):
-                matches.append(ticker)
-
-        except Exception:
-            continue
-
-    return sorted(matches)
-
-
-st.markdown("---")
-
-with st.spinner("Scanning for Bottom Hunt setups..."):
-    bottom_hunt_list = timed(
-        "compute_bottom_hunt",
-        compute_bottom_hunt,
-        stocks_tuple, ticker_dfs_shared
-    )
-
-render_section_header_with_copy(
-    lambda: st.markdown(f"<h4>🎯 Bottom Hunt Shooting Star <span style='color:{'#FF6B6B' if len(bottom_hunt_list) == 0 else 'inherit'}; font-weight:bold;'>({len(bottom_hunt_list)})</span></h4>", unsafe_allow_html=True),
-    bottom_hunt_list
-)
-
-if bottom_hunt_list:
-    bh_industry_counts, bh_ticker_industry = build_leader_industry_map(bottom_hunt_list, INDUSTRIES)
-    html_bh = ""
-    for sym in bottom_hunt_list:
-        industries = bh_ticker_industry.get(sym, [])
-        ranks = [industry_rank_map[ind] for ind in industries if ind in industry_rank_map]
-        is_top20_industry = any(r <= 20 for r in ranks) if ranks else False
-        glow_style = (
-            "box-shadow:0 0 8px 2px #FF4B4B; border:1px solid #FF4B4B;"
-            if is_top20_industry else ""
-        )
-        html_bh += setup_badge(sym, extra_style=glow_style)
-    st.markdown(html_bh, unsafe_allow_html=True)
-else:
-    st.info("None")
-
-# ==============================================================================
-# GAP UP 10%+ UNFILLED (LAST 30 DAYS) — ported from Pine v6 indicator.
-# Tracks the most recent qualifying gap-up bar's low, persisting until price
-# trades back below it (filled) or falls outside the lookback window. Flags
-# tickers where the gap is still unfilled, we're past the gap day itself, and
-# today's close has drifted back down to within riskPct of the gap low.
-# Read-only, additive.
-# ==============================================================================
-@st.cache_data(ttl=3600)
-def compute_gap_up_unfilled(stocks_list, ticker_dfs, gap_pct=5.0, risk_pct=5.0, lookback_bars=30, min_price=20):
-    matches = []
-    for ticker in stocks_list:
-        try:
-            df = ticker_dfs.get(ticker)
-            if df is None or len(df) < lookback_bars + 5:
-                continue
-
-            close = df['Close'].to_numpy()
-            high = df['High'].to_numpy()
-            low = df['Low'].to_numpy()
-            n = len(close)
-
-            gap_low = np.nan
-            gap_bar_idx = None
-            gap_unfilled = False
-
-            for i in range(1, n):
-                gap_up_pct = (low[i] - high[i - 1]) / high[i - 1] * 100
-                is_gap_up = gap_up_pct >= gap_pct
-
-                if is_gap_up:
-                    gap_low = low[i]
-                    gap_bar_idx = i
-                    gap_unfilled = True
-
-                if gap_unfilled and not np.isnan(gap_low) and low[i] < gap_low:
-                    gap_unfilled = False
-                    gap_low = np.nan
-                    gap_bar_idx = None
-
-            # ── Evaluate state at the LAST bar (mirrors barstate.islast) ──
-            last_idx = n - 1
-            if gap_bar_idx is None:
-                continue
-
-            bars_since_gap = last_idx - gap_bar_idx
-            within_lookback = bars_since_gap <= lookback_bars
-            still_unfilled = gap_unfilled and within_lookback
-
-            is_gap_up_today = (low[last_idx] - high[last_idx - 1]) / high[last_idx - 1] * 100 >= gap_pct
-            still_unfilled_after_gap_day = still_unfilled and not is_gap_up_today
-
-            if np.isnan(gap_low):
-                continue
-            close_to_gap_low_pct = (close[last_idx] - gap_low) / gap_low * 100
-            near_gap_low = 0 <= close_to_gap_low_pct <= risk_pct
-
-            still_unfilled_near_low = still_unfilled_after_gap_day and near_gap_low
-
-            # KY baseCond2 ($20M avg $vol, <3000, >50MA & >=200MA, ADR band)
-            if (still_unfilled_near_low and close[last_idx] >= min_price
-                    and base_cond2_ok(df['Close'], df['High'], df['Low'], df['Volume'])):
-                matches.append(ticker)
-
-        except Exception:
-            continue
-
-    return sorted(matches)
-
-
-st.markdown("---")
-
-with st.spinner("Scanning for Gap Up Unfilled setups..."):
-    gap_up_unfilled_list = timed(
-        "compute_gap_up_unfilled",
-        compute_gap_up_unfilled,
-        stocks_tuple, ticker_dfs_shared
-    )
-
-render_section_header_with_copy(
-    lambda: st.markdown(f"<h4>🧡 Gap Up Unfilled (Risk/Reward, EP/PEAD/DEP) <span style='color:{'#FF6B6B' if len(gap_up_unfilled_list) == 0 else 'inherit'}; font-weight:bold;'>({len(gap_up_unfilled_list)})</span></h4>", unsafe_allow_html=True),
-    gap_up_unfilled_list
-)
-
-if gap_up_unfilled_list:
-    gu_industry_counts, gu_ticker_industry = build_leader_industry_map(gap_up_unfilled_list, INDUSTRIES)
-    html_gu = ""
-    for sym in gap_up_unfilled_list:
-        industries = gu_ticker_industry.get(sym, [])
-        ranks = [industry_rank_map[ind] for ind in industries if ind in industry_rank_map]
-        is_top20_industry = any(r <= 20 for r in ranks) if ranks else False
-        glow_style = (
-            "box-shadow:0 0 8px 2px #FF4B4B; border:1px solid #FF4B4B;"
-            if is_top20_industry else ""
-        )
-        html_gu += setup_badge(sym, extra_style=glow_style)
-    st.markdown(html_gu, unsafe_allow_html=True)
-else:
-    st.info("None")
-# ==============================================================================
-# FUNDAMENTAL — William O'Neil EPS & Sales filter, ported from Pine v6
-# "EPS & Sales (O'Neil Filter)". Latest reported quarter vs same quarter a
-# year ago (YoY):
-#   1. EPS growth  >= min_eps %
-#   2. EPS > 0 in both quarters (a shrinking loss is not growth)
-#   3. Sales growth >= min_sales %
-#   4/5. Optional (OFF by default) EPS / Sales growth accelerating vs prior qtr
-# EPS = reported (adjusted) EPS per earnings event (same series as Pine's
-# earnings.actual). Sales = quarterly Total Revenue. Fetched once per 12h
-# (fundamentals only change on earnings), in parallel. Read-only, additive.
-# Badge "new" (gold) = latest earnings released within the last 7 days AND the
-# stock did not pass on the prior quarter (i.e. newly entered the list).
-# ==============================================================================
-def _oneil_pct(cur, prev):
-    if cur is None or prev is None or pd.isna(cur) or pd.isna(prev) or prev == 0:
-        return None
-    return (cur - prev) / abs(prev) * 100
-
-
-def _oneil_pass(eps, sal, L, R, min_eps, min_sales, need_acc_eps, need_acc_sales):
-    """Evaluate O'Neil test with eps[L] as latest EPS event and sal[R] as latest
-    revenue quarter. Mirrors the Pine 'pass' logic exactly (incl. sz >= 6)."""
-    if L < 5 or R < 4:
-        return False
-    eps0, eps4 = eps[L], eps[L - 4]
-    sal0, sal4 = sal[R], sal[R - 4]
-    gE = _oneil_pct(eps0, eps4)
-    gS = _oneil_pct(sal0, sal4)
-    eps_ok = gE is not None and eps0 > 0 and eps4 > 0 and gE >= min_eps
-    sal_ok = gS is not None and gS >= min_sales
-    acc_e = True
-    if need_acc_eps:
-        gEp = _oneil_pct(eps[L - 1], eps[L - 5])
-        acc_e = gEp is not None and gE is not None and gE > gEp
-    acc_s = True
-    if need_acc_sales:
-        gSp = _oneil_pct(sal[R - 1], sal[R - 5]) if R >= 5 else None
-        acc_s = gSp is not None and gS is not None and gS > gSp
-    return bool(eps_ok and sal_ok and acc_e and acc_s)
-
-
-def _fetch_oneil_one(sym, min_eps, min_sales, need_acc_eps, need_acc_sales):
-    """Returns (passes_now, is_new) or None if data unavailable."""
-    t = yf.Ticker(sym)
-    try:
-        ed = t.get_earnings_dates(limit=12)
-    except Exception:
-        time.sleep(1.5)                      # one retry (Yahoo throttling)
-        ed = yf.Ticker(sym).get_earnings_dates(limit=12)
-    if ed is None or ed.empty or "Reported EPS" not in ed.columns:
-        return None
-    ed = ed[ed["Reported EPS"].notna()].copy()
-    if ed.empty:
-        return None
-    ed.index = pd.to_datetime(ed.index, utc=True)
-    ed = ed.sort_index()
-    ed = ed[~ed.index.normalize().duplicated(keep="last")]   # one event per day
-    eps = [float(v) for v in ed["Reported EPS"].tolist()][-9:]  # Pine maxKeep = nQ+5
-    eps_dates = list(ed.index)[-9:]
-
-    q = t.quarterly_income_stmt
-    if q is None or q.empty or "Total Revenue" not in q.index:
-        return None
-    rev = q.loc["Total Revenue"].dropna()
-    rev.index = pd.to_datetime(rev.index)
-    rev = rev.sort_index()
-    if len(rev) < 5:
-        return None
-    sal = [float(v) for v in rev.tolist()]
-    rev_dates = list(rev.index)
-
-    # Revenue YoY must compare quarters ~1 year apart (no missing quarters).
-    def _yoy_ok(r):
-        return r >= 4 and 330 <= (rev_dates[r] - rev_dates[r - 4]).days <= 400
-
-    L, R = len(eps) - 1, len(sal) - 1
-    if not _yoy_ok(R):
-        return None
-    # Latest revenue quarter must belong to the latest earnings report
-    # (period end within 0..120 days before the release), else data is stale.
-    lag = (eps_dates[L].tz_convert(None).normalize() - rev_dates[R].normalize()).days
-    if not (0 <= lag <= 120):
-        return None
-
-    passes = _oneil_pass(eps, sal, L, R, min_eps, min_sales, need_acc_eps, need_acc_sales)
-    if not passes:
-        return (False, False)
-
-    days_since = (pd.Timestamp.now(tz="UTC") - eps_dates[L]).days
-    prev_pass = _yoy_ok(R - 1) and _oneil_pass(
-        eps, sal, L - 1, R - 1, min_eps, min_sales, need_acc_eps, need_acc_sales
-    )
-    is_new = days_since <= 7 and not prev_pass
-    return (True, is_new)
-
-
-@st.cache_resource(show_spinner=False)
-def _oneil_store():
-    """Process-wide per-ticker result store: {key: (fetched_ts, result)}.
-    Only successful fetches are stored, so throttled tickers retry next run."""
-    return {}
-
-
-def compute_oneil_fundamental(stocks_tuple_in, min_eps=25.0, min_sales=25.0,
-                              need_acc_eps=False, need_acc_sales=False,
-                              ttl_sec=43200, err_retry_sec=900, max_err_per_run=25):
-    """Per-ticker cached O'Neil scan. Successful results live 12h; failed
-    (rate-limited) tickers are retried after 15 min, and a run stops calling
-    Yahoo after max_err_per_run errors so page reruns never hang."""
-    from concurrent.futures import ThreadPoolExecutor
-    import threading
-
-    store = _oneil_store()
-    params = (min_eps, min_sales, need_acc_eps, need_acc_sales)
-    now = time.time()
-    syms = sorted(set(stocks_tuple_in))
-
-    def _stale(sym):
-        entry = store.get((sym, params))
-        if entry is None:
-            return True
-        age = now - entry[0]
-        return age > (err_retry_sec if entry[1] == "ERR" else ttl_sec)
-
-    todo = [s_ for s_ in syms if _stale(s_)]
-    lock = threading.Lock()
-    run_err = [0]
-
-    def _safe(sym):
-        if run_err[0] >= max_err_per_run:        # circuit breaker: Yahoo throttling
-            return sym, "ERR"
-        try:
-            return sym, _fetch_oneil_one(sym, *params)
-        except Exception:
-            with lock:
-                run_err[0] += 1
-            return sym, "ERR"
-
-    if todo:
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            for sym, res in ex.map(_safe, todo):
-                prev = store.get((sym, params))
-                if res == "ERR" and prev is not None and prev[1] != "ERR":
-                    # keep last good result; make it due for retry in err_retry_sec
-                    store[(sym, params)] = (now - ttl_sec + err_retry_sec, prev[1])
-                else:
-                    store[(sym, params)] = (now, res)
-
-    passed, new_syms, n_err = [], [], 0
-    for sym in syms:
-        res = store.get((sym, params), (0, "ERR"))[1]
-        if res == "ERR":
-            n_err += 1
-        elif res and res[0]:
-            passed.append(sym)
-            if res[1]:
-                new_syms.append(sym)
-    return passed, new_syms, n_err
-
-
-st.markdown("---")
-
-try:
-    with st.spinner("Scanning O'Neil fundamentals (EPS & Sales)..."):
-        oneil_list, oneil_new, oneil_err = timed(
-            "compute_oneil_fundamental",
-            compute_oneil_fundamental,
-            tuple(sorted(set(stocks_tuple)))
-        )
-    # Liquidity gate: price $20..$3000 and 50d avg $vol >= $20M
-    oneil_list = [s_ for s_ in oneil_list if liq_ok(ticker_dfs_shared.get(s_))]
-    oneil_new = [s_ for s_ in oneil_new if s_ in oneil_list]
-
-    render_section_header_with_copy(
-        lambda: st.markdown(f"#### 📑 Fundamental — O'Neil EPS & Sales ≥25% YoY ({len(oneil_list)})"),
-        oneil_list
-    )
-
-    if oneil_err:
-        st.caption(f"⚠️ {oneil_err} tickers could not be loaded from Yahoo (rate limit) — retried automatically after 15 min.")
-
-    if oneil_list:
-        _oneil_new_set = set(oneil_new)
-        _oneil_rank_map = industry_rank_map if "industry_rank_map" in globals() else {}
-        on_industry_counts, on_ticker_industry = build_leader_industry_map(oneil_list, INDUSTRIES)
-        html_on = ""
-        for sym in oneil_list:
-            industries = on_ticker_industry.get(sym, [])
-            ranks = [_oneil_rank_map[ind] for ind in industries if ind in _oneil_rank_map]
-            is_top20_industry = any(r <= 20 for r in ranks) if ranks else False
-            glow_style = (
-                "box-shadow:0 0 8px 2px #FF4B4B; border:1px solid #FF4B4B;"
-                if is_top20_industry else ""
-            )
-            html_on += setup_badge(sym, is_new=(sym in _oneil_new_set), extra_style=glow_style)
-        st.markdown(html_on, unsafe_allow_html=True)
-    else:
-        st.info("No stocks currently meet the O'Neil EPS & Sales criteria.")
-except Exception as _e:
-    st.warning(f"Fundamental section error: {_e}")
-
-# ==============================================================================
 # MARKET MONITOR — breadth & industry momentum (Kelileo-CUP-style methodology).
 # Independent section, read-only, additive. Own data path:
 #   * Universe: Nasdaq screener API (free, 1 call) — US common stocks + ADRs
@@ -22744,454 +23093,6 @@ try:
             )
 except Exception as _sbb_e:
     st.warning(f"Secular Bull Bear unavailable right now: {_sbb_e}")
-
-
-# ==============================================================================
-# FIRST PULLBACK AFTER NEW HIGH — read-only; reuses ticker_dfs_shared.
-# Logic (per ticker, on its latest bar):
-#   1. Breakout: first bar of the most recent new-high streak where Close exceeds
-#      the highest High of the prior 260 bars, and that bar is within the last
-#      FPB_LOOKBACK bars. Pivot = that prior 260-bar high (the breakout level).
-#   2. Pullback: latest bar's Low comes back to the pivot area (Low <= pivot*(1+tol)).
-#   3. "First": no bar between the breakout and today has already touched the
-#      pivot area, and no close since the breakout fell below pivot*(1-tol)
-#      (the breakout must still be holding).
-# Soft-fail; never affects other sections.
-# ==============================================================================
-FPB_LOOKBACK = 20
-FPB_52W_BARS = 260
-FPB_PIVOT_TOL = 0.03
-
-
-def _compute_first_pullback_after_high(ticker_dfs, tickers, lookback=FPB_LOOKBACK,
-                                       bars_52w=FPB_52W_BARS, tol=FPB_PIVOT_TOL):
-    hits = []
-    for t in tickers:
-        df = ticker_dfs.get(t) if isinstance(ticker_dfs, dict) else None
-        if df is None or not all(c in df for c in ("High", "Low", "Close")):
-            continue
-        if not liq_ok(df):  # price $20..$3000, 50d avg $vol >= $20M
-            continue
-        d = df[["High", "Low", "Close"]].dropna()
-        n = len(d)
-        if n < bars_52w + lookback + 1:
-            continue
-        hi = d["High"].values
-        lo = d["Low"].values
-        cl = d["Close"].values
-
-        def _is_nh(i):
-            return i >= bars_52w and cl[i] > hi[i - bars_52w:i].max()
-
-        bo = None
-        for i in range(n - 1 - lookback, n - 1):  # breakout can't be today
-            if _is_nh(i):
-                bo = i
-                break
-        if bo is None:
-            continue
-        while bo > bars_52w and _is_nh(bo - 1):  # walk back to start of streak
-            bo -= 1
-        if n - 1 - bo > lookback:
-            continue
-        pivot = float(hi[bo - bars_52w:bo].max())
-        upper = pivot * (1 + tol)
-        lower = pivot * (1 - tol)
-        post_lo = lo[bo + 1:]
-        post_cl = cl[bo + 1:]
-        if len(post_lo) == 0:
-            continue
-        if (post_cl < lower).any():          # breakout failed
-            continue
-        if (post_lo[:-1] <= upper).any():    # pivot already retested earlier
-            continue
-        if post_lo[-1] <= upper:             # today is the first pullback to pivot
-            hits.append(t)
-    return sorted(hits)
-
-
-st.markdown("---")
-try:
-    _fpb_hits = _compute_first_pullback_after_high(
-        ticker_dfs_shared, sorted(set(KNOWN_STOCKS))
-    )
-    st.markdown(
-        f"<h3 style='margin-bottom:0;'>First Pullback After New High <span style='color:{'#FF6B6B' if len(_fpb_hits) == 0 else 'inherit'}; font-weight:bold;'>({len(_fpb_hits)})</span> "
-        "<span style='font-size:12px;font-weight:normal;color:#888;'>if market permitted "
-        f"(New 52-week high breakout within last {FPB_LOOKBACK} bars; today is the first "
-        f"pullback to the breakout pivot area (±{FPB_PIVOT_TOL * 100:.0f}%) with the breakout still holding.)</span></h3>",
-        unsafe_allow_html=True,
-    )
-    if _fpb_hits:
-        st.markdown(
-            "".join(setup_badge(_t) for _t in _fpb_hits),
-            unsafe_allow_html=True,
-        )
-    else:
-        #st.write("None")
-        st.info("None")
-except Exception as _fpb_e:
-    st.warning(f"First Pullback After New High unavailable right now: {_fpb_e}")
-
-
-# ==============================================================================
-# 21EMA / 50MA CONFLUENCE PULLBACK — KNOWN_STOCKS that already qualify for the
-# 21ema_cloud setup (the normal 21ema pullback, cloud21ema_all), PLUS one more
-# condition: the 21 EMA sits near the 50 SMA so the two act as one support
-# zone (confluence). "Near" = |EMA21 - SMA50| <= CONFLUENCE_MAX_ATR x ATR(14),
-# using the same EMA21 (close), SMA50 (close) and ATR(14) definitions as the
-# 21ema_cloud / buyable logic. Read-only: no other section's lists change.
-# ==============================================================================
-CONFLUENCE_MAX_ATR = 1.0
-
-
-def _compute_ema21_ma50_confluence(ticker_dfs, tickers, max_atr):
-    """Return [(ticker, gap_in_ATR)] where the 21 EMA is within max_atr x
-    ATR(14) of the 50 SMA on the latest bar, tightest confluence first."""
-    hits = []
-    for t in tickers:
-        df = ticker_dfs.get(t)
-        if df is None or len(df) < 50 or not {"High", "Low", "Close"} <= set(df.columns):
-            continue
-        if not liq_ok(df):  # price $20..$3000, 50d avg $vol >= $20M
-            continue
-        close, high, low = df["Close"], df["High"], df["Low"]
-        ema21 = close.ewm(span=21, adjust=False).mean().iloc[-1]
-        sma50 = close.rolling(50).mean().iloc[-1]
-        tr = pd.concat([
-            high - low,
-            (high - close.shift(1)).abs(),
-            (low - close.shift(1)).abs()
-        ], axis=1).max(axis=1)
-        atr14 = tr.rolling(14).mean().iloc[-1]
-        if pd.isna(ema21) or pd.isna(sma50) or pd.isna(atr14) or atr14 <= 0:
-            continue
-        gap_atr = abs(ema21 - sma50) / atr14
-        if gap_atr <= max_atr:
-            hits.append((t, float(gap_atr)))
-    return sorted(hits, key=lambda x: (x[1], x[0]))
-
-
-st.markdown("---")
-try:
-    _conf_universe = sorted(set(cloud21ema_all) & set(KNOWN_STOCKS))
-    _conf_hits = _compute_ema21_ma50_confluence(
-        ticker_dfs_shared, _conf_universe, CONFLUENCE_MAX_ATR
-    )
-    st.markdown(
-        f"<h3 style='margin-bottom:0;'>21EMA + 50MA Confluence Pullback <span style='color:{'#FF6B6B' if len(_conf_hits) == 0 else 'inherit'}; font-weight:bold;'>({len(_conf_hits)})</span> "
-        "<span style='font-size:12px;font-weight:normal;color:#888;'>"
-        f"(21ema_cloud pullback, 21 EMA within {CONFLUENCE_MAX_ATR:g} ATR of 50 MA)</span></h3>",
-        unsafe_allow_html=True,
-    )
-    if _conf_hits:
-        st.markdown(
-            "".join(setup_badge(_t) for _t, _gap in _conf_hits),
-            unsafe_allow_html=True,
-        )
-    else:
-        st.info("None")
-except Exception as _conf_e:
-    st.warning(f"21EMA + 50MA Confluence Pullback unavailable right now: {_conf_e}")
-
-# ==============================================================================
-# FOLLOW-THROUGH DAY (IBD) — SPY / QQQ / SMH / IWM
-#
-# IBD rules ("What Is A Follow-Through Day?", investors.com, 03/23/2026):
-#   * Only looked for DURING A MARKET CORRECTION. In a confirmed uptrend there
-#     is nothing to "follow through" from, so no FTD is checked.
-#   * Rally attempt Day 1 = the index closes up from the previous session.
-#     Neither volume nor the size of the gain matters.
-#   * The attempt stays alive only while the index does not undercut the
-#     rally low (the lowest low of the correction, which Day 1 bounced from).
-#     Down days in between are fine. A new low voids the attempt, becomes the
-#     new rally low, and the count restarts at the next up close.
-#   * FTD = on Day 4 or later of the attempt (no upper limit; IBD's examples
-#     are Day 8 and Day 16), a strong gain on volume higher than the previous
-#     day. The article doesn't put a number on "strong", so FTD_MIN_GAIN_PCT
-#     is a setting. The market is then back in a "confirmed uptrend".
-#   * Treated here as failed if the index later undercuts that rally low,
-#     which puts it back in correction (a new rally attempt is needed).
-# The article doesn't define when a correction begins, so the objective
-# proxy used here is: close falls FTD_CORRECTION_PCT or more below its
-# highest close of the last FTD_PEAK_LOOKBACK sessions, counting only closes
-# since the most recent FTD.
-#
-# ftd_history.txt in the PUBLIC repo: same format/pattern as dist_history.txt.
-# One line per trading day, "YYYY-MM-DD,<value>", from FTD_FILE_TICKERS
-# (SPY, QQQ) only — SMH / IWM boxes are display only:
-#   yes = FTD today, or the trading day right after an FTD
-#   no  = in correction (no rally attempt yet, or attempt with no FTD today)
-#   na  = rest of the uptrend (not searching for an FTD)
-# SPY + QQQ combined: yes if at least FTD_MIN_INDEXES say yes, else no if
-# either is in correction, else na.
-# Lazy write, soft-fail.
-# ==============================================================================
-FTD_TICKERS = ["SPY", "QQQ", "SMH", "IWM"]
-FTD_MIN_GAIN_PCT = 1.2       # "strong gain" (article gives no number; 1.2% is IBD's usual floor)
-# Per-ticker overrides of FTD_MIN_GAIN_PCT; tickers not listed use the default.
-FTD_MIN_GAIN_PCT_BY_TICKER = {"SPY": 1.0, "QQQ": 1.1}
-FTD_MIN_DAY = 4              # earliest rally-attempt day that can be an FTD
-FTD_CORRECTION_PCT = 10.0    # drawdown from the peak that counts as a correction
-FTD_PEAK_LOOKBACK = 252      # ~1 year of sessions for the peak
-FTD_FILE_TICKERS = ["SPY", "QQQ"]   # only these decide ftd_history.txt yes/no
-FTD_MIN_INDEXES = 1          # IBD: one major index's FTD (S&P or Nasdaq) is enough
-FTD_HISTORY_PUBLIC_FILEPATH = "ftd_history.txt"
-
-
-def _ftd_min_gain(ticker):
-    return FTD_MIN_GAIN_PCT_BY_TICKER.get(ticker, FTD_MIN_GAIN_PCT)
-
-
-def _ftd_scan(df, min_gain_pct=FTD_MIN_GAIN_PCT):
-    """Run the IBD follow-through-day state machine over a daily OHLCV frame.
-    Returns dict: ftd_dates (list of 'YYYY-MM-DD'), today_ftd (bool),
-    state ('uptrend' / 'correction'), rally_day (int, 0 = no attempt yet)."""
-    close = df["Close"].to_numpy(dtype=float)
-    high = df["High"].to_numpy(dtype=float)
-    low = df["Low"].to_numpy(dtype=float)
-    vol = df["Volume"].to_numpy(dtype=float)
-    dates = [pd.Timestamp(d).date().isoformat() for d in df.index]
-    n = len(df)
-
-    state = "uptrend"
-    rally_low = None      # lowest low of the current / last correction (the rally low)
-    rally_day = 0         # 0 = no rally attempt running
-    last_ftd_i = 0        # bar index of the most recent FTD
-    ftd_dates = []
-
-    for i in range(1, n):
-        up_close = close[i] > close[i - 1]
-
-        if state == "uptrend":
-            # FTD failure: undercutting the rally low the FTD came from = back in correction.
-            failed = rally_low is not None and low[i] < rally_low
-            # Peak = highest close of the last FTD_PEAK_LOOKBACK sessions, but
-            # never older than the last FTD: a new correction needs a fresh
-            # drop from the new rally's high, not from the pre-correction high.
-            start = max(0, i - FTD_PEAK_LOOKBACK + 1, last_ftd_i)
-            peak = close[start:i + 1].max()
-            if failed or close[i] <= peak * (1 - FTD_CORRECTION_PCT / 100):
-                state, rally_day, rally_low = "correction", 0, low[i]
-            continue
-
-        # state == "correction"
-        if low[i] < rally_low:
-            # New correction low: any running attempt is void, and this is the
-            # new rally low the next attempt has to hold.
-            rally_low, rally_day = low[i], 0
-        if rally_day == 0:
-            if up_close:                     # Day 1: any up close, size/volume irrelevant
-                rally_day = 1
-            continue
-        rally_day += 1
-        # Rounded to 2 decimals like TradingView's displayed change, so e.g.
-        # 1.09987% (shown as 1.10%) passes a 1.1% threshold.
-        gain_pct = round((close[i] / close[i - 1] - 1) * 100, 2)
-        if rally_day >= FTD_MIN_DAY and gain_pct >= min_gain_pct and vol[i] > vol[i - 1]:
-            ftd_dates.append(dates[i])
-            state, rally_day, last_ftd_i = "uptrend", 0, i
-
-    return {
-        "ftd_dates": ftd_dates,
-        "today_ftd": bool(ftd_dates) and ftd_dates[-1] == dates[-1],
-        "state": state,
-        "rally_day": rally_day,
-        "last_date": dates[-1] if dates else None,
-        # trading days since the last FTD (0 = today), None if no FTD found
-        "bars_since_ftd": (n - 1 - last_ftd_i) if ftd_dates else None,
-    }
-
-
-def _ftd_file_status(res):
-    """yes / no / na for one ticker on its latest bar:
-    yes = FTD today, or the trading day right after an FTD (still in uptrend)
-    no  = in correction (with or without a rally attempt running)
-    na  = rest of the uptrend (not searching for an FTD)"""
-    if res["state"] == "correction":
-        return "no"
-    if res["bars_since_ftd"] in (0, 1):
-        return "yes"
-    return "na"
-
-
-def _ftd_fill_last_bar(df, ticker):
-    """Yahoo's daily history sometimes leaves the latest bar's prices empty (NaN)
-    for hours after the close, which would drop that day from the scan. Fill it
-    from the quote, which has the official regular-session values, but only when
-    the quote is for that same date."""
-    if df.empty or not df.iloc[-1][["Open", "High", "Low", "Close"]].isna().any():
-        return df
-    try:
-        q = yf.Ticker(ticker).info
-        q_date = pd.Timestamp(q["regularMarketTime"], unit="s", tz="UTC").tz_convert("America/New_York").date()
-        if q_date != pd.Timestamp(df.index[-1]).date():
-            return df
-        df = df.copy()
-        df.loc[df.index[-1], ["Open", "High", "Low", "Close", "Volume"]] = [
-            q["regularMarketOpen"], q["regularMarketDayHigh"], q["regularMarketDayLow"],
-            q["regularMarketPrice"], q["regularMarketVolume"],
-        ]
-    except Exception:
-        pass                                 # soft-fail: the empty bar is dropped as before
-    return df
-
-
-@st.cache_data(ttl=3600)
-def compute_follow_through_day(ticker):
-    df = yf.download(ticker, period="2y", interval="1d", progress=False, auto_adjust=True)
-    df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
-    df = _ftd_fill_last_bar(df[["Open", "High", "Low", "Close", "Volume"]], ticker).dropna()
-    df = df[df["Volume"] > 0]
-    if len(df) < FTD_PEAK_LOOKBACK + 5:
-        return None
-    return _ftd_scan(df, _ftd_min_gain(ticker))
-
-
-def _ftd_box_html(ticker, res):
-    if res is None:
-        bg, border, text_color = "#1e1e1e", "#333", "#888"
-        big, sub = "--", "data unavailable"
-    else:
-        if res["today_ftd"]:
-            bg, border, text_color = "#0d2818", "#1a4a2e", "#00e676"
-        else:
-            bg, border, text_color = "#1e1e1e", "#333", "#888"
-        big = res["ftd_dates"][-1] if res["ftd_dates"] else "--"
-        if res["today_ftd"]:
-            sub = "Follow-through day TODAY"
-        elif res["state"] == "uptrend":
-            sub = "Uptrend · not looking for an FTD"
-        elif res["rally_day"] > 0:
-            sub = f"Correction · rally attempt day {res['rally_day']}"
-        else:
-            sub = "Correction · no rally attempt yet"
-    return f"""
-    <div style="background:{bg}; border:2px solid {border}; border-radius:8px;
-                padding:12px; min-height:102px;">
-        <div style="font-size:14px; font-weight:bold; color:{text_color}; margin-bottom:6px;">
-            {ticker} Follow-Through Day
-        </div>
-        <div style="font-size:22px; font-weight:900; color:{text_color}; margin-bottom:6px;">
-            {big}
-        </div>
-        <div style="font-size:11px; color:#ccc; line-height:1.4; word-wrap:break-word;">
-            last FTD · {sub}
-        </div>
-    </div>
-    """
-
-
-@st.cache_resource(show_spinner=False)
-def _ftd_history_memo():
-    """Process-wide memo of the last (date, value) successfully saved."""
-    return {}
-
-
-_FTD_HISTORY_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}),(yes|no|na)$")
-
-
-def _parse_ftd_history_txt(text):
-    """Like _parse_dist_history_txt, but also keeps 'na' lines."""
-    rows = {}
-    for line in text.splitlines():
-        m = _FTD_HISTORY_LINE_RE.match(line.strip())
-        if m:
-            rows[m.group(1)] = m.group(2)
-    return rows
-
-
-def save_ftd_history_to_public_repo(date_str, value):
-    """Upsert 'date_str,value' into ftd_history.txt (public repo). Same pattern
-    as save_dist_history_to_public_repo."""
-    repo   = st.secrets.get("GITHUB_PUBLIC_REPO")
-    branch = st.secrets.get("GITHUB_PUBLIC_BRANCH", "main")
-    if not repo or not (st.secrets.get("GITHUB_PUBLIC_TOKEN") or st.secrets.get("GITHUB_TOKEN")):
-        return False
-
-    url = f"{GITHUB_API}/repos/{repo}/contents/{FTD_HISTORY_PUBLIC_FILEPATH}"
-    resp = requests.get(url, headers=_github_public_headers(), params={"ref": branch}, timeout=10)
-
-    sha, rows = None, {}
-    if resp.status_code == 200:
-        data = resp.json()
-        sha = data.get("sha")
-        rows = _parse_ftd_history_txt(base64.b64decode(data["content"]).decode())
-    elif resp.status_code != 404:
-        return False
-
-    if rows.get(date_str) == value:
-        return True                      # lazy: nothing changed, no commit
-
-    rows[date_str] = value
-    content_str = "\n".join(f"{d},{rows[d]}" for d in sorted(rows))   # same format as dist_history.txt
-    payload = {
-        "message": f"Update Follow-Through Day history — {date_str},{value}",
-        "content": base64.b64encode(content_str.encode()).decode(),
-        "branch": branch,
-    }
-    if sha:
-        payload["sha"] = sha
-    put_resp = requests.put(url, headers=_github_public_headers(), json=payload, timeout=10)
-    return put_resp.status_code in (200, 201)
-
-
-def _persist_ftd_history(ftd_results):
-    # Only SPY / QQQ decide the file's yes/no; SMH / IWM boxes are display only.
-    valid = [ftd_results.get(t) for t in FTD_FILE_TICKERS if ftd_results.get(t) is not None]
-    if not valid:
-        return False
-    statuses = [_ftd_file_status(r) for r in valid]
-    if statuses.count("yes") >= FTD_MIN_INDEXES:
-        value = "yes"
-    elif "no" in statuses:
-        value = "no"
-    else:
-        value = "na"
-    spy = ftd_results.get("SPY")
-    date_str = (spy or valid[0])["last_date"]
-
-    memo = _ftd_history_memo()
-    if memo.get("last") == (date_str, value):
-        return True
-    try:
-        ok = save_ftd_history_to_public_repo(date_str, value)
-    except Exception as _exc:
-        notify_github_push_failure("ftd_history.txt", _exc)
-        raise
-    if not ok:
-        notify_github_push_failure("ftd_history.txt", "GitHub error or config missing")
-    if ok:
-        memo["last"] = (date_str, value)
-    return ok
-
-
-st.markdown("---")
-st.markdown(
-    "#### 📈 Follow-Through Day (IBD) "
-    "<span style='font-size:12px;font-weight:normal;color:#888;'>"
-    f"(rally day {FTD_MIN_DAY}+, up ≥"
-    + " / ".join(f"{_ftd_min_gain(t):g}% {t}" for t in FTD_TICKERS)
-    + " on higher volume, "
-    f"only while in correction: ≥{FTD_CORRECTION_PCT:g}% off {FTD_PEAK_LOOKBACK}-day high)</span>",
-    unsafe_allow_html=True,
-)
-try:
-    _ftd_results = {}
-    for _t in FTD_TICKERS:
-        try:
-            _ftd_results[_t] = timed(f"compute_ftd_{_t}", compute_follow_through_day, _t)
-        except Exception:
-            _ftd_results[_t] = None
-    for _col, _t in zip(st.columns(4), FTD_TICKERS):
-        with _col:
-            st.markdown(_ftd_box_html(_t, _ftd_results[_t]), unsafe_allow_html=True)
-    try:
-        timed("save_ftd_history_to_public_repo", _persist_ftd_history, _ftd_results)
-    except Exception:
-        pass   # soft-fail: never affect the rest of the page
-except Exception as _ftd_e:
-    st.warning(f"Follow-Through Day unavailable right now: {_ftd_e}")
 
 
 # ==========================================================================
@@ -24515,3 +24416,139 @@ try:
             )
 except Exception as _gt_e:
     st.warning(f"Gap Tracker unavailable right now: {_gt_e}")
+
+
+# ==============================================================================
+# 27. LEVERAGED ETF BULL/BEAR TABLE — badge colored by underlying's setup category
+# NOTE: financecharts.com's screener blocks automated fetches (bot detection),
+# so this uses a curated list of major/liquid leveraged & single-stock ETFs
+# (Direxion/ProShares/GraniteShares/T-Rex) instead of scraping that page live.
+# This corner of the ETF market delists/splits often — verify periodically.
+# ==============================================================================
+st.markdown("---")
+# Copy button (filled in later, once the colored-badge tickers are known —
+# see _lev_colored_tickers below) sits in the adjacent narrow column.
+_lev_col_title, _lev_col_copy = st.columns([30, 1])
+_lev_title_ph = _lev_col_title.empty()
+_lev_copy_ph = _lev_col_copy.empty()
+_lev_title_ph.markdown(
+    """
+    <h4>
+        🎢 Leveraged ETF Bull / Bear Table
+        <span style="color:#888; font-size:12px;">(Require precision + conducive market conditions)</span>
+    </h4>
+    """,
+    unsafe_allow_html=True
+)
+
+
+@st.cache_data(ttl=3600)
+def fetch_leveraged_etf_dollar_volume(lev_tuple):
+    """20-day avg dollar volume (Close * Volume) per ticker. Silently skips
+    any ticker yfinance can't resolve (delisted/renamed) instead of failing."""
+    try:
+        raw = yf.download(list(lev_tuple), period="1mo", interval="1d",
+                           progress=False, auto_adjust=True)
+    except Exception:
+        return {}
+    result = {}
+    for t in lev_tuple:
+        try:
+            if isinstance(raw.columns, pd.MultiIndex):
+                c = raw['Close'][t].dropna()
+                v = raw['Volume'][t].dropna()
+            else:
+                c = raw['Close'].dropna()
+                v = raw['Volume'].dropna()
+            if c.empty or v.empty:
+                continue
+            dv = (c * v).tail(20).mean()
+            if pd.notna(dv) and dv > 0:
+                result[t] = float(dv)
+        except Exception:
+            continue
+    return result
+
+_lev_tickers_tuple = tuple(LEVERAGED_ETF_MAP.keys())
+lev_dollar_vol = timed(
+    "fetch_leveraged_etf_dollar_volume", fetch_leveraged_etf_dollar_volume, _lev_tickers_tuple
+)
+
+def _lev_badge(display_sym, underlying_sym, direction):
+    """Colored like setup_badge(), but keyed off the UNDERLYING ticker's
+    current setup category — only applied to the Bull side. Bear badges
+    always use the neutral red styling regardless of underlying setup."""
+    if direction == "bull":
+        if underlying_sym in ma50bounce_all:
+            return (f'<div class="ticker-badge orange-badge">'
+                    f'<span style="color:#111111;font-weight:bold;">{display_sym}</span></div>')
+        if underlying_sym in cloudwick_all:
+            return (f'<div class="ticker-badge aqua-badge">'
+                    f'<span style="color:#000000;font-weight:bold;">{display_sym}</span></div>')
+        if underlying_sym in cloud21ema_all:
+            return (f'<div class="ticker-badge purple-badge">'
+                    f'<span style="color:#000000;font-weight:bold;">{display_sym}</span></div>')
+        if underlying_sym in cloud_valid_syms:
+            return (f'<div class="ticker-badge" style="background-color:#378ADD;border:1px solid #378ADD;">'
+                    f'<span style="color:#111111;font-weight:bold;">{display_sym}</span></div>')
+
+    default_bg, default_border, default_color = (
+        ("#1b3a2e", "#2e7d52", "#9be8b8") if direction == "bull" else ("#3a1b1b", "#a13a3a", "#f0a8a8")
+    )
+    return (f'<div class="ticker-badge" style="background-color:{default_bg};border:1px solid {default_border};">'
+            f'<span style="color:{default_color};font-weight:bold;">{display_sym}</span></div>')
+
+def _lev_has_colored_bg(underlying_sym):
+    """True exactly when _lev_badge() above would give this ticker's BULL
+    badge one of the special setup-category backgrounds (orange/aqua/purple/
+    blue) instead of the plain neutral bull-green — bear badges never get
+    these colors, so bear tickers are always excluded."""
+    return underlying_sym in (ma50bounce_all | cloudwick_all | cloud21ema_all | cloud_valid_syms)
+
+
+bull_map = {t: u for t, (u, d) in LEVERAGED_ETF_MAP.items() if d == "bull"}
+bear_map = {t: u for t, (u, d) in LEVERAGED_ETF_MAP.items() if d == "bear"}
+
+rows_html = ""
+_lev_colored_tickers = []
+for tier_label, tier_fn in VOL_TIERS:
+    bull_syms = sorted([t for t in bull_map if t in lev_dollar_vol and tier_fn(lev_dollar_vol[t])],
+                        key=lambda t: -lev_dollar_vol[t])
+    bear_syms = sorted([t for t in bear_map if t in lev_dollar_vol and tier_fn(lev_dollar_vol[t])],
+                        key=lambda t: -lev_dollar_vol[t])
+    _lev_colored_tickers.extend(t for t in bull_syms if _lev_has_colored_bg(bull_map[t]))
+    bull_html = "".join(_lev_badge(t, bull_map[t], "bull") for t in bull_syms) or "<span style='color:#555;'>—</span>"
+    bear_html = "".join(_lev_badge(t, bear_map[t], "bear") for t in bear_syms) or "<span style='color:#555;'>—</span>"
+    rows_html += (
+        f"<tr>"
+        f"<td style='padding:8px;color:#888;font-weight:bold;white-space:nowrap;vertical-align:top;'>{tier_label}</td>"
+        f"<td style='padding:8px;vertical-align:top;'>{bull_html}</td>"
+        f"<td style='padding:8px;vertical-align:top;'>{bear_html}</td>"
+        f"</tr>"
+    )
+
+if _lev_colored_tickers:
+    with _lev_copy_ph.container():
+        render_copy_button(_lev_colored_tickers)
+
+st.markdown(
+    f"""
+    <div style="overflow-x:auto; background:#0e1117; border-radius:6px;">
+    <table style="width:100%; border-collapse:collapse;">
+    <thead><tr>
+    <th style="text-align:left; padding:8px; width:130px;">Avg $ Volume</th>
+    <th style="text-align:left; padding:8px; color:#00FF00;">🟢 Bull</th>
+    <th style="text-align:left; padding:8px; color:#FF4B4B;">🔴 Bear</th>
+    </tr></thead>
+    <tbody>{rows_html}</tbody>
+    </table>
+    </div>
+    """,
+    unsafe_allow_html=True
+)
+# st.caption(
+#     "Badge color follows the underlying ticker's current setup (aqua=21ema_wick, "
+#     "purple=21ema_cloud, orange=50ma_bounce, blue=cloud_valid); neutral green/red "
+#     "otherwise. Curated list, not live-scraped from financecharts.com — verify "
+#     "tickers before trading, this corner of the ETF market delists/splits often."
+# )
