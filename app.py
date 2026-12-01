@@ -22793,13 +22793,15 @@ except Exception as _conf_e:
 #     is nothing to "follow through" from, so no FTD is checked.
 #   * Rally attempt Day 1 = the index closes up from the previous session.
 #     Neither volume nor the size of the gain matters.
-#   * The attempt stays alive only while the index does not undercut the low
-#     of Day 1; if it does, the count restarts at the next up close.
+#   * The attempt stays alive only while the index does not undercut the
+#     rally low (the lowest low of the correction, which Day 1 bounced from).
+#     Down days in between are fine. A new low voids the attempt, becomes the
+#     new rally low, and the count restarts at the next up close.
 #   * FTD = on Day 4 or later of the attempt (no upper limit; IBD's examples
 #     are Day 8 and Day 16), a strong gain on volume higher than the previous
 #     day. The article doesn't put a number on "strong", so FTD_MIN_GAIN_PCT
 #     is a setting. The market is then back in a "confirmed uptrend".
-#   * Treated here as failed if the index later undercuts that Day-1 low,
+#   * Treated here as failed if the index later undercuts that rally low,
 #     which puts it back in correction (a new rally attempt is needed).
 # The article doesn't define when a correction begins, so the objective
 # proxy used here is: close falls FTD_CORRECTION_PCT or more below its
@@ -22844,7 +22846,7 @@ def _ftd_scan(df, min_gain_pct=FTD_MIN_GAIN_PCT):
     n = len(df)
 
     state = "uptrend"
-    day1_low = None       # low of Day 1 of the current / last rally attempt
+    rally_low = None      # lowest low of the current / last correction (the rally low)
     rally_day = 0         # 0 = no rally attempt running
     last_ftd_i = 0        # bar index of the most recent FTD
     ftd_dates = []
@@ -22853,23 +22855,25 @@ def _ftd_scan(df, min_gain_pct=FTD_MIN_GAIN_PCT):
         up_close = close[i] > close[i - 1]
 
         if state == "uptrend":
-            # FTD failure: undercutting the rally's Day-1 low = back in correction.
-            failed = day1_low is not None and low[i] < day1_low
+            # FTD failure: undercutting the rally low the FTD came from = back in correction.
+            failed = rally_low is not None and low[i] < rally_low
             # Peak = highest close of the last FTD_PEAK_LOOKBACK sessions, but
             # never older than the last FTD: a new correction needs a fresh
             # drop from the new rally's high, not from the pre-correction high.
             start = max(0, i - FTD_PEAK_LOOKBACK + 1, last_ftd_i)
             peak = close[start:i + 1].max()
             if failed or close[i] <= peak * (1 - FTD_CORRECTION_PCT / 100):
-                state, rally_day, day1_low = "correction", 0, None
+                state, rally_day, rally_low = "correction", 0, low[i]
             continue
 
         # state == "correction"
-        if rally_day > 0 and low[i] < day1_low:
-            rally_day, day1_low = 0, None    # attempt undercut Day 1's low: void
+        if low[i] < rally_low:
+            # New correction low: any running attempt is void, and this is the
+            # new rally low the next attempt has to hold.
+            rally_low, rally_day = low[i], 0
         if rally_day == 0:
             if up_close:                     # Day 1: any up close, size/volume irrelevant
-                rally_day, day1_low = 1, low[i]
+                rally_day = 1
             continue
         rally_day += 1
         # Rounded to 2 decimals like TradingView's displayed change, so e.g.
