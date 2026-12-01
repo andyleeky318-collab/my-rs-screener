@@ -18,6 +18,57 @@ from plotly.subplots import make_subplots
 
 GITHUB_API = "https://api.github.com"
 
+
+# Mirrors KY Indicator (Pine) `baseCond2`:
+#   close >= 20 and close < 3000 and ma_50_and_200 (fiftyday_percent2 > 0 and close >= sma200)
+#   and dollarVolM >= 20 (50d avg volume * close >= $20M) and cond1 (ADR% 2.95..8.05)
+def base_cond2_series(close, high, low, volume):
+    close = close.astype(float)
+    sma50 = close.rolling(50).mean()
+    sma200 = close.rolling(200).mean()
+    fifty_pct2 = np.trunc(((close - sma50) / sma50) * 100 * 10) / 10
+    adr = 100 * ((high / low).rolling(20).mean() - 1)
+    dollar_vol_m = volume.astype(float).rolling(50).mean() * close / 1_000_000
+    cond = (
+        (close >= 20) & (close < 3000)
+        & (fifty_pct2 > 0) & (close >= sma200)
+        & (dollar_vol_m >= 20)
+        & (adr >= 2.95) & (adr < 8.05)
+    )
+    return cond.fillna(False).astype(bool)
+
+
+# Liquidity filter applied to every stock section (KY Indicator):
+#   close >= 20 and close < 3000 and dollarVolM >= 20 (ta.sma(volume, 50) * close / 1e6)
+LIQ_MIN_PRICE = 20
+LIQ_MAX_PRICE = 3000
+LIQ_MIN_DOLLAR_VOL_M = 20
+
+
+def liq_series(close, volume):
+    close = close.astype(float)
+    dollar_vol_m = volume.astype(float).rolling(50).mean() * close / 1_000_000
+    cond = (close >= LIQ_MIN_PRICE) & (close < LIQ_MAX_PRICE) & (dollar_vol_m >= LIQ_MIN_DOLLAR_VOL_M)
+    return cond.fillna(False).astype(bool)
+
+
+def liq_ok(df, idx=-1):
+    try:
+        if df is None or 'Close' not in df or 'Volume' not in df:
+            return False
+        s = liq_series(df['Close'], df['Volume'])
+        return bool(s.iloc[idx]) if len(s) >= abs(idx) else False
+    except Exception:
+        return False
+
+
+def base_cond2_ok(close, high, low, volume, idx=-1):
+    try:
+        s = base_cond2_series(close, high, low, volume)
+        return bool(s.iloc[idx]) if len(s) >= abs(idx) else False
+    except Exception:
+        return False
+
 # Defined up here (not next to the trending-history helpers) because Streamlit
 # runs this file top to bottom, and sections like Breakout Health call it
 # before that point. Calling it there used to raise a NameError that their
@@ -745,11 +796,12 @@ def compute_breadth_and_stage(stocks_list, ticker_dfs, benchmark_df_input):
 
                 total_processed += 1
 
-                # 1. New High / New Low (only include stocks trading above $20)
-                if currentClose >= 20 and currentClose >= high_of_52week:
+                # 1. New High / New Low (only liquid stocks: $20..$3000, 50d avg $vol >= $20M)
+                _liq_nh = liq_ok(df)
+                if _liq_nh and currentClose >= high_of_52week:
                     breadth_stats['new_high'] += 1
                     new_high_tickers.append(ticker)
-                if currentClose >= 20 and currentClose <= low_of_52week:
+                if _liq_nh and currentClose <= low_of_52week:
                     breadth_stats['new_low'] += 1
                     new_low_tickers.append(ticker)
 
@@ -1797,6 +1849,7 @@ def get_rs_and_cloud_data_cached(tickers_tuple, benchmark_ticker, length, _bench
         high_data = data['High']
         low_data = data['Low']
         open_data = data['Open']
+        volume_data = data['Volume']
 
         close_data = close_data.copy()
         close_data[benchmark_ticker] = _benchmark_df['Close'].reindex(close_data.index)#.ffill()
@@ -1825,6 +1878,7 @@ def get_rs_and_cloud_data_cached(tickers_tuple, benchmark_ticker, length, _bench
             high_data.iloc[-1]  = high_data.iloc[-1].fillna(high_data.iloc[-2])
             low_data.iloc[-1]   = low_data.iloc[-1].fillna(low_data.iloc[-2])
             open_data.iloc[-1]  = open_data.iloc[-1].fillna(open_data.iloc[-2])
+            volume_data.iloc[-1] = volume_data.iloc[-1].fillna(volume_data.iloc[-2])
             _latest_bar_dropped = True
         else:
             _latest_bar_dropped = False
@@ -2027,6 +2081,12 @@ def get_rs_and_cloud_data_cached(tickers_tuple, benchmark_ticker, length, _bench
                 pine_count = c1 + c2 + c3 + c4 + c5 + c6 + c7
                 is_pine_7_valid = (pine_count == 7)
 
+            # --- KY baseCond2 ($20M avg $vol, <3000, >50MA & >=200MA, ADR band) ---
+            base_cond2_ok_t = (
+                ticker in volume_data.columns and
+                base_cond2_ok(close_data[ticker], high_data[ticker], low_data[ticker], volume_data[ticker])
+            )
+
             # --- FINAL BUYABLE FILTER ---
             buyable = (
                 cond1 and
@@ -2037,7 +2097,8 @@ def get_rs_and_cloud_data_cached(tickers_tuple, benchmark_ticker, length, _bench
                 (pbb_cond1 or pbb_cond3) and
                 ma50Rising and
                 close.iloc[-1] >= 20 and 
-                is_pine_7_valid
+                is_pine_7_valid and
+                base_cond2_ok_t
             )
 
             # if ticker == "AMD" and _latest_bar_dropped:
@@ -2160,7 +2221,8 @@ def get_rs_and_cloud_data_cached(tickers_tuple, benchmark_ticker, length, _bench
                         fiftyday_percent2 <= 8 and
                         ma50Rising and
                         close_data[ticker].iloc[-1] >= 20 and 
-                        is_pine_7_valid
+                        is_pine_7_valid and
+                        base_cond2_ok_t
                     )
  
                     if ma50_bounce_cond:
@@ -2172,8 +2234,13 @@ def get_rs_and_cloud_data_cached(tickers_tuple, benchmark_ticker, length, _bench
         rs_perf_1m_raw = pd.Series(stock_scores_1m).astype(int)
         rs_perf_3d_raw = pd.Series(stock_scores_3d).astype(int)
         
-        # Build a list of tickers that strictly have a price greater than 20
-        valid_price_tickers = [ticker for ticker, price in price_lookup.items() if price > 20]
+        # Build a list of liquid tickers: price $20..$3000 and 50d avg $vol >= $20M
+        valid_price_tickers = [
+            ticker for ticker, price in price_lookup.items()
+            if price > 20 and price < 3000
+            and ticker in volume_data.columns
+            and bool(liq_series(close_data[ticker], volume_data[ticker]).iloc[-1])
+        ]
 
         # st.sidebar.write("price_lookup:", price_lookup)
         # st.sidebar.write("valid_price_tickers (>$20):", valid_price_tickers)
@@ -2732,6 +2799,13 @@ def process_pattern_scanners(stocks_list, ticker_dfs, benchmark_df_input):
                 open_series  = ticker_df['Open']
                 vol_series   = ticker_df['Volume']
 
+                # KY baseCond2 as a boolean series (today = iloc[-1], yesterday = iloc[-2])
+                base_cond2_s = base_cond2_series(close_series, high_series, low_series, vol_series)
+                # Liquidity gate for every list below: price $20..$3000 and 50d avg $vol >= $20M
+                liq_s = liq_series(close_series, vol_series)
+                liq_t = bool(liq_s.iloc[-1])
+                liq_y = bool(liq_s.iloc[-2]) if len(liq_s) >= 2 else False
+
                 # ── Pre-compute shared indicator series ONCE per ticker ──────────────────
                 # These are reused by multiple scan blocks below for both today and yesterday
 
@@ -2826,8 +2900,8 @@ def process_pattern_scanners(stocks_list, ticker_dfs, benchmark_df_input):
                     is_at_52wk_high_today = currentClose >= high_of_52week
                     is_at_52wk_high_yest  = yestClose >= yest_high_of_52week
                     
-                    qualified_today_52w = (is_at_52wk_high_today and total_today < 10)
-                    was_qualified_yest  = (is_at_52wk_high_yest  and total_yesterday < 10)
+                    qualified_today_52w = (is_at_52wk_high_today and total_today < 10 and liq_t)
+                    was_qualified_yest  = (is_at_52wk_high_yest  and total_yesterday < 10 and liq_y)
                     
                     if qualified_today_52w:
                         is_new_addition_52w = not was_qualified_yest
@@ -2836,7 +2910,7 @@ def process_pattern_scanners(stocks_list, ticker_dfs, benchmark_df_input):
                         extra_52wk_high_removed.append(ticker)
 
                     # Set flags
-                    if total_today >= 10:
+                    if total_today >= 10 and liq_t:
                         know_total_count += 1
                         is_new_addition    = (total_yesterday < 10)
                         is_positive_today  = (currentClose > prevClose)
@@ -2844,7 +2918,7 @@ def process_pattern_scanners(stocks_list, ticker_dfs, benchmark_df_input):
                         
                         if currentClose > prevClose:
                             know_positive_count += 1
-                    elif total_yesterday >= 10:
+                    elif total_yesterday >= 10 and liq_y:
                         email_content_removed.append(ticker)
                 # ==============================================================
 
@@ -2869,8 +2943,8 @@ def process_pattern_scanners(stocks_list, ticker_dfs, benchmark_df_input):
                          (pct_s   & pct_s.shift(1)))  &
                         (close_series > 20)
                     )
-                    if bool(two_botak_s.iloc[-1]): botak_matches.append(ticker)
-                    if bool(two_botak_s.iloc[-2]): botak_yest.append(ticker)
+                    if bool(two_botak_s.iloc[-1]) and liq_t: botak_matches.append(ticker)
+                    if bool(two_botak_s.iloc[-2]) and liq_y: botak_yest.append(ticker)
 
                 # --- All Time High Close ---
                 if df_len >= 2:
@@ -2880,8 +2954,8 @@ def process_pattern_scanners(stocks_list, ticker_dfs, benchmark_df_input):
                         (close_series > prev_ath) &
                         (close_series > 20)
                     )
-                    if bool(ath_s.iloc[-1]): ath_matches.append(ticker)
-                    if bool(ath_s.iloc[-2]): ath_yest.append(ticker)
+                    if bool(ath_s.iloc[-1]) and liq_t: ath_matches.append(ticker)
+                    if bool(ath_s.iloc[-2]) and liq_y: ath_yest.append(ticker)
 
                 # --- Gapper ---
                 if df_len >= 22:
@@ -2931,7 +3005,7 @@ def process_pattern_scanners(stocks_list, ticker_dfs, benchmark_df_input):
                     strictUnfill_g = min_low_since_gap_g >  gap_floor_g
                     result_g       = gapIn20_g & strictUnfill_g & validGap_g & (df_g['Close'] >= 20)
 
-                    if bool(result_g.iloc[-1]):
+                    if bool(result_g.iloc[-1]) and liq_t:
                         gapper_matches.append(ticker)
                         gap_bar_positions = [i for i in range(1, len(df_g)) if gapUp10.iloc[i]]
                         gap_bar_pos       = gap_bar_positions[-1]  # most recent gap bar
@@ -2941,7 +3015,7 @@ def process_pattern_scanners(stocks_list, ticker_dfs, benchmark_df_input):
                             "ceiling": round(float(ceil_g), 2),
                             "date":    gap_bar_date,
                         }
-                    if bool(result_g.iloc[-2]):  gapper_yest.append(ticker)
+                    if bool(result_g.iloc[-2]) and liq_y:  gapper_yest.append(ticker)
 
                 # --- Bullish Engulfing (OPTIMIZED) ---
                 if df_len >= 31:
@@ -2995,10 +3069,10 @@ def process_pattern_scanners(stocks_list, ticker_dfs, benchmark_df_input):
                         today_close > eng3_today
                     )
 
-                    if two_today:
+                    if two_today and liq_t:
                         engulf2_matches.append(ticker)
 
-                    if three_today:
+                    if three_today and liq_t:
                         engulf3_matches.append(ticker)
 
                     # ==========================
@@ -3036,10 +3110,10 @@ def process_pattern_scanners(stocks_list, ticker_dfs, benchmark_df_input):
                         yest_close > eng3_yest
                     )
 
-                    if two_yest:
+                    if two_yest and liq_y:
                         engulf2_yest.append(ticker)
 
-                    if three_yest:
+                    if three_yest and liq_y:
                         engulf3_yest.append(ticker)
 
                 # --- PowerTrend & PowerTrend Not Extended ---
@@ -3056,18 +3130,18 @@ def process_pattern_scanners(stocks_list, ticker_dfs, benchmark_df_input):
                         atr_mult2_s = pct_gain_s / atr_pct.replace(0, 0.001)
                         atr_mult_s  = (atr_mult2_s * 10).fillna(0).astype(int) / 10
 
-                    if bool(pt_s.iloc[-1]):
+                    if bool(pt_s.iloc[-1]) and liq_t:
                         atr_val_pt = round(float(atr_mult_s.iloc[-1]), 1) if atr_mult_s is not None and pd.notna(atr_mult_s.iloc[-1]) else None
                         powertrend_matches.append((ticker, atr_val_pt))
-                    if bool(pt_s.iloc[-2]): powertrend_yest.append(ticker)
+                    if bool(pt_s.iloc[-2]) and liq_y: powertrend_yest.append(ticker)
 
                     if atr_mult_s is not None:
                         ptne_s = pt_s & (atr_mult_s <= 4)
 
-                        if bool(ptne_s.iloc[-1]):
+                        if bool(ptne_s.iloc[-1]) and liq_t:
                             atr_val_ptne = round(float(atr_mult_s.iloc[-1]), 1) if pd.notna(atr_mult_s.iloc[-1]) else None
                             powertrend_ne_matches.append((ticker, atr_val_ptne))
-                        if bool(ptne_s.iloc[-2]): powertrend_ne_yest.append(ticker)
+                        if bool(ptne_s.iloc[-2]) and liq_y: powertrend_ne_yest.append(ticker)
 
                 # --- Value Trap ---
                 if atr_pct is not None and sma50_series is not None and df_len >= 50:
@@ -3077,10 +3151,10 @@ def process_pattern_scanners(stocks_list, ticker_dfs, benchmark_df_input):
                     atr_mult_vt  = (atr_mult2_vt.fillna(0) * 10).astype(int) / 10
                     vt_s = (atr_mult_vt < -4) & (close_series >= 20)
 
-                    if bool(vt_s.iloc[-1]):
+                    if bool(vt_s.iloc[-1]) and liq_t:
                         atr_value = round(float(atr_mult_vt.iloc[-1]), 1) if pd.notna(atr_mult_vt.iloc[-1]) else None
                         value_trap_matches.append((ticker, atr_value))
-                    if bool(vt_s.iloc[-2]): value_trap_yest.append(ticker)
+                    if bool(vt_s.iloc[-2]) and liq_y: value_trap_yest.append(ticker)
 
                 # --- PPP ---
                 if df_len >= 200 and sma50_series is not None and sma200_series is not None and atr_pct is not None:
@@ -3116,7 +3190,7 @@ def process_pattern_scanners(stocks_list, ticker_dfs, benchmark_df_input):
                             (close_series >= sma50_series)  &
                             (close_series >= 20)
                         )
-                        ppp_s = (diff0_s < dyn_sens) & (diff1_s < dyn_sens) & ma_filt
+                        ppp_s = (diff0_s < dyn_sens) & (diff1_s < dyn_sens) & ma_filt & base_cond2_s
 
                         if bool(ppp_s.iloc[-1]): ppp_matches.append(ticker)
                         if bool(ppp_s.iloc[-2]): ppp_yest.append(ticker)
@@ -3151,7 +3225,8 @@ def process_pattern_scanners(stocks_list, ticker_dfs, benchmark_df_input):
                         (close_series > sma50_series) &
                         (close_series > sma200_series)&
                         (close_series >= 20) &
-                        (pine7_s | (rs_series > rs_ma_s))
+                        (pine7_s | (rs_series > rs_ma_s)) &
+                        base_cond2_s
                     )
                     if bool(leader_s.iloc[-1]): leader_matches.append(ticker)
                     if bool(leader_s.iloc[-2]): leader_yest.append(ticker)
@@ -3400,7 +3475,7 @@ def compute_industry_vol_flags(industries_dict, _ticker_dfs):
                 if pd.isna(high_vol_count) or pd.isna(vol_score):
                     continue
 
-                if high_vol_count >= 6 or vol_score >= 3.5:
+                if (high_vol_count >= 6 or vol_score >= 3.5) and liq_ok(df):
                     qualifying_tickers.append(ticker)
 
             except Exception:
@@ -3444,7 +3519,7 @@ def compute_industry_volume_flags(industries_dict, _ticker_dfs):
                 is_vol_above = vol.iloc[-1] > avg_vol50
                 is_price_up = c_today > c_prev
 
-                if is_vol_above and is_price_up:
+                if is_vol_above and is_price_up and liq_ok(df):
                     qualifying_tickers.append(ticker)
             except Exception:
                 continue
@@ -4333,7 +4408,7 @@ if all_data:
         _df = ticker_dfs_shared.get(_t)
         if _df is None or len(_df) < 2:
             continue
-        if (_df['Open'].iloc[-1] < _df['Low'].iloc[-2]) and (_df['Close'].iloc[-1] > _df['High'].iloc[-2]):
+        if (_df['Open'].iloc[-1] < _df['Low'].iloc[-2]) and (_df['Close'].iloc[-1] > _df['High'].iloc[-2]) and liq_ok(_df):
             _engulf_today_set.add(_t)
 
     # Quick botak-today set (single bar, for industry-name lime highlight)
@@ -4345,7 +4420,7 @@ if all_data:
         _o, _h, _c = _df['Open'].iloc[-1], _df['High'].iloc[-1], _df['Close'].iloc[-1]
         _is_botak = abs(_c - _h) < 0.05 and _c > _o
         _is_pct   = _c > _o and ((_c - _o) / max(_h - _o, 0.001)) > 0.9
-        if (_is_botak or _is_pct) and _c > 20:
+        if (_is_botak or _is_pct) and liq_ok(_df):
             _botak_today_set.add(_t)
 
     # Quick long-upper-wick / long-lower-wick today sets (single bar, for cluster highlight)
@@ -4357,7 +4432,7 @@ if all_data:
             continue
         _o, _h, _l, _c = _df['Open'].iloc[-1], _df['High'].iloc[-1], _df['Low'].iloc[-1], _df['Close'].iloc[-1]
         _rng = _h - _l
-        if _rng <= 0 or _c <= 20:
+        if _rng <= 0 or not liq_ok(_df):
             continue
         _upper_wick = _h - max(_o, _c)
         _lower_wick = min(_o, _c) - _l
@@ -7734,9 +7809,12 @@ def compute_true_market_leaders(stocks_list, ticker_dfs, benchmark_df_input,
 
             healthy_pct_map[ticker] = round(float(today_pct), 1)
 
+            # KY baseCond2 ($20M avg $vol, <3000, >50MA & >=200MA, ADR band)
+            base_cond2_s = base_cond2_series(close, high, low, df['Volume'])
+
             latest_above_ma50 = close.iloc[-1] > sma50.iloc[-1]
             latest_above_ma200 = close.iloc[-1] > sma200.iloc[-1]
-            if today_pct >= threshold and latest_above_ma50 and latest_above_ma200:
+            if today_pct >= threshold and latest_above_ma50 and latest_above_ma200 and bool(base_cond2_s.iloc[-1]):
                 today_matches.append(ticker)
 
             # ── Yesterday check (mirrors today, shifted one bar back) ──
@@ -7745,11 +7823,11 @@ def compute_true_market_leaders(stocks_list, ticker_dfs, benchmark_df_input,
                 if pd.notna(yest_pct) and len(sma50) >= 2 and len(sma200) >= 2 and len(close) >= 2:
                     yest_above_ma50 = close.iloc[-2] > sma50.iloc[-2]
                     yest_above_ma200 = close.iloc[-2] > sma200.iloc[-2]
-                    if yest_pct >= threshold and yest_above_ma50 and yest_above_ma200:
+                    if yest_pct >= threshold and yest_above_ma50 and yest_above_ma200 and bool(base_cond2_s.iloc[-2]):
                         yest_matches.append(ticker)
 
             all_flag_series.append(
-                (healthy_pct_series >= threshold).astype(int).tail(60).rename(ticker)
+                ((healthy_pct_series >= threshold) & base_cond2_s).astype(int).tail(60).rename(ticker)
             )
 
         except Exception:
@@ -8246,7 +8324,8 @@ def compute_rs_nh_b4_price(stocks_list, ticker_dfs, benchmark_df_input):
                 (not pd.isna(rs_20h_today)) and
                 (rs_today == rs_20h_today) and
                 (h_today < ph_20h_today) and
-                (c_today >= 20) and
+                (c_today >= 20) and (c_today < 3000) and
+                liq_ok(df, -1) and
                 (c_today >= sma200_today or c_today >= sma50_today)
             )
             if cond_today:
@@ -8265,7 +8344,8 @@ def compute_rs_nh_b4_price(stocks_list, ticker_dfs, benchmark_df_input):
                 (not pd.isna(rs_20h_yest)) and
                 (rs_yest == rs_20h_yest) and
                 (h_yest < ph_20h_yest) and
-                (c_yest >= 20) and
+                (c_yest >= 20) and (c_yest < 3000) and
+                liq_ok(df, -2) and
                 (c_yest >= sma200_yest or c_yest >= sma50_yest)
             )
             if cond_yest:
@@ -8467,8 +8547,9 @@ def compute_downtrend_line_breakout(stocks_list, _ticker_dfs,
                         bo_flags[i] = True
                         t['active'] = False
 
-            bo_today = bool(bo_flags[-1])
-            bo_yest = bool(bo_flags[-2]) if n >= 2 else False
+            # Liquidity gate: price $20..$3000 and 50d avg $vol >= $20M
+            bo_today = bool(bo_flags[-1]) and liq_ok(df, -1)
+            bo_yest = (bool(bo_flags[-2]) and liq_ok(df, -2)) if n >= 2 else False
             results[ticker] = (bo_today, bo_yest)
         except Exception:
             continue
@@ -9131,6 +9212,9 @@ def compute_early_bull_combined(stocks_list, ticker_dfs, benchmark_df_input):
                 continue
             if close.iloc[-1] < 20:
                 continue
+            # Liquidity gate: price $20..$3000 and 50d avg $vol >= $20M
+            if not liq_ok(df):
+                continue
 
             # Unfiltered match confirmed
             unfiltered.append(ticker)
@@ -9781,7 +9865,7 @@ def compute_volatility_pickup(stocks_list, _ticker_dfs):
             low   = df['Low']
             close = df['Close']
 
-            if close.iloc[-1] < 20:
+            if close.iloc[-1] < 20 or not liq_ok(df):  # price $20..$3000, 50d avg $vol >= $20M
                 continue
 
             daily_range = 100 * (high / low - 1)
@@ -10257,7 +10341,8 @@ def compute_character_shift(stocks_list, ticker_dfs, benchmark_df_input):
             all_down20_series.append(score_down20.astype(int).rename(ticker))
 
             current_close = float(close.iloc[-1]) if pd.notna(close.iloc[-1]) else np.nan
-            is_price_above_20 = pd.notna(current_close) and current_close > 20
+            # Liquidity gate: price $20..$3000 and 50d avg $vol >= $20M
+            is_price_above_20 = pd.notna(current_close) and current_close > 20 and liq_ok(df)
 
             if len(score) >= 2:
                 if is_price_above_20 and bool(score_up20.iloc[-1]):
@@ -10500,7 +10585,7 @@ def compute_biggest_move_today(stocks_list, ticker_dfs):
 
             if pd.isna(today_chg) or pd.isna(today_up) or pd.isna(today_down):
                 continue
-            if close.iloc[-1] < 20:          # ← ADD THIS
+            if close.iloc[-1] < 20 or not liq_ok(df):  # price $20..$3000, 50d avg $vol >= $20M
                 continue
 
             if today_chg >= today_up:
@@ -10742,6 +10827,9 @@ def compute_unusual_volume(stocks_list, ticker_dfs, min_price=20, min_volume=100
                 continue
             if today_close < min_price or today_vol < min_volume:
                 continue
+            # Liquidity gate: price $20..$3000 and 50d avg $vol >= $20M
+            if not liq_ok(df):
+                continue
 
             # Highest Volume Ever (entire available history, excludes current bar for the "prior max" check)
             hve_prior_max = vol.iloc[:-1].max() if len(vol) > 1 else 0
@@ -10895,6 +10983,8 @@ try:
         _last_vol = _vol.iloc[-1]
         if not _avg_vol or _avg_vol <= 0 or pd.isna(_last_vol) or _df["Close"].iloc[-1] < 20:
             continue
+        if not liq_ok(_df):  # price $20..$3000, 50d avg $vol >= $20M
+            continue
         _turnover_rows.append((_sym, _last_vol / _avg_vol))
 
     _turnover_rows.sort(key=lambda x: x[1], reverse=True)
@@ -11013,15 +11103,15 @@ def compute_gap_up_down(stocks_list, ticker_dfs):
 
             close = df['Close']; high = df['High']; low = df['Low']
 
-            # Today (idx -1) vs Yesterday (idx -2)
-            if close.iloc[-1] >= 20:
+            # Today (idx -1) vs Yesterday (idx -2); liquidity gate: $20..$3000, 50d avg $vol >= $20M
+            if close.iloc[-1] >= 20 and liq_ok(df, -1):
                 if low.iloc[-1] > high.iloc[-2]:
                     up_today.append(ticker)
                 elif high.iloc[-1] < low.iloc[-2]:
                     down_today.append(ticker)
 
             # Yesterday (idx -2) vs Day Before (idx -3)
-            if close.iloc[-2] >= 20:
+            if close.iloc[-2] >= 20 and liq_ok(df, -2):
                 if low.iloc[-2] > high.iloc[-3]:
                     up_yest.append(ticker)
                 elif high.iloc[-2] < low.iloc[-3]:
@@ -12143,6 +12233,9 @@ def compute_healthy_pullback_rows(universe_tuple, industry_trend_map, ticker_to_
             df = _ticker_dfs.get(sym)
             if df is None or len(df) < HP_MIN_HISTORY_BARS:
                 continue
+            # Liquidity gate: price $20..$3000 and 50d avg $vol >= $20M
+            if not liq_ok(df):
+                continue
 
             close, open_, high, low, vol = df['Close'], df['Open'], df['High'], df['Low'], df['Volume']
             ema21 = close.ewm(span=21, adjust=False).mean()
@@ -12615,7 +12708,7 @@ def compute_known_valid_breakout_history_v1(stocks_list, _ticker_dfs):
 
         for ticker in stocks_list:
             df = _ticker_dfs.get(ticker)
-            required_columns = {"Open", "High", "Low", "Close"}
+            required_columns = {"Open", "High", "Low", "Close", "Volume"}
             if df is None or not required_columns.issubset(df.columns) or len(df) < 261:
                 continue
 
@@ -12677,6 +12770,7 @@ def compute_known_valid_breakout_history_v1(stocks_list, _ticker_dfs):
                     & (fiftyday_percent2 > 0)
                     & (close >= 20)
                     & (atr_multiple < 4.1)
+                    & base_cond2_series(close, high, low, df["Volume"])
                 )
                 if bool(valid_breakout.iloc[-1]):
                     today_breakout_tickers.append(ticker)
@@ -12895,7 +12989,7 @@ def compute_breakout_health(stocks_tuple_bh, _ticker_dfs):
             df = _ticker_dfs.get(sym)
             if df is None or len(df) < BH_MIN_HISTORY_BARS:
                 continue
-            if df['Close'].iloc[-1] < 20:
+            if df['Close'].iloc[-1] < 20 or not liq_ok(df):  # price $20..$3000, 50d avg $vol >= $20M
                 continue
             events = _bh_find_2nd_pivot_breaks(df)
             ev = _bh_most_recent_event(events, len(df))
@@ -16811,6 +16905,8 @@ master_ticker_set = set()
 for _tset in SECTION_DEFINITIONS.values():
     master_ticker_set.update(_tset)
 master_ticker_set &= set(KNOWN_STOCKS)
+# Liquidity gate: price $20..$3000 and 50d avg $vol >= $20M
+master_ticker_set = {t for t in master_ticker_set if liq_ok(ticker_dfs_shared.get(t))}
 
 master_rows = []
 for sym in master_ticker_set:
@@ -21492,8 +21588,12 @@ def compute_bottom_hunt(stocks_list, ticker_dfs, wick_pct=70.0, ma_len=50, atr_m
             adr_today = adr_pct.iloc[-1]
             cond1 = pd.notna(adr_today) and (2.95 <= adr_today < 8.05)
 
+            # dollarVolM >= 20 (50-day avg volume * close, in $M) — same as KY Indicator
+            dollar_vol_m = df['Volume'].rolling(50).mean().iloc[-1] * c / 1_000_000
+            dollar_vol_ok = pd.notna(dollar_vol_m) and dollar_vol_m >= 20
+
             if (bottom_wick_pct >= wick_pct and below_ma and far_from_ma
-                    and 20 <= c < 3000 and cond1):
+                    and 20 <= c < 3000 and cond1 and dollar_vol_ok):
                 matches.append(ticker)
 
         except Exception:
@@ -21591,7 +21691,9 @@ def compute_gap_up_unfilled(stocks_list, ticker_dfs, gap_pct=5.0, risk_pct=5.0, 
 
             still_unfilled_near_low = still_unfilled_after_gap_day and near_gap_low
 
-            if still_unfilled_near_low and close[last_idx] >= min_price:
+            # KY baseCond2 ($20M avg $vol, <3000, >50MA & >=200MA, ADR band)
+            if (still_unfilled_near_low and close[last_idx] >= min_price
+                    and base_cond2_ok(df['Close'], df['High'], df['Low'], df['Volume'])):
                 matches.append(ticker)
 
         except Exception:
@@ -21799,6 +21901,9 @@ try:
             compute_oneil_fundamental,
             tuple(sorted(set(stocks_tuple)))
         )
+    # Liquidity gate: price $20..$3000 and 50d avg $vol >= $20M
+    oneil_list = [s_ for s_ in oneil_list if liq_ok(ticker_dfs_shared.get(s_))]
+    oneil_new = [s_ for s_ in oneil_new if s_ in oneil_list]
 
     render_section_header_with_copy(
         lambda: st.markdown(f"#### 📑 Fundamental — O'Neil EPS & Sales ≥25% YoY ({len(oneil_list)})"),
@@ -22665,6 +22770,8 @@ def _compute_first_pullback_after_high(ticker_dfs, tickers, lookback=FPB_LOOKBAC
         df = ticker_dfs.get(t) if isinstance(ticker_dfs, dict) else None
         if df is None or not all(c in df for c in ("High", "Low", "Close")):
             continue
+        if not liq_ok(df):  # price $20..$3000, 50d avg $vol >= $20M
+            continue
         d = df[["High", "Low", "Close"]].dropna()
         n = len(d)
         if n < bars_52w + lookback + 1:
@@ -22745,6 +22852,8 @@ def _compute_ema21_ma50_confluence(ticker_dfs, tickers, max_atr):
     for t in tickers:
         df = ticker_dfs.get(t)
         if df is None or len(df) < 50 or not {"High", "Low", "Close"} <= set(df.columns):
+            continue
+        if not liq_ok(df):  # price $20..$3000, 50d avg $vol >= $20M
             continue
         close, high, low = df["Close"], df["High"], df["Low"]
         ema21 = close.ewm(span=21, adjust=False).mean().iloc[-1]
@@ -24102,16 +24211,17 @@ except Exception as _lh_e:
 # Universe = KNOWN_STOCKS (ticker_dfs_shared) + every INDUSTRIES ticker from
 # download_industry_ohlc (both are cache hits of downloads made above, nothing
 # new is fetched). Leveraged ETFs and index symbols are left out.
-# A gapper = open >= GAP_MIN_PCT above the prior close, prior close >= $5 and
-# 20-day avg $ volume (before the gap) >= GAP_MIN_DOLLAR_VOL.
+# A gapper = open >= GAP_MIN_PCT above the prior close, prior close $20..$3000 and
+# 50-day avg volume x prior close (before the gap) >= GAP_MIN_DOLLAR_VOL ($20M).
 # Hold D+k = close k sessions later is above the gap-day close (only gappers
 # with k finished sessions count). Gap filled = low traded back to the prior
 # close on the gap day or any of the next 5 sessions.
 # Additive only: own functions, everything wrapped so it can't break the page.
 # ==============================================================================
 GAP_MIN_PCT = 4.0
-GAP_MIN_PRICE = 5.0
-GAP_MIN_DOLLAR_VOL = 5e6
+GAP_MIN_PRICE = 20.0
+GAP_MAX_PRICE = 3000.0
+GAP_MIN_DOLLAR_VOL = 20e6
 GAP_HORIZONS = (1, 3, 5, 10)
 GAP_KEY_HORIZON = 3
 GAP_FILL_DAYS = 5
@@ -24180,8 +24290,13 @@ def compute_gap_events(_panels, cache_key):
 
     prev_c = C.shift(1)
     gap = O / prev_c - 1
-    avg_dv = (C * V).rolling(20, min_periods=15).mean().shift(1)
-    is_gap = (gap * 100 >= GAP_MIN_PCT) & (prev_c >= GAP_MIN_PRICE) & (avg_dv >= GAP_MIN_DOLLAR_VOL)
+    # KY dollarVolM: 50-day avg volume x close, taken on the bar before the gap
+    avg_dv = V.rolling(50, min_periods=40).mean().shift(1) * prev_c
+    is_gap = (
+        (gap * 100 >= GAP_MIN_PCT)
+        & (prev_c >= GAP_MIN_PRICE) & (prev_c < GAP_MAX_PRICE)
+        & (avg_dv >= GAP_MIN_DOLLAR_VOL)
+    )
 
     out = {
         "gap_pct": gap * 100,
@@ -24352,7 +24467,7 @@ st.markdown(
     "#### 🕳️ Gap Tracker "
     "<span style='font-size:12px;font-weight:normal;color:#888;'>"
     f"(market follow-through · stocks opening ≥{GAP_MIN_PCT:.0f}% above the prior close, "
-    f"price ≥${GAP_MIN_PRICE:.0f}, 20-day avg $ vol ≥${GAP_MIN_DOLLAR_VOL / 1e6:.0f}M · "
+    f"price ${GAP_MIN_PRICE:.0f}–${GAP_MAX_PRICE:.0f}, 50-day avg $ vol ≥${GAP_MIN_DOLLAR_VOL / 1e6:.0f}M · "
     "KNOWN_STOCKS + all industry tickers)</span>",
     unsafe_allow_html=True,
 )
