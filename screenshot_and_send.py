@@ -152,6 +152,7 @@ SECTION_KEYWORDS = [
     "PowerTrend = Thematic Parabolic",
     "Volatility = ",
     "Value Trap = ",
+    "First Pullback After New High",
     "Breakup of Character",
     "Breakdown of Character",
     "Biggest Move Today",
