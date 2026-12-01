@@ -22872,7 +22872,9 @@ def _ftd_scan(df, min_gain_pct=FTD_MIN_GAIN_PCT):
                 rally_day, day1_low = 1, low[i]
             continue
         rally_day += 1
-        gain_pct = (close[i] / close[i - 1] - 1) * 100
+        # Rounded to 2 decimals like TradingView's displayed change, so e.g.
+        # 1.09987% (shown as 1.10%) passes a 1.1% threshold.
+        gain_pct = round((close[i] / close[i - 1] - 1) * 100, 2)
         if rally_day >= FTD_MIN_DAY and gain_pct >= min_gain_pct and vol[i] > vol[i - 1]:
             ftd_dates.append(dates[i])
             state, rally_day, last_ftd_i = "uptrend", 0, i
