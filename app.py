@@ -24254,7 +24254,111 @@ def _gap_window_stats(ev, sessions, n):
         dm = cur.loc[cur["Date"] == d, f"fwd{k}"].dropna()
         spark.append(100 * (dm > 0).mean() if len(dm) else None)
     stats["spark"] = spark
+    stats["prev_n"] = len(prev)
+    stats["spark_n"] = [int((cur["Date"] == d).sum()) for d in days]
+    stats["spark_days"] = list(days)
+    # By gap day (newest first): D+k hold rate, falling back to the longest
+    # finished shorter horizon (shown as "·h") when D+k isn't in yet.
+    fallbacks = [k] + [h for h in sorted(GAP_HORIZONS, reverse=True) if h < k]
+    by_day = []
+    for d in reversed(list(days)):
+        g = cur[cur["Date"] == d]
+        if g.empty:
+            continue
+        pct, used = None, None
+        for h in fallbacks:
+            m = g[f"fwd{h}"].dropna()
+            if len(m):
+                pct, used = 100 * (m > 0).mean(), h
+                break
+        by_day.append((d, len(g), pct, used))
+    stats["by_day"] = by_day
     return stats
+
+
+def _gap_day_label(d, weekday=False):
+    ts = pd.Timestamp(d)
+    return (f"{ts:%a} " if weekday else "") + f"{ts.month}/{ts.day}"
+
+
+def _gap_track_bar(pct, color, height=8):
+    """Horizontal track with a 50% tick, filled to pct."""
+    w = 0 if pct is None else max(0.0, min(100.0, pct))
+    return (f"<div style='position:relative;height:{height}px;background:#1e222a;border-radius:{height}px'>"
+            f"<div style='width:{w:.1f}%;height:100%;background:{color};border-radius:{height}px'></div>"
+            f"<div style='position:absolute;left:50%;top:-2px;bottom:-2px;width:1px;background:#4a4f58'></div></div>")
+
+
+def _gap_compare_html(s):
+    k = GAP_KEY_HORIZON
+    cur_p = s["holds"][k][0]
+    prev_p = s["prev_hold"]
+    rows = ""
+    for label, p, color in ((f"Last {s['n_days']} days", cur_p, _gap_color(cur_p)),
+                            (f"{s['n_days']} days before", prev_p, "#6b7280")):
+        txt = "--" if p is None else f"{p:.0f}%"
+        rows += (f"<div style='display:grid;grid-template-columns:120px 1fr 52px;align-items:center;gap:10px;margin:6px 0'>"
+                 f"<div style='font-size:12px;color:#8a8f98'>{label}</div>{_gap_track_bar(p, color, 10)}"
+                 f"<div style='text-align:right;font-size:14px;color:{color if p is not None else '#8a8f98'}'>{txt}</div></div>")
+    if cur_p is not None and prev_p is not None:
+        diff = cur_p - prev_p
+        trend = (f"Improving, up {diff:.0f} points" if diff >= 5 else
+                 f"Fading, down {-diff:.0f} points" if diff <= -5 else "Flat, about the same")
+    else:
+        trend = "Not enough data to compare"
+    return (f"{rows}<div style='font-size:11px;color:#8a8f98;margin:4px 0 12px'>"
+            f"{trend} &bull; {s['prev_n']} gappers in the earlier period</div>")
+
+
+def _gap_day_bars_html(s):
+    """Vertical bar per gap day (height = D+k hold rate), count over the busiest day."""
+    vals, counts, days = s["spark"], s["spark_n"], s["spark_days"]
+    if not days:
+        return ""
+    max_n = max(counts) if counts else 0
+    step = max(1, round(len(days) / 5))
+    bars, labels = "", ""
+    for i, (v, c, d) in enumerate(zip(vals, counts, days)):
+        if v is None:
+            bar = "<div style='height:2px;background:#2f343c'></div>"
+        else:
+            color = _gap_color(v)
+            bar = (f"<div style='height:{max(v, 3):.0f}%;background:{color};border-radius:3px 3px 0 0'></div>")
+        top = (f"<div style='position:absolute;bottom:{(v or 0) + 2:.0f}%;left:0;right:0;text-align:center;"
+               f"font-size:10px;color:#cfd3da'>{c}</div>") if c and c == max_n else ""
+        bars += (f"<div style='flex:1;position:relative;display:flex;flex-direction:column;"
+                 f"justify-content:flex-end'>{top}{bar}</div>")
+        lab = _gap_day_label(d) if (i % step == 0 or i == len(days) - 1) else ""
+        labels += f"<div style='flex:1;text-align:center;font-size:10px;color:#8a8f98;white-space:nowrap'>{lab}</div>"
+    return (f"<div style='position:relative;height:90px;margin-top:14px'>"
+            f"<div style='position:absolute;left:0;right:0;top:50%;border-top:1px dashed #4a4f58'></div>"
+            f"<div style='position:absolute;right:0;top:calc(50% - 15px);font-size:10px;color:#8a8f98'>50%</div>"
+            f"<div style='display:flex;gap:4px;height:100%;align-items:stretch'>{bars}</div></div>"
+            f"<div style='display:flex;gap:4px;margin-top:6px'>{labels}</div>")
+
+
+def _gap_by_day_html(s):
+    if not s["by_day"]:
+        return ""
+    k = GAP_KEY_HORIZON
+    rows = ""
+    for d, n_, pct, used in s["by_day"]:
+        color = _gap_color(pct)
+        if pct is None:
+            txt = "<span style='color:#8a8f98'>&mdash;</span>"
+        else:
+            txt = f"{pct:.0f}%" + (f"&middot;{used}" if used != k else "")
+        rows += (f"<div style='display:grid;grid-template-columns:90px 44px 1fr 72px;align-items:center;gap:10px;"
+                 f"padding:8px 0;border-top:1px solid #2a2f36'>"
+                 f"<div style='font-size:13px;color:#cfd3da'>{_gap_day_label(d, weekday=True)}</div>"
+                 f"<div style='font-size:12px;color:#8a8f98'>{n_}</div>"
+                 f"{_gap_track_bar(pct, color, 10)}"
+                 f"<div style='text-align:right;font-size:13px;color:{color}'>{txt}</div></div>")
+    return (f"<div style='background:#13161b;border:1px solid #2a2f36;border-radius:14px;padding:14px 16px;margin-top:8px'>"
+            f"<div style='font-size:12px;letter-spacing:2px;color:#8a8f98;font-weight:700;margin-bottom:6px'>BY GAP DAY</div>"
+            f"{rows}<div style='font-size:11px;color:#8a8f98;margin-top:6px'>"
+            f"D+{k} hold rate per gap day &middot; &ldquo;&middot;1&rdquo; = D+{k} not finished yet, shown at D+1 "
+            f"&middot; &mdash; = no finished sessions yet</div></div>")
 
 
 def _gap_color(pct):
@@ -24293,8 +24397,6 @@ def _gap_cohort_html(s):
     else:
         vcolor = _gap_color(key_pct)
         verdict = "Strong" if key_pct >= 55 else ("Mixed" if key_pct >= 40 else "Weak")
-    prev_txt = (f"{s['prev_hold']:.0f}% in the {s['n_days']} days before"
-                if s["prev_hold"] is not None else "no data for the days before")
     key_txt = f"{key_pct:.0f}%" if key_pct is not None else "--"
     card = "background:#13161b;border:1px solid #2a2f36;border-radius:14px;padding:14px 16px;"
     small = "font-size:12px;color:#8a8f98;"
@@ -24318,10 +24420,11 @@ def _gap_cohort_html(s):
     <div style="font-size:34px;font-weight:800;color:{vcolor}">{verdict}</div>
     <div style="{small}line-height:1.6;margin:4px 0 8px">
       <b style="color:#cfd3da">{key_txt}</b> of {key_n} gappers closed above their gap-day close {k} sessions later
-      &bull; last {s['n_days']} gap days, {s['n_gappers']} gappers &bull; {prev_txt}
+      &bull; last {s['n_days']} gap days, {s['n_gappers']} gappers
     </div>
-    {_gap_spark_svg(s['spark'], vcolor)}
-    <div style="{small}font-size:11px">D+{k} hold rate by gap day (dashed = 50%); recent days fill in as they finish</div>
+    {_gap_compare_html(s)}
+    {_gap_day_bars_html(s)}
+    <div style="{small}font-size:11px;margin-top:6px">D+{k} hold rate by gap day (dashed = 50%, number = gappers on the busiest day); recent days fill in as they finish</div>
   </div>
   <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-bottom:8px">{tiles}</div>
   <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px">
@@ -24332,6 +24435,7 @@ def _gap_cohort_html(s):
       <div style="{big}color:{fp_color}">{fp_txt}</div>
       <div style="{small}">traded back to prior close ({s['fill_n']} gappers)</div></div>
   </div>
+  {_gap_by_day_html(s)}
 </div>"""
 
 
