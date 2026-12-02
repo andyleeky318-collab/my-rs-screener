@@ -18275,6 +18275,8 @@ def _ftd_box_html(ticker, res):
     else:
         if res["today_ftd"]:
             bg, border, text_color = "#0d2818", "#1a4a2e", "#00e676"
+        elif res["state"] == "uptrend":
+            bg, border, text_color = "#2b2600", "#5c5200", "#ffd600"
         else:
             bg, border, text_color = "#1e1e1e", "#333", "#888"
         big = res["ftd_dates"][-1] if res["ftd_dates"] else "--"
@@ -24362,62 +24364,6 @@ def _gap_sign_style(v):
         return ""
     return "color:#3dd56d" if v > 0 else ("color:#f2899a" if v < 0 else "")
 
-
-st.markdown("---")
-st.markdown(
-    "#### 🕳️ Gap Tracker "
-    "<span style='font-size:12px;font-weight:normal;color:#888;'>"
-    f"(market follow-through · stocks opening ≥{GAP_MIN_PCT:.0f}% above the prior close, "
-    f"price ${GAP_MIN_PRICE:.0f}–${GAP_MAX_PRICE:.0f}, 50-day avg $ vol ≥${GAP_MIN_DOLLAR_VOL / 1e6:.0f}M · "
-    "KNOWN_STOCKS + all industry tickers)</span>",
-    unsafe_allow_html=True,
-)
-try:
-    _gt_panels = timed("gap_collect_panels", _gap_collect_panels)
-    _gt_close = _gt_panels["Close"]
-    if _gt_close.empty:
-        st.info("Gap Tracker: no price data available.")
-    else:
-        _gt_key = (tuple(sorted(_gt_close.columns)), str(_gt_close.index[-1]))
-        _gt_ev, _gt_sessions = timed("compute_gap_events", compute_gap_events, _gt_panels, _gt_key)
-        if _gt_ev.empty:
-            st.info("Gap Tracker: no gappers found in the downloaded history.")
-        else:
-            _gt_tab_c, _gt_tab_t = st.tabs(["Cohorts", "Tracker"])
-            with _gt_tab_c:
-                for _gt_tab, _gt_n in zip(st.tabs([f"{n} days" for n in GAP_WINDOWS]), GAP_WINDOWS):
-                    with _gt_tab:
-                        st.markdown(_gap_cohort_html(_gap_window_stats(_gt_ev, _gt_sessions, _gt_n)),
-                                    unsafe_allow_html=True)
-            with _gt_tab_t:
-                for _gt_tab, _gt_n in zip(st.tabs([f"{n} days" for n in GAP_WINDOWS]), GAP_WINDOWS):
-                    with _gt_tab:
-                        _gt_df = _gap_tracker_df(_gt_ev, _gt_sessions, _gt_n)
-                        if _gt_df.empty:
-                            st.info("No gappers in this window.")
-                            continue
-                        _gt_counts = _gt_df["Status"].value_counts()
-                        st.caption(" · ".join(f"{s}: {_gt_counts.get(s, 0)}"
-                                              for s in ("Holding", "Below gap close", "Filled")))
-                        st.dataframe(
-                            _gt_df.style
-                                .map(_gap_status_style, subset=["Status"])
-                                .map(_gap_sign_style, subset=["Since gap close %", "Gap-day chg %"])
-                                .format({"Gap %": "{:.1f}", "Gap-day chg %": "{:+.1f}",
-                                         "Since gap close %": "{:+.1f}"}),
-                            use_container_width=True, hide_index=True, height=420,
-                        )
-            st.caption(
-                f"Universe: {_gt_close.shape[1]} tickers · last session {pd.Timestamp(_gt_sessions[-1]).date()} · "
-                f"Hold D+k = close k sessions after the gap is above the gap-day close; only gappers with "
-                f"k finished sessions count. Gap filled = low reached the prior close on the gap day or "
-                f"within the next {GAP_FILL_DAYS} sessions. Tracker status: Filled = low reached the prior "
-                f"close any time since the gap."
-            )
-except Exception as _gt_e:
-    st.warning(f"Gap Tracker unavailable right now: {_gt_e}")
-
-
 # ==============================================================================
 # 27. LEVERAGED ETF BULL/BEAR TABLE — badge colored by underlying's setup category
 # NOTE: financecharts.com's screener blocks automated fetches (bot detection),
@@ -24425,7 +24371,7 @@ except Exception as _gt_e:
 # (Direxion/ProShares/GraniteShares/T-Rex) instead of scraping that page live.
 # This corner of the ETF market delists/splits often — verify periodically.
 # ==============================================================================
-st.markdown("---")
+#st.markdown("---")
 # Copy button (filled in later, once the colored-badge tickers are known —
 # see _lev_colored_tickers below) sits in the adjacent narrow column.
 _lev_col_title, _lev_col_copy = st.columns([30, 1])
@@ -24552,3 +24498,57 @@ st.markdown(
 #     "otherwise. Curated list, not live-scraped from financecharts.com — verify "
 #     "tickers before trading, this corner of the ETF market delists/splits often."
 # )
+
+st.markdown("---")
+st.markdown(
+    "#### 🕳️ Gap Tracker "
+    "<span style='font-size:12px;font-weight:normal;color:#888;'>"
+    f"(market follow-through · stocks opening ≥{GAP_MIN_PCT:.0f}% above the prior close, "
+    f"price ${GAP_MIN_PRICE:.0f}–${GAP_MAX_PRICE:.0f}, 50-day avg $ vol ≥${GAP_MIN_DOLLAR_VOL / 1e6:.0f}M · "
+    "KNOWN_STOCKS + all industry tickers)</span>",
+    unsafe_allow_html=True,
+)
+try:
+    _gt_panels = timed("gap_collect_panels", _gap_collect_panels)
+    _gt_close = _gt_panels["Close"]
+    if _gt_close.empty:
+        st.info("Gap Tracker: no price data available.")
+    else:
+        _gt_key = (tuple(sorted(_gt_close.columns)), str(_gt_close.index[-1]))
+        _gt_ev, _gt_sessions = timed("compute_gap_events", compute_gap_events, _gt_panels, _gt_key)
+        if _gt_ev.empty:
+            st.info("Gap Tracker: no gappers found in the downloaded history.")
+        else:
+            _gt_tab_c, _gt_tab_t = st.tabs(["Cohorts", "Tracker"])
+            with _gt_tab_c:
+                for _gt_tab, _gt_n in zip(st.tabs([f"{n} days" for n in GAP_WINDOWS]), GAP_WINDOWS):
+                    with _gt_tab:
+                        st.markdown(_gap_cohort_html(_gap_window_stats(_gt_ev, _gt_sessions, _gt_n)),
+                                    unsafe_allow_html=True)
+            with _gt_tab_t:
+                for _gt_tab, _gt_n in zip(st.tabs([f"{n} days" for n in GAP_WINDOWS]), GAP_WINDOWS):
+                    with _gt_tab:
+                        _gt_df = _gap_tracker_df(_gt_ev, _gt_sessions, _gt_n)
+                        if _gt_df.empty:
+                            st.info("No gappers in this window.")
+                            continue
+                        _gt_counts = _gt_df["Status"].value_counts()
+                        st.caption(" · ".join(f"{s}: {_gt_counts.get(s, 0)}"
+                                              for s in ("Holding", "Below gap close", "Filled")))
+                        st.dataframe(
+                            _gt_df.style
+                                .map(_gap_status_style, subset=["Status"])
+                                .map(_gap_sign_style, subset=["Since gap close %", "Gap-day chg %"])
+                                .format({"Gap %": "{:.1f}", "Gap-day chg %": "{:+.1f}",
+                                         "Since gap close %": "{:+.1f}"}),
+                            use_container_width=True, hide_index=True, height=420,
+                        )
+            st.caption(
+                f"Universe: {_gt_close.shape[1]} tickers · last session {pd.Timestamp(_gt_sessions[-1]).date()} · "
+                f"Hold D+k = close k sessions after the gap is above the gap-day close; only gappers with "
+                f"k finished sessions count. Gap filled = low reached the prior close on the gap day or "
+                f"within the next {GAP_FILL_DAYS} sessions. Tracker status: Filled = low reached the prior "
+                f"close any time since the gap."
+            )
+except Exception as _gt_e:
+    st.warning(f"Gap Tracker unavailable right now: {_gt_e}")
