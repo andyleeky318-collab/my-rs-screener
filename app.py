@@ -24656,3 +24656,323 @@ try:
             )
 except Exception as _gt_e:
     st.warning(f"Gap Tracker unavailable right now: {_gt_e}")
+
+# ============================================================
+# CALM IN TURBULENCE (bottom of page)
+#   Universe: KNOWN_STOCKS (reuses the shared cached download, no new fetch)
+#   Basic filter: liq_series -> close $20..$3000 and 50d avg $ volume >= $20M
+#   Condition 1: today's change vs prior close >= 0%
+#   Condition 2: today's ATR (today's True Range) <= 0.8 x ATR(14)
+#   ATR(14) = 14-day simple mean of True Range (same formula as the scanners).
+# ============================================================
+CALM_ATR_LEN = 14
+CALM_ATR_MULT = 0.8
+
+st.markdown("---")
+try:
+    _cit_matches = []  # (ticker, today_tr_as_multiple_of_atr14)
+    for _cit_sym in sorted(KNOWN_STOCKS):
+        _cit_df = ticker_dfs_shared.get(_cit_sym)
+        if _cit_df is None or len(_cit_df) < CALM_ATR_LEN + 2:
+            continue
+        if not liq_ok(_cit_df):
+            continue
+        _cit_c = _cit_df['Close'].astype(float)
+        _cit_h = _cit_df['High'].astype(float)
+        _cit_l = _cit_df['Low'].astype(float)
+        _cit_prev_c = _cit_c.shift(1)
+        _cit_tr = pd.concat(
+            [_cit_h - _cit_l, (_cit_h - _cit_prev_c).abs(), (_cit_l - _cit_prev_c).abs()],
+            axis=1,
+        ).max(axis=1)
+        _cit_atr = _cit_tr.rolling(CALM_ATR_LEN).mean()
+        _cit_close, _cit_prev = _cit_c.iloc[-1], _cit_c.iloc[-2]
+        _cit_tr_last, _cit_atr_last = _cit_tr.iloc[-1], _cit_atr.iloc[-1]
+        if (pd.isna(_cit_close) or pd.isna(_cit_prev) or pd.isna(_cit_tr_last) or pd.isna(_cit_atr_last)
+                or _cit_prev <= 0 or _cit_atr_last <= 0):
+            continue
+        _cit_chg_pct = (_cit_close - _cit_prev) / _cit_prev * 100
+        _cit_cond1 = _cit_chg_pct >= 0                                  # up (>= 0%) today
+        _cit_cond2 = _cit_tr_last <= CALM_ATR_MULT * _cit_atr_last      # today's ATR <= 0.8 x ATR(14)
+        if _cit_cond1 and _cit_cond2:
+            _cit_matches.append((_cit_sym, round(float(_cit_tr_last / _cit_atr_last), 2)))
+
+    # Calmest (smallest today's range vs ATR14) first
+    _cit_matches.sort(key=lambda x: (x[1], x[0]))
+
+    render_section_header_with_copy(
+        lambda: st.markdown(
+            f"<h4>🧘 Calm in Turbulence <span style='font-weight:bold;'>({len(_cit_matches)})</span> "
+            f"<span style='color:#888; font-size:12px; font-weight:normal;'>"
+            f"[KNOWN_STOCKS · price ${LIQ_MIN_PRICE}–${LIQ_MAX_PRICE}, 50-day avg $ vol ≥${LIQ_MIN_DOLLAR_VOL_M}M · "
+            f"change today ≥0% · today's ATR ≤{CALM_ATR_MULT}× ATR({CALM_ATR_LEN}) · "
+            f"suffix = today's ATR ÷ ATR({CALM_ATR_LEN})]</span></h4>",
+            unsafe_allow_html=True,
+        ),
+        _cit_matches,
+    )
+
+    if _cit_matches:
+        st.markdown(
+            "".join(setup_badge(_s, extra_suffix=f"{_r:.2f}x") for _s, _r in _cit_matches),
+            unsafe_allow_html=True,
+        )
+    else:
+        st.info("Calm in Turbulence: no stocks match today.")
+except Exception as _cit_e:
+    st.warning(f"Calm in Turbulence unavailable right now: {_cit_e}")
+
+# ============================================================
+# SHORT PLAYBOOK (Parabolic Shorts, etc) (bottom of page)
+#   Universe: KNOWN_STOCKS (reuses the shared cached download, no new fetch)
+#   Basic filter: liq_series -> close $20..$3000 and 50d avg $ volume >= $20M
+#   Engulfing bar: same definition as the 2x/3x Engulfing scan
+#                  (open < prior low and close > prior high)
+#   Condition 1: at least SHORT_PB_MIN_ENGULF engulfing bars within the last
+#                SHORT_PB_LOOKBACK bars (today included, same as the scan)
+#   Condition 2: today's close < the low of EVERY engulfing bar in that window
+#                (i.e. below the lowest engulfing-bar low)
+# ============================================================
+SHORT_PB_LOOKBACK = 30
+SHORT_PB_MIN_ENGULF = 2
+
+st.markdown("---")
+try:
+    _spb_matches = []  # (ticker, engulf_count, pct_below_lowest_engulf_low)
+    for _spb_sym in sorted(KNOWN_STOCKS):
+        _spb_df = ticker_dfs_shared.get(_spb_sym)
+        if _spb_df is None or len(_spb_df) < SHORT_PB_LOOKBACK + 1:
+            continue
+        if not liq_ok(_spb_df):
+            continue
+        _spb_recent = _spb_df.tail(SHORT_PB_LOOKBACK + 1).astype(float)
+        _spb_o, _spb_h = _spb_recent['Open'], _spb_recent['High']
+        _spb_l, _spb_c = _spb_recent['Low'], _spb_recent['Close']
+        _spb_engulf = ((_spb_o < _spb_l.shift(1)) & (_spb_c > _spb_h.shift(1))).iloc[-SHORT_PB_LOOKBACK:]
+        _spb_count = int(_spb_engulf.sum())
+        if _spb_count < SHORT_PB_MIN_ENGULF:
+            continue
+        _spb_engulf_lows = _spb_l.iloc[-SHORT_PB_LOOKBACK:][_spb_engulf]
+        _spb_min_low = _spb_engulf_lows.min()
+        _spb_close = _spb_c.iloc[-1]
+        if pd.isna(_spb_min_low) or pd.isna(_spb_close) or _spb_min_low <= 0:
+            continue
+        if _spb_close < _spb_min_low:
+            _spb_pct_below = (_spb_close - _spb_min_low) / _spb_min_low * 100
+            _spb_matches.append((_spb_sym, _spb_count, round(float(_spb_pct_below), 1)))
+
+    # Most engulfing bars first, then furthest below the lowest engulfing low
+    _spb_matches.sort(key=lambda x: (-x[1], x[2], x[0]))
+
+    render_section_header_with_copy(
+        lambda: st.markdown(
+            f"<h4>🩳 Short Playbook (Engulfing Shorts, etc) <span style='font-weight:bold;'>({len(_spb_matches)})</span> "
+            f"<span style='color:#888; font-size:12px; font-weight:normal;'>"
+            f"[KNOWN_STOCKS · price ${LIQ_MIN_PRICE}–${LIQ_MAX_PRICE}, 50-day avg $ vol ≥${LIQ_MIN_DOLLAR_VOL_M}M · "
+            f"≥{SHORT_PB_MIN_ENGULF} bullish engulfing bars in last {SHORT_PB_LOOKBACK} days · "
+            f"close below the low of all of them · suffix = # engulfing, % below lowest engulfing low]</span></h4>",
+            unsafe_allow_html=True,
+        ),
+        [_m[0] for _m in _spb_matches],
+    )
+
+    if _spb_matches:
+        st.markdown(
+            "".join(setup_badge(_s, extra_suffix=f"{_n}E {_p:.1f}%") for _s, _n, _p in _spb_matches),
+            unsafe_allow_html=True,
+        )
+    else:
+        st.info("Short Playbook: no stocks match today.")
+except Exception as _spb_e:
+    st.warning(f"Short Playbook unavailable right now: {_spb_e}")
+
+# ============================================================
+# SHORT CANDIDATE (PARABOLIC SHORT) (bottom of page)
+#   Universe: KNOWN_STOCKS (reuses the shared cached download; the only new
+#   fetch is market cap, and only for tickers that already pass the price rules)
+#   Hard filters (all must pass):
+#     1. Basic filter: liq_series -> close $20..$3000, 50d avg $ volume >= $20M
+#     2. Market cap >= $300M
+#     3. Close >= 50% above the 50-day SMA
+#     4. Short-duration extension: close >= 50% above the lowest low of the
+#        last 15 sessions (the move happened within ~3 weeks, not slowly)
+#   Context columns (shown, not filtered) from the parabolic-short notes:
+#     consecutive up days, gap-ups in the last 5 sessions, volume vs 50d avg,
+#     record 50d volume, RSI(14), days since the run's low, and a Signal:
+#       "🔻 Reversal"     = today closes red (close < open and < prior close)
+#                           -> timing window is today / tomorrow
+#       "⚠️ Climax watch" = 3+ consecutive up days into today (a 4th push
+#                           / 4th gap up is often the climax)
+#       "📈 Extended"     = neither yet
+# ============================================================
+SHORT_PARA_MIN_MCAP = 300_000_000
+SHORT_PARA_MIN_PCT_ABOVE_50MA = 50.0
+SHORT_PARA_RUN_DAYS = 15
+SHORT_PARA_MIN_RUN_PCT = 50.0
+SHORT_PARA_GAP_PCT = 2.0          # gap-up = open >= prior close * (1 + 2%)
+SHORT_PARA_GAP_LOOKBACK = 5
+
+
+def _short_para_metrics(df):
+    """Price/volume rules 3-4 plus context columns for one ticker.
+    Returns a dict when rules 3 and 4 pass, else None. Liquidity (rule 1) and
+    market cap (rule 2) are checked by the caller."""
+    if df is None or len(df) < 51:
+        return None
+    o = df['Open'].astype(float)
+    h = df['High'].astype(float)
+    l = df['Low'].astype(float)
+    c = df['Close'].astype(float)
+    v = df['Volume'].astype(float)
+
+    close = c.iloc[-1]
+    sma50 = c.rolling(50).mean().iloc[-1]
+    if pd.isna(close) or pd.isna(sma50) or sma50 <= 0:
+        return None
+    pct_above_50 = (close - sma50) / sma50 * 100
+    if pct_above_50 < SHORT_PARA_MIN_PCT_ABOVE_50MA:
+        return None
+
+    low_win = l.iloc[-SHORT_PARA_RUN_DAYS:]
+    run_low = low_win.min()
+    if pd.isna(run_low) or run_low <= 0:
+        return None
+    run_pct = (close - run_low) / run_low * 100
+    if run_pct < SHORT_PARA_MIN_RUN_PCT:
+        return None
+    # sessions since the run's low (0 = today); last occurrence if the low ties
+    days_since_low = int(np.argmin(low_win.values[::-1]))
+
+    up = (c > c.shift(1)).values
+    up_streak = 0
+    for i in range(len(up) - 1, 0, -1):
+        if up[i]:
+            up_streak += 1
+        else:
+            break
+    # streak that ended yesterday (the run into a red reversal day)
+    prior_streak = 0
+    for i in range(len(up) - 2, 0, -1):
+        if up[i]:
+            prior_streak += 1
+        else:
+            break
+
+    gap_ups = int((o >= c.shift(1) * (1 + SHORT_PARA_GAP_PCT / 100)).iloc[-SHORT_PARA_GAP_LOOKBACK:].sum())
+
+    vol_avg50 = v.rolling(50).mean().iloc[-1]
+    vol_x = float(v.iloc[-1] / vol_avg50) if pd.notna(vol_avg50) and vol_avg50 > 0 else np.nan
+    record_vol = bool(v.iloc[-1] >= v.iloc[-50:].max())
+
+    delta = c.diff()
+    avg_gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean().iloc[-1]
+    avg_loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean().iloc[-1]
+    if pd.isna(avg_gain) or pd.isna(avg_loss):
+        rsi = np.nan
+    elif avg_loss == 0:
+        rsi = 100.0
+    else:
+        rsi = 100 - 100 / (1 + avg_gain / avg_loss)
+
+    prev_close = c.iloc[-2]
+    reversal = bool(close < o.iloc[-1] and close < prev_close)
+    if reversal:
+        signal = "🔻 Reversal"
+    elif up_streak >= 3:
+        signal = "⚠️ Climax watch"
+    else:
+        signal = "📈 Extended"
+
+    return {
+        "Close": round(float(close), 2),
+        "% > 50MA": round(float(pct_above_50), 1),
+        f"Run % ({SHORT_PARA_RUN_DAYS}d low)": round(float(run_pct), 1),
+        "Days since low": days_since_low,
+        "Up streak": up_streak if not reversal else prior_streak,
+        f"Gap-ups ({SHORT_PARA_GAP_LOOKBACK}d)": gap_ups,
+        "Vol x 50d": round(vol_x, 1) if pd.notna(vol_x) else np.nan,
+        "Record vol (50d)": "Yes" if record_vol else "",
+        "RSI(14)": round(float(rsi), 1) if pd.notna(rsi) else np.nan,
+        "Signal": signal,
+    }
+
+
+@st.cache_data(ttl=21600)
+def _short_para_fetch_market_caps(tickers_tuple):
+    """Market cap (raw dollars) per ticker; None when yfinance has no value."""
+    caps = {}
+    for t in tickers_tuple:
+        try:
+            fi = yf.Ticker(t).fast_info
+            cap = fi.get("market_cap") or fi.get("marketCap")
+            caps[t] = float(cap) if cap else None
+        except Exception:
+            caps[t] = None
+    return caps
+
+
+st.markdown("---")
+try:
+    _spc_pre = {}
+    for _spc_sym in sorted(KNOWN_STOCKS):
+        _spc_df = ticker_dfs_shared.get(_spc_sym)
+        if _spc_df is None or not liq_ok(_spc_df):
+            continue
+        _spc_m = _short_para_metrics(_spc_df)
+        if _spc_m is not None:
+            _spc_pre[_spc_sym] = _spc_m
+
+    _spc_caps = (
+        timed("short_para_market_caps", _short_para_fetch_market_caps, tuple(sorted(_spc_pre)))
+        if _spc_pre else {}
+    )
+    _spc_rows, _spc_no_cap = [], []
+    for _spc_sym, _spc_m in _spc_pre.items():
+        _spc_cap = _spc_caps.get(_spc_sym)
+        if _spc_cap is None:
+            _spc_no_cap.append(_spc_sym)
+            continue
+        if _spc_cap < SHORT_PARA_MIN_MCAP:
+            continue
+        _spc_rows.append({"Ticker": _spc_sym, "Mkt Cap ($B)": round(_spc_cap / 1e9, 2), **_spc_m})
+
+    # Reversal first (actionable today/tomorrow), then climax watch, then most extended
+    _spc_sig_rank = {"🔻 Reversal": 0, "⚠️ Climax watch": 1, "📈 Extended": 2}
+    _spc_rows.sort(key=lambda r: (_spc_sig_rank.get(r["Signal"], 3), -r["% > 50MA"], r["Ticker"]))
+    _spc_tickers = [r["Ticker"] for r in _spc_rows]
+
+    render_section_header_with_copy(
+        lambda: st.markdown(
+            f"<h4>🎢 Short Candidate (Parabolic Short) <span style='font-weight:bold;'>({len(_spc_rows)})</span> "
+            f"<span style='color:#888; font-size:12px; font-weight:normal;'>"
+            f"[KNOWN_STOCKS · price ${LIQ_MIN_PRICE}–${LIQ_MAX_PRICE}, 50-day avg $ vol ≥${LIQ_MIN_DOLLAR_VOL_M}M · "
+            f"mkt cap ≥${SHORT_PARA_MIN_MCAP / 1e6:.0f}M · close ≥{SHORT_PARA_MIN_PCT_ABOVE_50MA:.0f}% above 50MA · "
+            f"≥{SHORT_PARA_MIN_RUN_PCT:.0f}% above the {SHORT_PARA_RUN_DAYS}-day low · "
+            f"suffix = % above 50MA]</span></h4>",
+            unsafe_allow_html=True,
+        ),
+        _spc_tickers,
+    )
+
+    if _spc_rows:
+        st.markdown(
+            "".join(setup_badge(r["Ticker"], extra_suffix=f"{r['% > 50MA']:.0f}%") for r in _spc_rows),
+            unsafe_allow_html=True,
+        )
+        st.dataframe(pd.DataFrame(_spc_rows), use_container_width=True, hide_index=True)
+        st.caption(
+            "Signal: 🔻 Reversal = today closed red (below open and prior close) after the run — timing "
+            "window is today/tomorrow, drop it if it doesn't trigger. ⚠️ Climax watch = 3+ up days in a row "
+            "into today (the 4th push / 4th gap-up is often the climax). 📈 Extended = filters pass, no trigger yet. "
+            f"Up streak = consecutive higher closes (for a Reversal row, the streak that ended yesterday). "
+            f"Gap-up = open ≥{SHORT_PARA_GAP_PCT:.0f}% above the prior close. "
+            "Record vol = today's volume is the highest of the last 50 sessions."
+        )
+    else:
+        st.info("Short Candidate (Parabolic Short): no stocks match today.")
+    if _spc_no_cap:
+        st.caption(
+            f"Market cap unavailable from yfinance, so not shown (price rules passed): {', '.join(sorted(_spc_no_cap))}"
+        )
+except Exception as _spc_e:
+    st.warning(f"Short Candidate (Parabolic Short) unavailable right now: {_spc_e}")
