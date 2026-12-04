@@ -18144,7 +18144,10 @@ Keep it tight, data-driven, cite the actual % numbers, no fluff, no disclaimers.
 #   no  = in correction (no rally attempt yet, or attempt with no FTD today)
 #   na  = rest of the uptrend (not searching for an FTD)
 # SPY + QQQ combined: yes if at least FTD_MIN_INDEXES say yes, else no if
-# either is in correction, else na.
+# either is in correction, else na.  Exception (IBD: one major index's FTD
+# is enough): when FTD_MIN_INDEXES index(es) are in an uptrend that began
+# with an FTD made on/after the day the other index went into its current
+# correction, the market counts as a confirmed uptrend -> na, not no.
 # Lazy write, soft-fail.
 # ==============================================================================
 FTD_TICKERS = ["SPY", "QQQ", "SMH", "IWM"]
@@ -18178,6 +18181,7 @@ def _ftd_scan(df, min_gain_pct=FTD_MIN_GAIN_PCT):
     rally_low = None      # lowest low of the current / last correction (the rally low)
     rally_day = 0         # 0 = no rally attempt running
     last_ftd_i = 0        # bar index of the most recent FTD
+    corr_start_i = None   # bar index where the current / last correction began
     ftd_dates = []
 
     for i in range(1, n):
@@ -18193,6 +18197,7 @@ def _ftd_scan(df, min_gain_pct=FTD_MIN_GAIN_PCT):
             peak = close[start:i + 1].max()
             if failed or close[i] <= peak * (1 - FTD_CORRECTION_PCT / 100):
                 state, rally_day, rally_low = "correction", 0, low[i]
+                corr_start_i = i
             continue
 
         # state == "correction"
@@ -18220,6 +18225,8 @@ def _ftd_scan(df, min_gain_pct=FTD_MIN_GAIN_PCT):
         "last_date": dates[-1] if dates else None,
         # trading days since the last FTD (0 = today), None if no FTD found
         "bars_since_ftd": (n - 1 - last_ftd_i) if ftd_dates else None,
+        # date the current correction began (None while in an uptrend)
+        "correction_start": dates[corr_start_i] if state == "correction" and corr_start_i is not None else None,
     }
 
 
@@ -18358,6 +18365,22 @@ def save_ftd_history_to_public_repo(date_str, value):
     return put_resp.status_code in (200, 201)
 
 
+def _ftd_uptrend_confirmed(results):
+    """True when at least FTD_MIN_INDEXES of the file tickers are in an uptrend that
+    began with an FTD made on or after the day the correcting index(es) went into
+    their current correction (IBD: one major index's FTD confirms the new uptrend,
+    even while the other index is still correcting).  An FTD from BEFORE that
+    correction does not count, so an index that simply never corrected does not
+    cancel a fresh correction of the other one."""
+    starts = [r.get("correction_start") for r in results if r["state"] == "correction"]
+    if not starts or any(s is None for s in starts):
+        return False
+    since = max(starts)
+    n = sum(1 for r in results
+            if r["state"] == "uptrend" and r["ftd_dates"] and r["ftd_dates"][-1] >= since)
+    return n >= FTD_MIN_INDEXES
+
+
 def _persist_ftd_history(ftd_results):
     # Only SPY / QQQ decide the file's yes/no; SMH / IWM boxes are display only.
     valid = [ftd_results.get(t) for t in FTD_FILE_TICKERS if ftd_results.get(t) is not None]
@@ -18366,7 +18389,7 @@ def _persist_ftd_history(ftd_results):
     statuses = [_ftd_file_status(r) for r in valid]
     if statuses.count("yes") >= FTD_MIN_INDEXES:
         value = "yes"
-    elif "no" in statuses:
+    elif "no" in statuses and not _ftd_uptrend_confirmed(valid):
         value = "no"
     else:
         value = "na"
