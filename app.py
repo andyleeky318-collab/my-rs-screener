@@ -10422,7 +10422,7 @@ with st.spinner("Scanning for Bottom Hunt setups..."):
 
 render_section_header_with_copy(
     lambda: st.markdown(
-        f"<h4>🎯 Bottom Hunt Shooting Star <span style='color:{'#FF6B6B' if len(bottom_hunt_list) == 0 else 'inherit'}; font-weight:bold;'>({len(bottom_hunt_list)})</span> "
+        f"<h4>🎯 Bottom Hunt Oversold Rally - Shooting Star, Hammer <span style='color:{'#FF6B6B' if len(bottom_hunt_list) == 0 else 'inherit'}; font-weight:bold;'>({len(bottom_hunt_list)})</span> "
         "<span style='color:#888; font-size:12px; font-weight:normal;'>"
         "(<span style='color:#FF4B4B;'>Red glow</span> = Top 20 industry, "
         "<span style='color:#00FF00;'>Lime glow</span> = also in Value Trap, "
@@ -24999,3 +24999,125 @@ try:
         )
 except Exception as _spc_e:
     st.warning(f"Short Candidate (Parabolic Short) unavailable right now: {_spc_e}")
+
+
+# ==============================================================================
+# STAGE DISTRIBUTION HISTORY (100% stacked area: S1 / S2 / S3 / S4)
+# Same universe and stage rules as the "Stages" bar above Market Regime
+# (compute_breadth_and_stage), evaluated on every bar instead of only the last.
+# ==============================================================================
+@st.cache_data(ttl=3600)
+def compute_stage_distribution_history(stocks_list, _ticker_dfs, _benchmark_df, days=60):
+    if _benchmark_df is None or _benchmark_df.empty:
+        return pd.DataFrame()
+
+    bm = _benchmark_df.copy()
+    if bm.index.tz is not None:
+        bm.index = bm.index.tz_localize(None)
+
+    stage_frames = []
+    for ticker in stocks_list:
+        try:
+            df = _ticker_dfs.get(ticker)
+            if df is None or len(df) < 260:
+                continue
+            df = df.copy()
+            if df.index.tz is not None:
+                df.index = df.index.tz_localize(None)
+
+            combined = pd.merge(
+                df[['Close', 'Open']],
+                bm[['Close']].rename(columns={'Close': 'Close_bench'}),
+                left_index=True, right_index=True, how='inner'
+            )
+            if combined.empty:
+                continue
+
+            ema126 = df['Close'].ewm(span=126, adjust=False).mean().reindex(combined.index, method='ffill')
+            rs = combined['Close'] / combined['Close_bench']
+            r = {s: rs.ewm(span=s, adjust=False).mean() for s in [21, 42, 63, 72, 84, 126, 147, 168]}
+            c, o, rsme = combined['Close'], combined['Open'], rs
+            above = (o >= ema126) | (c >= ema126)
+            slope_ok = (r[21] >= r[42]) | (r[42] >= r[63])
+
+            # Checked in the same order as compute_breadth_and_stage
+            conds = [
+                (1, (rsme >= r[84]) & (rsme < r[126])),
+                (3, (rsme < r[42]) & (rsme >= r[72]) & (rsme >= r[84]) & (rsme >= r[126])
+                    & ((r[42] > r[63]) | (rsme < r[63])) & (r[63] > r[126]) & (c >= ema126)),
+                (2, (rsme >= r[168]) & (rsme >= r[147]) & (rsme >= r[126]) & (c >= ema126) & slope_ok),
+                (2, (rsme >= r[126]) & (c >= ema126) & slope_ok),
+                (4, ((rsme < r[63]) & (rsme < r[126])) | ((r[63] < r[126]) & (rsme < r[126]))),
+                (1, above & (rsme >= r[72]) & (rsme < r[126])),
+                (1, (rsme >= r[84]) & (rsme >= r[72]) & above),
+            ]
+            stage = pd.Series(0, index=combined.index)
+            unset = pd.Series(True, index=combined.index)
+            for s_num, cond in conds:
+                hit = unset & cond.fillna(False)
+                stage[hit] = s_num
+                unset &= ~hit
+            stage_frames.append(stage.rename(ticker))
+        except Exception:
+            continue
+
+    if not stage_frames:
+        return pd.DataFrame()
+
+    stages = pd.concat(stage_frames, axis=1).sort_index().tail(days)
+    out = pd.DataFrame({f"S{s}": (stages == s).sum(axis=1) for s in [1, 2, 3, 4]})
+    total = out.sum(axis=1).replace(0, np.nan)
+    for s in [1, 2, 3, 4]:
+        out[f"S{s} %"] = out[f"S{s}"] / total * 100
+    out = out.dropna(subset=["S1 %"])
+    out.index = pd.to_datetime(out.index).strftime("%Y-%m-%d")
+    return out
+
+
+try:
+    st.markdown("---")
+    st.markdown(
+        "<h4>📊 Stage Distribution History "
+        "<span style='color:#888; font-size:12px; font-weight:normal;'>"
+        "(% of stocks in Stage 1/2/3/4 · last 60 sessions)</span></h4>",
+        unsafe_allow_html=True,
+    )
+    _sdh = timed(
+        "compute_stage_distribution_history",
+        compute_stage_distribution_history,
+        stocks_tuple, ticker_dfs_shared, benchmark_df_shared,
+    )
+    if _sdh is None or _sdh.empty:
+        st.info("Stage distribution history unavailable.")
+    else:
+        _sdh_colors = {1: "#a9a9a9", 2: "#378ADD", 3: "#EF9F27", 4: "#FF4B4B"}
+        _sdh_names = {1: "Stage 1 (Basing)", 2: "Stage 2 (Advancing)",
+                      3: "Stage 3 (Topping)", 4: "Stage 4 (Declining)"}
+        fig_sdh = go.Figure()
+        for _s in [1, 2, 3, 4]:
+            fig_sdh.add_trace(go.Scatter(
+                x=_sdh.index, y=_sdh[f"S{_s} %"],
+                name=_sdh_names[_s],
+                mode="lines", stackgroup="stages",
+                line=dict(width=0.5, color=_sdh_colors[_s]),
+                fillcolor=_sdh_colors[_s],
+                customdata=_sdh[f"S{_s}"],
+                hovertemplate="%{y:.1f}% (%{customdata})",
+            ))
+        fig_sdh.update_layout(
+            height=300,
+            hovermode="x unified",
+            margin=dict(l=20, r=20, t=10, b=20),
+            plot_bgcolor="rgba(20,22,30,1)",
+            paper_bgcolor="rgba(13,17,23,0)",
+            font=dict(color="#cccccc"),
+            legend=dict(orientation="h", yanchor="top", y=-0.12, xanchor="left", x=0,
+                        font=dict(size=11, color="#cccccc")),
+            xaxis=dict(showgrid=False, tickfont=dict(size=9, color="#888888")),
+            yaxis=dict(range=[0, 100], ticksuffix="%", tickvals=[0, 30, 60, 100],
+                       showgrid=True, gridcolor="rgba(120,120,120,0.15)",
+                       tickfont=dict(color="#888888")),
+        )
+        st.plotly_chart(fig_sdh, use_container_width=True)
+except Exception as _sdh_e:
+    st.warning(f"Stage Distribution History unavailable right now: {_sdh_e}")

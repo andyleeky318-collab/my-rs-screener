@@ -186,6 +186,7 @@ SECTION_KEYWORDS = [
     "Leveraged ETF Heat Gauge",
     "Bull vs Bear by Avg $ Volume tier",
     "Gap Tracker",
+    "Calm in Turbulence",
 ]
 
 # The very last section to appear on the page. Its presence anywhere in the
