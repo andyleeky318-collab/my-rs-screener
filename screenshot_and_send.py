@@ -966,14 +966,14 @@ def run():
 
     build_and_send_consolidated_pdf()
 
-    status = (f"⚠️ {len(failed)} screenshot(s) failed: {', '.join(failed)}"
-              if failed else "✅ All screenshots captured")
-    try:
-        requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                      data={"chat_id": CHAT_ID, "text": status[:4096]}, timeout=30)
-    except Exception as e:
-        print(f"Failed to send status message: {e}")
-    print(status)
+    if failed:
+        status = f"⚠️ {len(failed)} screenshot(s) failed: {', '.join(failed)}"
+        try:
+            requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                          data={"chat_id": CHAT_ID, "text": status[:4096]}, timeout=30)
+        except Exception as e:
+            print(f"Failed to send status message: {e}")
+        print(status)
 
     print("Done.")
 
