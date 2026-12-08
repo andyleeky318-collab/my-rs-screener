@@ -932,11 +932,15 @@ def run():
             return
 
         # 2. Walk through each section keyword in order, screenshot + send individually
+        captured_ok = set()
         for keyword in SECTION_KEYWORDS:
             if deadline.expired():
                 print("Global 10-minute cutoff reached -- stopping further captures.")
                 break
+            n_before = len(ALL_SCREENSHOT_BYTES)
             capture_and_send_section(page, sidebar_right, keyword)
+            if len(ALL_SCREENSHOT_BYTES) > n_before:
+                captured_ok.add(keyword)
 
         # 3. After all Streamlit sections are done, walk through each extra
         #    external site IN ORDER, screenshotting its landing view and
@@ -945,7 +949,13 @@ def run():
             if deadline.expired():
                 print("Global cutoff reached -- stopping further external site captures.")
                 break
+            n_before = len(ALL_SCREENSHOT_BYTES)
             capture_and_send_external_top(browser, url, caption, settle_seconds, use_stealth, wait_text)
+            if len(ALL_SCREENSHOT_BYTES) > n_before:
+                captured_ok.add(caption)
+
+        failed = [k for k in SECTION_KEYWORDS if k not in captured_ok] + \
+                 [e[1] for e in EXTRA_SCREENSHOTS if e[1] not in captured_ok]
 
         if not deadline.expired():
             capture_and_send_tradingview(browser)
@@ -955,6 +965,15 @@ def run():
         browser.close()
 
     build_and_send_consolidated_pdf()
+
+    status = (f"⚠️ {len(failed)} screenshot(s) failed: {', '.join(failed)}"
+              if failed else "✅ All screenshots captured")
+    try:
+        requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+                      data={"chat_id": CHAT_ID, "text": status[:4096]}, timeout=30)
+    except Exception as e:
+        print(f"Failed to send status message: {e}")
+    print(status)
 
     print("Done.")
 
