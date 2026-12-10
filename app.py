@@ -25121,3 +25121,514 @@ try:
         st.plotly_chart(fig_sdh, use_container_width=True)
 except Exception as _sdh_e:
     st.warning(f"Stage Distribution History unavailable right now: {_sdh_e}")
+
+
+# ==============================================================================
+# 4 NEW STRATEGIES (KY Indicator v1, 9 Dec 2026)  (bottom of page)
+#   Same rules as the KY Pine v1 screening alerts NS Gap_PEG / NS Gap_Hold / NS Undercut_Rally / NS Bottom_Hunt
+#   (TVSCRIPT/ky_indicator_tradingview_pine_script_v1.pine, "NEW STRATEGIES" + "4 INDIVIDUAL ALERTS FOR SCREENING" blocks), on the
+#   last daily bar: during the session the close strategies use the CURRENT price (they say whether the stock matches right now).
+#   Universe: KNOWN_STOCKS from the shared cached download (no new daily fetch).  The only new fetch is 5-minute bars (60 days) for the
+#   few gap candidates that pass every daily rule (the 09:30-09:35 opening-range high and the projected-volume curve).
+#   KY values ported from the backtest engine (kycore/ky/ky_indicator.py, pine.py, rs_rating.py):
+#     Minervini count (c_8 = RS rating > 70, RS rating = percentile of KNOWN_STOCKS - TradingView uses seed data, so it can differ),
+#     KY score (score7 = live gap result on the last bar), TML, 50 SMA rising, strucCond3, ADR %, ATR(14) (RMA), extension in ATR.
+#   Market gates (RS group, index drop, distribution days, KQ) are NOT applied: the trading bots apply them.
+#     Gap PEG          gapped >= 5 % today (open vs yesterday's close), today's high above the 09:30-09:35 high, volume >= 3x the
+#                      50-day average (projected volume during the session), yesterday's baseCond2 + strucCond3 without its extension part
+#     Gap Hold         yesterday was D+5 of a >= 3 % gap that held (no close below the gap-day close) or recovered (broke the gap-day low,
+#                      closed back above the gap-day close); today's high above the 09:30-09:35 high; yesterday's baseCond2 + strucCore
+#     Undercut & Rally the latest swing low (pivot 5/5) 8-40 bars back was undercut in the last 3 days and today closes back above it for
+#                      the first time; baseCond2, strucCond3; risk (stop = 3-day low - 0.10) 0.5 % .. min(8 %, max(ADR %, ATR %)) and <= ADR %
+#     Bottom Hunt      close below the 50 SMA with a wick / hammer / doji / value-trap candle; price 20-3000, $20M+, ADR 2.95-8.05,
+#                      extension from the 50 SMA < -4 ATR
+# ==============================================================================
+NS4_RS_LAGS = (63, 126, 189, 252)
+NS4_RS_WEIGHTS = (0.4, 0.2, 0.2, 0.2)
+NS4_MIN_RS_UNIVERSE = 50
+NS4_ET = ZoneInfo("America/New_York")
+
+
+def _ns4_sma(x, n):
+    return x.rolling(n, min_periods=n).mean()
+
+
+def _ns4_seeded(x, n, alpha):
+    """Pine ta.ema / ta.rma: the SMA of the first n values, then alpha * x + (1 - alpha) * previous (NaN values carried over)."""
+    x = pd.Series(x, dtype=float)
+    out = pd.Series(np.nan, index=x.index)
+    run = x.rolling(n, min_periods=n).mean()
+    seed_idx = run.first_valid_index()
+    if seed_idx is None:
+        return out
+    pos = x.index.get_loc(seed_idx)
+    tail = x.iloc[pos:].copy()
+    tail.iloc[0] = run.iloc[pos]
+    out.iloc[pos:] = tail.ewm(alpha=alpha, adjust=False, ignore_na=True).mean().to_numpy()
+    return out
+
+
+def _ns4_ema(x, n):
+    return _ns4_seeded(x, n, 2.0 / (n + 1))
+
+
+def _ns4_true_range(h, l, c):
+    pc = c.shift(1)
+    tr = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
+    tr.iloc[0] = h.iloc[0] - l.iloc[0]
+    return tr
+
+
+def _ns4_wma(x, n):
+    """Pine ta.wma (weights 1..n, newest = n) for a series without NaN."""
+    a = np.asarray(x, dtype=float)
+    out = np.full(len(a), np.nan)
+    if len(a) >= n:
+        w = np.arange(1, n + 1, dtype=float)
+        out[n - 1:] = np.convolve(a, w[::-1], mode="valid") / w.sum()
+    return pd.Series(out, index=x.index)
+
+
+def _ns4_trunc(x, d):
+    f = 10.0 ** d
+    return np.trunc(x * f) / f
+
+
+def _ns4_red_box_streak(high, low, close, my_atr, range_len=10, max_atr_mult=3.0, cooldown=13):
+    """KY Darvas box engine -> redBoxStreak per bar (engine port: kycore/ky/ky_indicator.py red_box_streak)."""
+    n = len(close)
+    hh = pd.Series(high).rolling(range_len, min_periods=range_len).max().to_numpy()
+    ll = pd.Series(low).rolling(range_len, min_periods=range_len).min().to_numpy()
+    out = np.zeros(n, dtype=int)
+    phase, phase0_bar, cooldown_start = 0, -1, -1
+    range_high = range_low = np.nan
+    last_box_high = last_box_low = np.nan
+    streak = 0
+    for i in range(n):
+        if phase == 0:
+            if hh[i] == hh[i] and ll[i] == ll[i] and my_atr[i] == my_atr[i]:
+                range_high, range_low = hh[i], ll[i]
+                if (hh[i] - ll[i]) <= my_atr[i] * max_atr_mult:
+                    phase0_bar, phase = i, 1
+        if phase == 1 and i > phase0_bar:
+            phase = 2
+        if phase == 2:
+            up, dn = close[i] > range_high, close[i] < range_low
+            if up:
+                streak = 0
+            elif dn:
+                streak += 1
+            if up or dn:
+                last_box_high, last_box_low = range_high, range_low
+                cooldown_start, phase = i, 3
+            else:
+                if high[i] > range_high:
+                    range_high = high[i]
+                if low[i] < range_low:
+                    range_low = low[i]
+        if phase == 3:
+            if i - cooldown_start >= cooldown:
+                phase = 0
+        if streak in (1, 2, 3) and close[i] > last_box_high and close[i] > last_box_low:
+            streak = 0
+        out[i] = streak
+    return out
+
+
+def _ns4_below_count(close, high, hi_len=14, lo_len=14):
+    """KY belowCount (engine port: kycore/ky/ky_indicator.py below_count)."""
+    c = pd.Series(close)
+    hi_highs = c.rolling(hi_len, min_periods=hi_len).max().shift(1).to_numpy()
+    lo_lows = c.rolling(lo_len, min_periods=lo_len).min().shift(1).to_numpy()
+    out = np.zeros(len(close), dtype=int)
+    count, lo_levels, trig_highs = 0, [], []
+    for i in range(len(close)):
+        if close[i] > hi_highs[i]:
+            count = 0
+            lo_levels.clear()
+        if close[i] < lo_lows[i]:
+            count -= 1
+            lo_levels.append(lo_lows[i])
+            trig_highs.append(high[i])
+        if lo_levels:
+            for k in range(len(lo_levels) - 1, -1, -1):
+                if k < len(trig_highs) and close[i] > trig_highs[k]:
+                    count += 1
+                    lo_levels.pop(k)
+                    trig_highs.pop(k)
+        out[i] = count
+    return out
+
+
+def _ns4_gap_result_live(high, low, i, length=325):
+    """KY gap_result as the script computes it on the LIVE bar i (engine port: gap_result_live)."""
+    cont_gaps, latest_dir, stop_count = 0, 0, False
+    run_low, run_high = low[i], high[i]
+    for j in range(1, length + 1):
+        k = i - j
+        if k < 0:
+            break
+        gap_bull = gap_bear = False
+        if high[k] < low[k + 1]:
+            gap_bull = (run_low - high[k]) / 0.1 >= 5
+        if low[k] > high[k + 1]:
+            gap_bear = (low[k] - run_high) / 0.1 >= 5
+        if gap_bull or gap_bear:
+            d = 1 if gap_bull else -1
+            if latest_dir == 0:
+                latest_dir = d
+            if latest_dir != 0 and d != latest_dir:
+                stop_count = True
+            if not stop_count:
+                cont_gaps += 1
+        run_low = min(run_low, low[k])
+        run_high = max(run_high, high[k])
+    return cont_gaps * latest_dir
+
+
+def _ns4_rs_ratings(closes, bench_close):
+    """RS rating 1..99 per day: percentile of the KY totalRsScore across the given tickers (engine port: rs_rating.py)."""
+    def perf(c):
+        return sum(w * c / c.shift(n) for w, n in zip(NS4_RS_WEIGHTS, NS4_RS_LAGS))
+    scores = {}
+    for t, c in closes.items():
+        b = bench_close.reindex(c.index).ffill()
+        scores[t] = perf(c) / perf(b) * 100.0
+    scores = pd.DataFrame(scores).replace([np.inf, -np.inf], np.nan)
+    n = scores.notna().sum(axis=1)
+    pct = (scores.rank(axis=1, method="average") - 1).div((n - 1).where(n > 1), axis=0)
+    rating = 1 + np.floor(98 * pct)
+    rating[n < NS4_MIN_RS_UNIVERSE] = np.nan
+    return rating.clip(1, 99)
+
+
+def _ns4_light(df):
+    """The cheap KY values (moving averages, ATR, ADR, extension, $ volume) - enough for Bottom Hunt and the setup pre-checks."""
+    h, l, c, v = (df[k].astype(float) for k in ("High", "Low", "Close", "Volume"))
+    x = pd.DataFrame(index=df.index)
+    x["sma50"] = _ns4_sma(c, 50)
+    tr = _ns4_true_range(h, l, c)
+    x["atr"] = _ns4_seeded(tr, 14, 1.0 / 14)                                # ta.atr(14)
+    x["atr_sma14"] = _ns4_sma(tr, 14)                                       # ta.sma(ta.tr(true), 14) (Bottom Hunt)
+    x["adr"] = 100 * (_ns4_sma(h / l, 20) - 1)
+    fifty = (c - x["sma50"]) / x["sma50"] * 100
+    x["fifty2"] = _ns4_trunc(fifty, 1)
+    x["atrMultiple"] = _ns4_trunc(fifty / (x["atr"] / c * 100), 1)
+    x["vol_ma50"] = _ns4_sma(v, 50)
+    x["dollarVolM"] = x["vol_ma50"] * c / 1e6
+    return x
+
+
+def _ns4_ky_frame(df, bench_close, rs_rating):
+    """The KY indicator values the 4 strategies need, one row per daily bar (engine port: kycore/ky/ky_indicator.compute)."""
+    o, h, l, c, v = (df[k].astype(float) for k in ("Open", "High", "Low", "Close", "Volume"))
+    b = bench_close.reindex(df.index).ffill()
+    x = _ns4_light(df)
+    x["sma150"], x["sma200"] = _ns4_sma(c, 150), _ns4_sma(c, 200)
+    rs = rs_rating.reindex(df.index)
+    hi260, lo260 = h.rolling(260, min_periods=260).max(), l.rolling(260, min_periods=260).min()
+    cs = [(c > x["sma150"]) & (c > x["sma200"]), x["sma150"] > x["sma200"], x["sma200"] > x["sma200"].shift(22),
+          (x["sma50"] > x["sma150"]) & (x["sma50"] > x["sma200"]), c > x["sma50"], ((c / lo260) - 1) * 100 >= 25,
+          (1 - (c / hi260)) * 100 <= 25, rs > 70]
+    x["count"] = sum(s.astype(int) for s in cs)
+    # Weinstein stage vs the S&P 500 (score part 2)
+    rsme = c / b
+    r = {n: _ns4_ema(rsme, n) for n in (21, 42, 63, 72, 84, 126, 147, 168)}
+    e126 = _ns4_ema(c, 126)
+    trend_ok = (r[21] >= r[42]) | (r[42] >= r[63])
+    stage = np.select(
+        [(rsme >= r[84]) & (rsme < r[126]),
+         (rsme < r[42]) & (rsme >= r[72]) & (rsme >= r[84]) & (rsme >= r[126]) & ((r[42] > r[63]) | (rsme < r[63])) & (r[63] > r[126]) & (c >= e126),
+         (rsme >= r[168]) & (rsme >= r[147]) & (rsme >= r[126]) & (c >= e126) & trend_ok,
+         (rsme >= r[126]) & (c >= e126) & trend_ok,
+         ((rsme < r[63]) & (rsme < r[126])) | ((r[63] < r[126]) & (rsme < r[126])),
+         ((o >= e126) | (c >= e126)) & (rsme >= r[72]) & (rsme < r[126]),
+         (rsme >= r[84]) & (rsme >= r[72]) & ((o >= e126) | (c >= e126))],
+        [1, 3, 2, 2, 4, 1, 1], default=0)
+    # KY score (10 parts x 10); part 7 (gap result) = 10 on past bars, the live value on the last bar - as TradingView
+    ema21_low = _ns4_ema(l, 21)
+    pct_chg = (c - c.shift(1)) / c.shift(1) * 100
+    big_drop = _ns4_trunc(pct_chg.rolling(220, min_periods=220).min(), 1)
+    big_up = _ns4_trunc(pct_chg.rolling(220, min_periods=220).max(), 1)
+    hi252 = h.rolling(252, min_periods=252).max()
+    from52 = _ns4_trunc((c - hi252) / hi252 * 100, 1)
+    red_box = _ns4_red_box_streak(h.to_numpy(), l.to_numpy(), c.to_numpy(), x["atr"].to_numpy())
+    below = _ns4_below_count(c.to_numpy(), h.to_numpy())
+    parts = [rsme > _ns4_ema(rsme, 21), pd.Series(stage == 2, index=df.index), _ns4_trunc((c - ema21_low) / c * 100, 1) > 0,
+             x["fifty2"] > 0, pd.Series(red_box < 1, index=df.index), pd.Series(below >= 0, index=df.index),
+             ~(big_up * 1.03 < -big_drop), ~(from52 < -25), _ns4_ema(c, 50) >= _ns4_ema(c, 100)]
+    score = sum(p.astype(int) for p in parts) * 10 + 10
+    if len(df):
+        if _ns4_gap_result_live(h.to_numpy(), l.to_numpy(), len(df) - 1) <= -1:
+            score.iloc[-1] -= 10
+    x["score"] = score
+    healthy = (score >= 90).astype(float)
+    x["tml"] = (_ns4_wma(healthy * 100.0, 126) >= 69.5) | (healthy.rolling(126, min_periods=126).sum() / 126 * 100 >= 69.5)
+    x["ma50Rising"] = (x["sma50"] > x["sma50"].shift(1)) & (x["sma50"].shift(1) > x["sma50"].shift(2))
+    count8_or_tml = (x["count"] == 8) | x["tml"] | ((x["count"] == 7) & (x["score"] >= 90))
+    x["strucCore"] = count8_or_tml & x["ma50Rising"]
+    x["strucCond3"] = x["strucCore"] & (x["atrMultiple"] < 4.1)
+    x["baseCond2"] = base_cond2_series(c, h, l, v)
+    return x
+
+
+@st.cache_data(ttl=3600)
+def compute_ns4_daily(stocks_list, data_key, _ticker_dfs, _benchmark_df):
+    """Daily rules of the 4 strategies on the last bar of every KNOWN_STOCKS ticker.  data_key only keys the cache."""
+    bench = _benchmark_df["Close"].astype(float).ffill()
+    if bench.index.tz is not None:
+        bench.index = bench.index.tz_localize(None)
+    dfs = {}
+    for t in stocks_list:
+        d = _ticker_dfs.get(t)
+        if d is None or len(d) < 60:
+            continue
+        d = d[["Open", "High", "Low", "Close", "Volume"]].astype(float).copy()
+        if d.index.tz is not None:
+            d.index = d.index.tz_localize(None)
+        dfs[t] = d
+    ratings = _ns4_rs_ratings({t: d["Close"] for t, d in dfs.items()}, bench)
+    out = {"peg": [], "gh": [], "uc": [], "bh": []}
+    for t, d in dfs.items():
+        try:
+            if len(d) < 30:
+                continue
+            o, h, l, c, v = (d[f].to_numpy() for f in ("Open", "High", "Low", "Close", "Volume"))
+            i = len(d) - 1
+            k = _ns4_light(d)
+            adr = k["adr"].to_numpy()
+            # ---- setups on raw prices first; the full KY frame (Minervini count, score, TML, strucCond3, baseCond2) only when one is found
+            # Gap PEG: gapped >= 5 % today
+            peg_setup = c[i - 1] > 0 and (o[i] / c[i - 1] - 1) * 100 >= 5
+            # Gap Hold: yesterday (j = i - 1) was D+5 of a >= 3 % gap (prior close 20-3000, $20M+) that held / recovered
+            gh = None
+            j = i - 1
+            if j >= 6:
+                gd, pc = j - 5, j - 6                                                    # gap day D and the close before it
+                vma_pc = k["vol_ma50"].iat[pc]
+                if (c[pc] > 0 and (o[gd] / c[pc] - 1) * 100 >= 3 and 20 <= c[pc] < 3000
+                        and vma_pc == vma_pc and vma_pc * c[pc] >= 20e6):
+                    broke = l[j - 4:j + 1].min() < l[gd]
+                    held = (not broke) and c[j - 4:j + 1].min() >= c[gd]
+                    rec = broke and c[j] > c[gd]
+                    if held or rec:
+                        gh = {"ticker": t, "gap_pct": (o[gd] / c[pc] - 1) * 100, "kind": "held" if held else "recovered",
+                              "gap_date": d.index[gd], "high": h[i], "date": d.index[i]}
+            # Undercut & Rally: the latest pivot low (5 bars each side) 8-40 bars back, undercut in the last 3 days, first close back above
+            uc = None
+            piv = None
+            for p in range(i - 8, max(5, i - 40) - 1, -1):
+                if l[p] < l[p - 5:p].min() and l[p] <= l[p + 1:p + 6].min():
+                    piv = p
+                    break
+            if piv is not None:
+                ref = l[piv]
+                u = 2 if l[i - 2] < ref else 1 if l[i - 1] < ref else 0 if l[i] < ref else -1
+                closed_above = (u >= 2 and c[i - 2] > ref) or (u >= 1 and c[i - 1] > ref)
+                low3 = l[i - 2:i + 1].min()
+                if u >= 0 and low3 < ref and c[i] > ref and not closed_above:
+                    stop = low3 - 0.10
+                    uc = {"ticker": t, "risk_pct": (c[i] - stop) / c[i] * 100, "swing_low": ref,
+                          "undercut_pct": (ref - low3) / ref * 100, "stop": stop}
+
+            if peg_setup or gh or uc:
+                k = _ns4_ky_frame(d, bench, ratings[t] if t in ratings else pd.Series(dtype=float))
+                base, score_core = k["baseCond2"].to_numpy(), k["strucCore"].to_numpy()
+                # Gap PEG / Gap Hold filters: yesterday's baseCond2 + strucCond3 without its extension part
+                if peg_setup and base[i - 1] and score_core[i - 1]:
+                    out["peg"].append({"ticker": t, "gap_pct": (o[i] / c[i - 1] - 1) * 100, "volume": v[i],
+                                       "vol_ma50": k["vol_ma50"].iat[i], "high": h[i], "date": d.index[i]})
+                if gh and base[i - 1] and score_core[i - 1]:
+                    out["gh"].append(gh)
+                # Undercut & Rally filters: baseCond2, strucCond3; risk 0.5 % .. min(8 %, max(ADR %, ATR %)) and <= ADR %
+                if uc:
+                    risk, atr_pct = uc["risk_pct"], k["atr"].iat[i] / c[i] * 100
+                    if (base[i] and bool(k["strucCond3"].iat[i]) and risk >= 0.5
+                            and risk <= min(8, max(adr[i], atr_pct)) and risk <= adr[i]):
+                        out["uc"].append(uc)
+
+            # ---- Bottom Hunt
+            s50, a14, am = k["sma50"].iat[i], k["atr_sma14"].iat[i], k["atrMultiple"].iat[i]
+            rng, body = h[i] - l[i], abs(c[i] - o[i])
+            lw, uw = min(o[i], c[i]) - l[i], h[i] - max(o[i], c[i])
+            under = c[i] < s50
+            low10 = l[i] <= l[i - 9:i + 1].min()
+            wick = rng > 0 and lw / rng >= 0.70 and under and a14 > 0 and (s50 - l[i]) / a14 >= 1.5
+            hammer = rng > 0 and under and low10 and lw >= 2 * body and uw <= body and (c[i] - l[i]) / rng >= 2.0 / 3
+            doji = rng > 0 and under and low10 and body / rng < 0.10 and lw / rng > 0.5
+            vtrap = am < -4 and c[i] > o[i] and c[i] > c[i - 1]
+            crit = (20 <= c[i] < 3000 and k["dollarVolM"].iat[i] >= 20 and 2.95 <= adr[i] < 8.05 and am < -4)
+            if (wick or hammer or doji or vtrap) and crit:
+                kinds = "".join(s for s, f in (("W", wick), ("H", hammer), ("D", doji), ("V", vtrap)) if f)
+                out["bh"].append({"ticker": t, "kinds": kinds, "ext_atr": float(am), "stop": l[i] - 0.10})
+        except Exception:
+            continue
+    return out
+
+
+@st.cache_data(ttl=300)
+def fetch_ns4_5min(tickers_tuple, minute_key):
+    """60 days of regular-session 5-minute bars for the gap candidates (minute_key only keys the cache, 5-minute buckets)."""
+    if not tickers_tuple:
+        return {}
+    raw = yf_download_batched(list(tickers_tuple), period="60d", interval="5m", prepost=False, progress=False,
+                              auto_adjust=False, group_by="column")
+    out = {}
+    for t in tickers_tuple:
+        try:
+            if isinstance(raw.columns, pd.MultiIndex):
+                d = pd.DataFrame({"High": raw["High"][t], "Volume": raw["Volume"][t]}).dropna()
+            else:
+                d = raw[["High", "Volume"]].dropna()
+            if d.empty:
+                continue
+            idx = d.index.tz_localize("UTC") if d.index.tz is None else d.index
+            d.index = idx.tz_convert(NS4_ET)
+            out[t] = d
+        except Exception:
+            continue
+    return out
+
+
+def _ns4_orh_and_pct_done(m5, day, now_et):
+    """(the 09:30-09:35 high of `day`, the share of the day's volume done so far) from 5-minute bars - the KY script's ORH and its
+    projected-volume curve (cumulative volume share per 5-minute bucket over the last 50 full sessions; linear when < 5 sessions)."""
+    tod = m5.index.hour * 60 + m5.index.minute
+    rth = m5[(tod >= 570) & (tod < 960)]
+    dates = rth.index.date
+    today_bars = rth[dates == day]
+    orh = float(today_bars["High"].iloc[0]) if len(today_bars) and (today_bars.index[0].hour, today_bars.index[0].minute) == (9, 30) else None
+    now_tod = now_et.hour * 60 + now_et.minute
+    if now_et.date() != day or now_et.weekday() >= 5 or not (570 < now_tod < 960):
+        return orh, 1.0                                                     # the session is over (or not today): real volume
+    curve, n_days = np.zeros(78), 0
+    for dday in sorted(set(dates) - {day})[-50:]:
+        g = rth[dates == dday]
+        gt = g.index.hour * 60 + g.index.minute
+        tot = float(g["Volume"].sum())
+        if tot <= 0 or gt.max() < 950:
+            continue
+        bk = np.zeros(78)
+        np.add.at(bk, ((gt - 570) // 5).to_numpy(), g["Volume"].to_numpy(dtype=float))
+        curve += np.cumsum(bk) / tot
+        n_days += 1
+    last_tod = int((today_bars.index.hour * 60 + today_bars.index.minute).max()) if len(today_bars) else -1
+    used = min(last_tod + 5, 960) if last_tod >= 0 else now_tod
+    if n_days >= 5 and 570 < used < 960:
+        f = (used - 570) / 5.0
+        k = min(int(np.floor(f)), 77)
+        hi = curve[k] / n_days
+        lo = curve[k - 1] / n_days if k > 0 else 0.0
+        return orh, lo + (hi - lo) * (f - np.floor(f))
+    if n_days < 5:
+        return orh, max(0.0, min(1.0, (now_tod - 570) / 390.0))
+    return orh, 0.0 if used <= 570 else 1.0
+
+
+def _ns4_header(title, items, rules):
+    render_section_header_with_copy(
+        lambda: st.markdown(
+            f"<h4>{title} <span style='font-weight:bold;'>({len(items)})</span> "
+            f"<span style='color:#888; font-size:12px; font-weight:normal;'>[{rules}]</span></h4>",
+            unsafe_allow_html=True,
+        ),
+        items,
+    )
+
+
+st.markdown("---")
+try:
+    _ns4_known = tuple(sorted(t for t in KNOWN_STOCKS if t in ticker_dfs_shared))
+    _ns4_key = tuple(
+        (t, str(ticker_dfs_shared[t].index[-1])[:10], float(ticker_dfs_shared[t]["Close"].iloc[-1]),
+         float(ticker_dfs_shared[t]["Volume"].iloc[-1]))
+        for t in _ns4_known if len(ticker_dfs_shared[t])
+    )
+    _ns4 = timed("compute_ns4_daily", compute_ns4_daily, _ns4_known, _ns4_key, ticker_dfs_shared, benchmark_df_shared)
+
+    # 5-minute bars only for the gap candidates (opening-range high + projected volume)
+    _ns4_now = datetime.datetime.now(NS4_ET)
+    _ns4_gap_syms = tuple(sorted({r["ticker"] for r in _ns4["peg"]} | {r["ticker"] for r in _ns4["gh"]}))
+    _ns4_m5 = (timed("fetch_ns4_5min", fetch_ns4_5min, _ns4_gap_syms, _ns4_now.strftime("%Y-%m-%d %H:") + f"{_ns4_now.minute // 5:02d}")
+               if _ns4_gap_syms else {})
+    _ns4_no5 = []
+
+    def _ns4_orh(r):
+        m5 = _ns4_m5.get(r["ticker"])
+        if m5 is None or m5.empty:
+            _ns4_no5.append(r["ticker"])
+            return None, 1.0
+        return _ns4_orh_and_pct_done(m5, pd.Timestamp(r["date"]).date(), _ns4_now)
+
+    _ns4_peg = []
+    for r in _ns4["peg"]:
+        orh, done = _ns4_orh(r)
+        if orh is None or not round(r["high"], 2) > round(orh, 2) or not (r["vol_ma50"] > 0):
+            continue
+        rv_real = r["volume"] / r["vol_ma50"] * 100
+        rv_proj = r["volume"] / max(0.01, done) / r["vol_ma50"] * 100
+        rv = max(rv_real, rv_proj)
+        if rv >= 300:
+            _ns4_peg.append((r["ticker"], r["gap_pct"], rv / 100))
+    _ns4_peg.sort(key=lambda x: (-x[1], x[0]))
+
+    _ns4_gh = []
+    for r in _ns4["gh"]:
+        orh, _ = _ns4_orh(r)
+        if orh is not None and round(r["high"], 2) > round(orh, 2):
+            _ns4_gh.append((r["ticker"], r["gap_pct"], r["kind"]))
+    _ns4_gh.sort(key=lambda x: (-x[1], x[0]))
+
+    _ns4_uc = sorted(((r["ticker"], r["risk_pct"], r["undercut_pct"]) for r in _ns4["uc"]), key=lambda x: (x[1], x[0]))
+    _ns4_bh = sorted(((r["ticker"], r["kinds"], r["ext_atr"]) for r in _ns4["bh"]), key=lambda x: (x[2], x[0]))
+
+    st.markdown(
+        "<h4>🆕 KY v1 New Strategies "
+        "<span style='color:#888; font-size:12px; font-weight:normal;'>"
+        "(same rules as the KY Pine v1 screening alerts NS Gap_PEG / NS Gap_Hold / NS Undercut_Rally / NS Bottom_Hunt · "
+        "KNOWN_STOCKS · market gates (RS group, index drop, distribution days, KQ) are applied by the bots, not here · "
+        "during the session the close rules use the current price)</span></h4>",
+        unsafe_allow_html=True,
+    )
+
+    _ns4_header("🟣 Gap PEG", [s for s, _, _ in _ns4_peg],
+                "gap ≥5% today · today's high above the 09:30–09:35 high · volume ≥3× 50-day avg (projected in session) · "
+                "yesterday baseCond2 + strucCond3 w/o extension · suffix = gap %, volume ×")
+    if _ns4_peg:
+        st.markdown("".join(setup_badge(s, extra_suffix=f"+{g:.1f}% {x:.1f}x") for s, g, x in _ns4_peg), unsafe_allow_html=True)
+    else:
+        st.info("Gap PEG: no stocks match today.")
+
+    _ns4_header("🟠 Gap Hold", [s for s, _, _ in _ns4_gh],
+                "D+6 of a ≥3% gap that held / recovered through D+5 · today's high above the 09:30–09:35 high · "
+                "yesterday baseCond2 + strucCond3 w/o extension · suffix = gap %, held / recovered")
+    if _ns4_gh:
+        st.markdown("".join(setup_badge(s, extra_suffix=f"+{g:.1f}% {'held' if k == 'held' else 'rec'}") for s, g, k in _ns4_gh),
+                    unsafe_allow_html=True)
+    else:
+        st.info("Gap Hold: no stocks match today.")
+    if _ns4_no5:
+        st.caption(f"5-minute data unavailable, so the opening-range high could not be checked: {', '.join(sorted(set(_ns4_no5)))}")
+
+    _ns4_header("🟡 Undercut & Rally", [s for s, _, _ in _ns4_uc],
+                "swing low (pivot 5/5) 8–40 bars back undercut in the last 3 days · first close back above it today · "
+                "baseCond2 + strucCond3 · risk (3-day low − 0.10) 0.5% to min(8%, ADR%) · suffix = risk %, undercut %")
+    if _ns4_uc:
+        st.markdown("".join(setup_badge(s, extra_suffix=f"{rk:.1f}% u{u:.1f}%") for s, rk, u in _ns4_uc), unsafe_allow_html=True)
+    else:
+        st.info("Undercut & Rally: no stocks match today.")
+
+    _ns4_header("🔵 Bottom Hunt", [s for s, _, _ in _ns4_bh],
+                "close below the 50 SMA · wick (W) / hammer (H) / doji (D) / value trap (V) · price $20–$3000, $20M+, "
+                "ADR 2.95–8.05% · extension from the 50 SMA < −4 ATR · suffix = candle, extension in ATR")
+    if _ns4_bh:
+        st.markdown("".join(setup_badge(s, extra_suffix=f"{kd} {e:.1f}") for s, kd, e in _ns4_bh), unsafe_allow_html=True)
+    else:
+        st.info("Bottom Hunt: no stocks match today.")
+    st.caption(
+        "RS rating inside the Minervini count = percentile of KNOWN_STOCKS (TradingView uses its own seed data), so strucCond3 can "
+        "differ from the chart for borderline stocks. Gap Hold needs yesterday to be D+5 of the gap; Gap PEG / Gap Hold also need "
+        "today's high above the first 5-minute bar's high."
+    )
+except Exception as _ns4_e:
+    st.warning(f"KY v1 New Strategies unavailable right now: {_ns4_e}")

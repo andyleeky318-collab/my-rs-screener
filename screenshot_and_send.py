@@ -187,6 +187,7 @@ SECTION_KEYWORDS = [
     "Bull vs Bear by Avg $ Volume tier",
     "Gap Tracker",
     "Calm in Turbulence",
+    "KY v1 New Strategies",
 ]
 
 # The very last section to appear on the page. Its presence anywhere in the
