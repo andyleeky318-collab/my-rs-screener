@@ -25950,3 +25950,60 @@ try:
             _re_memo["last"] = (_re_date, _re_value)
 except Exception as _re_e:
     st.warning(f"Risk Mode checklist unavailable right now: {_re_e}")
+
+
+# ==============================================================================
+# KQ CONDITION MIX — YTD (added 11 Dec 2026)
+# Share of this year's trading days in KQ cond1 / cond2 / cond3, using the same
+# rule as _bh_kq_condition (QQQ 10MA / 20MA, rounded to 2 decimals, slope =
+# today vs yesterday) applied to every day. Every day falls in exactly one
+# cond, so the three add up to 100%. Display-only and soft-fail.
+# ==============================================================================
+def _kq_condition_series(qqq_close):
+    s = pd.Series(qqq_close, dtype=float).dropna()
+    ma10 = s.rolling(10).mean().round(2)
+    ma20 = s.rolling(20).mean().round(2)
+    m10p, m20p = ma10.shift(1), ma20.shift(1)
+    valid = ma20.notna() & m20p.notna()   # mirrors the >= 21 closes requirement
+    c3 = (ma10 <= ma20) | ((ma10 < m10p) & (ma20 < m20p))
+    c1 = ~c3 & (ma10 > m10p) & (ma20 > m20p)
+    out = pd.Series("cond2", index=s.index)
+    out[c1] = "cond1"
+    out[c3] = "cond3"
+    return out[valid]
+
+
+st.markdown("---")
+try:
+    _kqy_close = _risk_env_close("QQQ")
+    if _kqy_close is None:
+        raise ValueError("QQQ data unavailable")
+    _kqy_all = _kq_condition_series(_kqy_close)
+    _kqy_year = datetime.datetime.now(ZoneInfo("America/New_York")).year
+    _kqy = _kqy_all[pd.DatetimeIndex(_kqy_all.index).year == _kqy_year]
+    if _kqy.empty:
+        raise ValueError(f"no {_kqy_year} trading days in the QQQ data")
+    _kqy_n = len(_kqy)
+    _kqy_counts = _kqy.value_counts()
+    st.markdown(f"#### 📊 KQ Condition Mix — YTD {_kqy_year} "
+                f"<span style='color:#888;font-size:12px;'>({_kqy_n} trading days, "
+                f"{_kqy.index[0]:%d %b} – {_kqy.index[-1]:%d %b})</span>",
+                unsafe_allow_html=True)
+    _kqy_cols = st.columns(3)
+    for _col, (_c, _lbl, _clr) in zip(_kqy_cols, (
+        ("cond1", "10MA > 20MA, both rising", "#00e676"),
+        ("cond2", "10MA > 20MA, one flat / down", "#FFD54F"),
+        ("cond3", "10MA ≤ 20MA, or both down", "#FF6B6B"),
+    )):
+        _k = int(_kqy_counts.get(_c, 0))
+        _col.markdown(
+            f"<div style='border:1px solid #333;border-radius:8px;padding:10px;text-align:center;'>"
+            f"<div style='color:{_clr};font-size:28px;font-weight:bold;'>{_k / _kqy_n * 100:.1f}%</div>"
+            f"<div style='font-size:14px;'>{_c} · {_k} days</div>"
+            f"<div style='color:#888;font-size:12px;'>{_lbl}</div></div>",
+            unsafe_allow_html=True,
+        )
+    st.caption(f"Today: {_kqy.iloc[-1]}. Same QQQ 10MA / 20MA rule as KQ Breakout Healthy, applied to each trading day this year; "
+               "every day is exactly one cond, so the three add up to 100%.")
+except Exception as _kqy_e:
+    st.warning(f"KQ Condition Mix unavailable right now: {_kqy_e}")

@@ -51,6 +51,14 @@ TV_CHART_URL = os.environ.get("TRADINGVIEW_CHART_URL")
 TV_LOGIN_TIMEOUT_MS = 30000
 TV_CHART_SETTLE_SECONDS = 10
 
+# Polymarket "AI bubble burst by...?" event (the most-traded AI bubble
+# market). Each run picks the event's OPEN market with the highest volume,
+# so when "AI bubble burst in 2026?" resolves it rolls to the next one
+# automatically. The fallback slug is used if the API lookup fails.
+POLYMARKET_EVENT_SLUG    = "ai-bubble-burst-by"
+POLYMARKET_FALLBACK_SLUG = "ai-industry-downturn-by-december-31-2026-857"
+POLYMARKET_SETTLE_SECONDS = 4
+
 VIEWPORT_WIDTH  = 1600
 VIEWPORT_HEIGHT = 1200
 
@@ -787,6 +795,54 @@ def capture_and_send_tradingview(browser):
             pass
 
 
+def _pick_polymarket_market_slug():
+    """Open market with the highest volume in the AI bubble event."""
+    try:
+        resp = requests.get("https://gamma-api.polymarket.com/events",
+                            params={"slug": POLYMARKET_EVENT_SLUG}, timeout=20)
+        resp.raise_for_status()
+        markets = [m for m in resp.json()[0].get("markets", [])
+                   if m.get("active") and not m.get("closed")]
+        if markets:
+            best = max(markets, key=lambda m: float(m.get("volume") or 0))
+            print(f"Polymarket: picked '{best.get('question')}' ({best['slug']})")
+            return best["slug"]
+    except Exception as e:
+        print(f"Polymarket market lookup failed: {e} -- using fallback slug.")
+    return POLYMARKET_FALLBACK_SLUG
+
+
+def capture_and_send_polymarket(browser):
+    """
+    Screenshot Polymarket's official embed card (title, % chance, price
+    chart, volume) for the AI bubble market and send it as its own photo.
+    The embed has no login/bot wall, unlike polymarket.com itself.
+    """
+    page = None
+    try:
+        slug = _pick_polymarket_market_slug()
+        url = (f"https://embed.polymarket.com/market.html?market={slug}"
+               f"&features=volume,chart&theme=light")
+        page = browser.new_page(viewport={"width": 600, "height": 500},
+                                device_scale_factor=3)
+        page.goto(url, wait_until="networkidle", timeout=EXTRA_PAGE_LOAD_TIMEOUT)
+        card = page.locator("div.rounded-2xl").first
+        card.wait_for(state="visible", timeout=20000)
+        time.sleep(POLYMARKET_SETTLE_SECONDS)  # let the chart line draw
+        img_bytes = card.screenshot()
+        send_photo(img_bytes, "Polymarket: AI bubble burst")
+    except Exception as e:
+        print(f"Polymarket screenshot failed: {e} -- capturing current page as a fallback.")
+        if page is not None:
+            _safe_fallback_screenshot(page, "Polymarket: AI bubble burst (fallback)")
+    finally:
+        if page is not None:
+            try:
+                page.close()
+            except Exception:
+                pass
+
+
 SLOW_PAGE_MARKERS = [
     "taking longer than normal",
     "Check back in a minute or two",
@@ -963,6 +1019,13 @@ def run():
             capture_and_send_tradingview(browser)
         else:
             print("Global cutoff reached -- skipping TradingView screenshot.")
+
+        # Last screenshot: Polymarket AI bubble market. Small and fast, so
+        # only skip it if we're truly out of time.
+        if deadline.remaining() > 30:
+            capture_and_send_polymarket(browser)
+        else:
+            print("Global cutoff reached -- skipping Polymarket screenshot.")
 
         browser.close()
 
