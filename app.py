@@ -25597,7 +25597,7 @@ try:
     if _ns4_peg:
         st.markdown("".join(setup_badge(s, extra_suffix=f"+{g:.1f}% {x:.1f}x") for s, g, x in _ns4_peg), unsafe_allow_html=True)
     else:
-        st.info("Gap PEG: no stocks match today.")
+        st.info("None")
 
     _ns4_header("🟠 Gap Hold", [s for s, _, _ in _ns4_gh],
                 "D+6 of a ≥3% gap that held / recovered through D+5 · today's high above the 09:30–09:35 high · "
@@ -25606,17 +25606,17 @@ try:
         st.markdown("".join(setup_badge(s, extra_suffix=f"+{g:.1f}% {'held' if k == 'held' else 'rec'}") for s, g, k in _ns4_gh),
                     unsafe_allow_html=True)
     else:
-        st.info("Gap Hold: no stocks match today.")
+        st.info("None")
     if _ns4_no5:
         st.caption(f"5-minute data unavailable, so the opening-range high could not be checked: {', '.join(sorted(set(_ns4_no5)))}")
 
     _ns4_header("🟡 Undercut & Rally", [s for s, _, _ in _ns4_uc],
                 "swing low (pivot 5/5) 8–40 bars back undercut in the last 3 days · first close back above it today · "
-                "baseCond2 + strucCond3 · risk (3-day low − 0.10) 0.5% to min(8%, ADR%) · suffix = risk %, undercut %")
+                "baseCond2 + strucCond3 · risk (3-day low − 0.10) 0.5% to min(8%, max(ADR%, ATR%)) and ≤ ADR% · suffix = risk %, undercut %")
     if _ns4_uc:
         st.markdown("".join(setup_badge(s, extra_suffix=f"{rk:.1f}% u{u:.1f}%") for s, rk, u in _ns4_uc), unsafe_allow_html=True)
     else:
-        st.info("Undercut & Rally: no stocks match today.")
+        st.info("None")
 
     _ns4_header("🔵 Bottom Hunt", [s for s, _, _ in _ns4_bh],
                 "close below the 50 SMA · wick (W) / hammer (H) / doji (D) / value trap (V) · price $20–$3000, $20M+, "
@@ -25624,7 +25624,7 @@ try:
     if _ns4_bh:
         st.markdown("".join(setup_badge(s, extra_suffix=f"{kd} {e:.1f}") for s, kd, e in _ns4_bh), unsafe_allow_html=True)
     else:
-        st.info("Bottom Hunt: no stocks match today.")
+        st.info("None")
     st.caption(
         "RS rating inside the Minervini count = percentile of KNOWN_STOCKS (TradingView uses its own seed data), so strucCond3 can "
         "differ from the chart for borderline stocks. Gap Hold needs yesterday to be D+5 of the gap; Gap PEG / Gap Hold also need "
@@ -25632,3 +25632,317 @@ try:
     )
 except Exception as _ns4_e:
     st.warning(f"KY v1 New Strategies unavailable right now: {_ns4_e}")
+
+
+# ==============================================================================
+# RISK MODE CHECKLIST — 0.25% / 0.5% RISK PER TRADE (added 11 Dec 2026)
+#
+# Eight market checks, each "met" or "not met"; the score is how many are met.
+#   ON  (risk_env.txt "yes") when the score reaches RISK_ENV_ON_SCORE (6 of 8);
+#   once ON it stays ON until the score falls to RISK_ENV_OFF_SCORE (4) or below
+#   (the previous trading day's line in risk_env.txt is the memory).
+# A check whose data is missing counts as NOT met (fail-safe).
+#   1 QQQ/SPY ratio above its 50-day SMA and that SMA higher than 5 days ago
+#   2 KQ cond1 (QQQ 10MA > 20MA, both rising)  — same as KQ Breakout Healthy
+#   3 Distribution: fewer than 3 of SPY/QQQ/SMH/IWM triggered (dist_history no)
+#   4 Market Regime (% above 200 EMA) >= 60%
+#   5 VIX < 20
+#   6 RS Leader count AND TML count both above their 60-day low
+#   7 Deepvue theme: >= 60% of LIME_STOCKS above their 21 EMA
+#   8 Pine RS table: none of XLV / XLP / XLU in the top 10 (defensive leadership)
+# Watch-only rows (shown, not counted; kept for building history): stall days,
+# Stage 2 vs Stage 4, RS quadrant, Minervini count vs its 50-day average and the
+# 21EMA cloud / wick / 50MA bounce counts.
+# The bots add their own trade check (trailing 4 weeks > 0%) before they use
+# 0.5%: the screener cannot see trades.
+# Backtest 2019 - Nov 2026 (oops / pullback / breakout, bot exits, 3,918
+# trades; analysis 11 Dec 2026): with the bot trade check, return / max
+# drawdown 10.8 vs 7.7 for a fixed 0.25%; first ON 29 Apr 2026 after the
+# 30 Mar 2026 low.
+# risk_env.txt in the PUBLIC repo root (same pattern as dist_history.txt): one
+# line per trading day "YYYY-MM-DD,yes|no", today's line upserted, lazy write,
+# soft-fail; never affects any other section.
+# ==============================================================================
+RISK_ENV_PUBLIC_FILEPATH = "risk_env.txt"
+RISK_ENV_ON_SCORE = 6
+RISK_ENV_OFF_SCORE = 4
+RISK_ENV_REGIME_MIN = 60.0
+RISK_ENV_VIX_MAX = 20.0
+RISK_ENV_THEME_MIN = 60.0
+RISK_ENV_DEFENSIVE = ("XLV", "XLP", "XLU")
+_RISK_ENV_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}),(yes|no)$")
+
+
+@st.cache_resource(show_spinner=False)
+def _risk_env_memo():
+    """Process-wide memo: 'rows' (last known file content), 'last' (date, value) saved."""
+    return {}
+
+
+def _risk_env_fetch():
+    """-> (sha, rows) of risk_env.txt in the public repo; (None, {}) when the file does not exist yet.
+    Raises on any other error (the caller soft-fails)."""
+    repo = st.secrets.get("GITHUB_PUBLIC_REPO")
+    branch = st.secrets.get("GITHUB_PUBLIC_BRANCH", "main")
+    if not repo or not (st.secrets.get("GITHUB_PUBLIC_TOKEN") or st.secrets.get("GITHUB_TOKEN")):
+        raise RuntimeError("GitHub public repo / token not configured")
+    url = f"{GITHUB_API}/repos/{repo}/contents/{RISK_ENV_PUBLIC_FILEPATH}"
+    resp = requests.get(url, headers=_github_public_headers(), params={"ref": branch}, timeout=10)
+    if resp.status_code == 404:
+        return None, {}
+    resp.raise_for_status()
+    data = resp.json()
+    rows = {}
+    for line in base64.b64decode(data["content"]).decode().splitlines():
+        m = _RISK_ENV_LINE_RE.match(line.strip())
+        if m:
+            rows[m.group(1)] = m.group(2)
+    return data.get("sha"), rows
+
+
+def save_risk_env_to_public_repo(date_str, value):
+    """Upsert 'date_str,value' into risk_env.txt. True on success (also 'already up to date')."""
+    repo = st.secrets.get("GITHUB_PUBLIC_REPO")
+    branch = st.secrets.get("GITHUB_PUBLIC_BRANCH", "main")
+    sha, rows = _risk_env_fetch()
+    if rows.get(date_str) == value:
+        _risk_env_memo()["rows"] = rows
+        return True
+    rows[date_str] = value
+    content_str = "\n".join(f"{d},{rows[d]}" for d in sorted(rows))
+    payload = {
+        "message": f"Update Risk Mode history — {date_str},{value}",
+        "content": base64.b64encode(content_str.encode()).decode(),
+        "branch": branch,
+    }
+    if sha:
+        payload["sha"] = sha
+    url = f"{GITHUB_API}/repos/{repo}/contents/{RISK_ENV_PUBLIC_FILEPATH}"
+    put_resp = requests.put(url, headers=_github_public_headers(), json=payload, timeout=10)
+    ok = put_resp.status_code in (200, 201)
+    if ok:
+        _risk_env_memo()["rows"] = rows
+    return ok
+
+
+def _risk_env_trading_date():
+    # Trading date of the data used (latest SPY bar), like dist_history.txt.
+    _spy_df = ticker_dfs_shared.get("SPY") if isinstance(ticker_dfs_shared, dict) else None
+    _spy_close = _spy_df["Close"].dropna() if _spy_df is not None and "Close" in _spy_df else None
+    if _spy_close is not None and len(_spy_close):
+        return pd.Timestamp(_spy_close.index[-1]).date().isoformat()
+    return datetime.datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+
+
+def _risk_env_close(sym):
+    """Daily closes of sym from the shared 2y download, else the 2-month Lime download (None if neither)."""
+    for src in (globals().get("ticker_dfs_shared"), globals().get("lime_ticker_dfs")):
+        if isinstance(src, dict) and src.get(sym) is not None and "Close" in src[sym]:
+            s = src[sym]["Close"].dropna()
+            if len(s):
+                return s
+    return None
+
+
+def compute_risk_env_checklist():
+    """-> (rows, score).  rows: dicts Metric / Today / Healthy / Met (True, False or None = no data) /
+    Counts (True = one of the 8 scored checks) / Backtest (lift text from the 11 Dec 2026 study)."""
+    rows = []
+
+    def add(metric, today, healthy, met, counts=True, backtest=""):
+        rows.append({"Metric": metric, "Today": today, "Healthy": healthy, "Met": met, "Counts": counts, "Backtest": backtest})
+
+    # 1. QQQ / SPY ratio vs its rising 50-day SMA
+    try:
+        q, s = _risk_env_close("QQQ"), _risk_env_close("SPY")
+        ratio = (q / s).dropna()
+        ma = ratio.rolling(50).mean()
+        if len(ratio) < 56 or pd.isna(ma.iloc[-6]):
+            raise ValueError("not enough data")
+        r_now, ma_now, ma_5 = float(ratio.iloc[-1]), float(ma.iloc[-1]), float(ma.iloc[-6])
+        add("QQQ / SPY ratio", f"{r_now:.4f} vs 50d {ma_now:.4f} ({'rising' if ma_now > ma_5 else 'falling'})",
+            "above its 50-day SMA, SMA higher than 5 days ago", bool(r_now > ma_now and ma_now > ma_5), backtest="+0.11R")
+    except Exception as _e:
+        add("QQQ / SPY ratio", f"no data ({_e})", "above its 50-day SMA, SMA higher than 5 days ago", None, backtest="+0.11R")
+
+    # 2. KQ cond1
+    try:
+        kq = _bh_kq_condition(_risk_env_close("QQQ"))
+        add("KQ (QQQ 10MA / 20MA)", kq or "no data", "cond1: 10MA > 20MA, both rising", (kq == "cond1") if kq else None, backtest="+0.04R")
+    except Exception as _e:
+        add("KQ (QQQ 10MA / 20MA)", f"no data ({_e})", "cond1: 10MA > 20MA, both rising", None, backtest="+0.04R")
+
+    # 3. Distribution days (same rule as dist_history.txt)
+    try:
+        _trig = {"SPY": spy_triggered, "QQQ": qqq_triggered, "SMH": smh_triggered, "IWM": iwm_triggered}
+        _cnt = {"SPY": spy_dist_count, "QQQ": qqq_dist_count, "SMH": smh_dist_count, "IWM": iwm_dist_count}
+        n_trig = sum(bool(v) for v in _trig.values())
+        add("Distribution days", f"{n_trig} of 4 triggered (" + ", ".join(f"{k} {v}" for k, v in _cnt.items()) + ")",
+            "fewer than 3 of 4 indexes with 5+ (dist_history = no)", n_trig < 3, backtest="+0.01R")
+    except Exception as _e:
+        add("Distribution days", f"no data ({_e})", "fewer than 3 of 4 indexes with 5+ (dist_history = no)", None, backtest="+0.01R")
+
+    # 4. Market regime
+    _reg = globals().get("pct_above_ema200")
+    add("Market Regime (% above 200 EMA)", f"{_reg:.1f}%" if _reg is not None else "no data", f">= {RISK_ENV_REGIME_MIN:g}%",
+        (_reg >= RISK_ENV_REGIME_MIN) if _reg is not None else None, backtest="+0.02R (below 50%: trades lose)")
+
+    # 5. VIX
+    _vix = None
+    try:
+        _vdf = globals().get("verdict_vix_df")
+        if isinstance(_vdf, pd.DataFrame) and not _vdf.empty and "VIX" in _vdf:
+            _vix = float(_vdf["VIX"].dropna().iloc[-1])
+    except Exception:
+        _vix = None
+    add("VIX", f"{_vix:.1f}" if _vix is not None else "no data", f"< {RISK_ENV_VIX_MAX:g}",
+        (_vix < RISK_ENV_VIX_MAX) if _vix is not None else None, backtest="+0.05R")
+
+    # 6. RS Leader and TML counts not at their 60-day low
+    try:
+        _lh = globals().get("leader_hist"); _th = globals().get("tml_hist")
+        lc = _lh["Leader Count"].astype(float).tail(60); tc = _th["TML Count"].astype(float).tail(60)
+        if lc.empty or tc.empty:
+            raise ValueError("no history")
+        l_ok, t_ok = lc.iloc[-1] > lc.min(), tc.iloc[-1] > tc.min()
+        add("RS Leader + TML counts", f"Leaders {lc.iloc[-1]:.0f} (60d low {lc.min():.0f}) · TML {tc.iloc[-1]:.0f} (60d low {tc.min():.0f})",
+            "neither count at its 60-day low", bool(l_ok and t_ok), backtest="+0.09R")
+    except Exception as _e:
+        add("RS Leader + TML counts", f"no data ({_e})", "neither count at its 60-day low", None, backtest="+0.09R")
+
+    # 7. Deepvue theme breadth
+    try:
+        above = total = 0
+        for sym in LIME_STOCKS:
+            c = _risk_env_close(sym)
+            if c is None or len(c) < 22:
+                continue
+            total += 1
+            above += int(c.iloc[-1] > c.ewm(span=21, adjust=False).mean().iloc[-1])
+        if not total:
+            raise ValueError("no data")
+        pct = above / total * 100
+        add("Deepvue theme (Lime ETFs)", f"{above}/{total} above 21 EMA ({pct:.0f}%)", f">= {RISK_ENV_THEME_MIN:g}% above their 21 EMA",
+            pct >= RISK_ENV_THEME_MIN, backtest="+0.04R")
+    except Exception as _e:
+        add("Deepvue theme (Lime ETFs)", f"no data ({_e})", f">= {RISK_ENV_THEME_MIN:g}% above their 21 EMA", None, backtest="+0.04R")
+
+    # 8. Pine RS table: no defensive sector ETF in the top 10
+    try:
+        _prs = globals().get("pine_rs_rows") or compute_pine_rs_table(tuple(PINE_RS_TICKERS))
+        top10 = [r["Ticker"] for r in _prs[:10]]
+        if not top10:
+            raise ValueError("no rows")
+        defs = [t for t in RISK_ENV_DEFENSIVE if t in top10]
+        add("Pine RS table top 10", ("defensive in top 10: " + ", ".join(f"{t} #{top10.index(t) + 1}" for t in defs)) if defs else "no XLV / XLP / XLU in top 10",
+            "none of XLV / XLP / XLU in the top 10", not defs, backtest="+0.04R")
+    except Exception as _e:
+        add("Pine RS table top 10", f"no data ({_e})", "none of XLV / XLP / XLU in the top 10", None, backtest="+0.04R")
+
+    # ---- watch-only rows (not counted) ----
+    try:
+        _st = {"SPY": spy_stall_triggered, "QQQ": qqq_stall_triggered, "SMH": smh_stall_triggered, "IWM": iwm_stall_triggered}
+        _n = sum(bool(v) for v in _st.values())
+        add("Stall days", f"{_n} of 4 triggered", "fewer than 3 of 4 with 3+ (stall_history = no)", _n < 3, counts=False,
+            backtest="never triggered 2019-2026")
+    except Exception:
+        add("Stall days", "no data", "fewer than 3 of 4 with 3+", None, counts=False, backtest="never triggered 2019-2026")
+    try:
+        _sc = globals().get("stage_counts") or {}
+        add("Stage 2 vs Stage 4", f"S2 {_sc.get(2, 0)} · S4 {_sc.get(4, 0)}", "S2 > S4", _sc.get(2, 0) > _sc.get(4, 0), counts=False,
+            backtest="no edge (S2 > S4 only 22% of days)")
+    except Exception:
+        add("Stage 2 vs Stage 4", "no data", "S2 > S4", None, counts=False, backtest="no edge")
+    try:
+        _qp = globals().get("quad_points") or []
+        _si = sum(1 for p in _qp if p["weekly_rs"] >= 50)
+        _pct = _si / len(_qp) * 100 if _qp else None
+        add("RS quadrant (industries)", f"{_si}/{len(_qp)} Strong + Improving ({_pct:.0f}%)" if _pct is not None else "no data",
+            ">= 50% Strong + Improving", (_pct >= 50) if _pct is not None else None, counts=False, backtest="-0.03R (worked against)")
+    except Exception:
+        add("RS quadrant (industries)", "no data", ">= 50% Strong + Improving", None, counts=False, backtest="-0.03R")
+    try:
+        _hd = globals().get("historical_df")
+        mc = _hd["Minervini Count"].astype(float)
+        m50 = mc.tail(50).mean()
+        add("Minervini count vs 50-day avg", f"{mc.iloc[-1]:.0f} vs {m50:.0f}", "count above its 50-day average", bool(mc.iloc[-1] > m50),
+            counts=False, backtest="+0.10R (candidate)")
+    except Exception:
+        add("Minervini count vs 50-day avg", "no data", "count above its 50-day average", None, counts=False, backtest="+0.10R (candidate)")
+    try:
+        _c21, _cw, _mb = (len(globals().get(n) or ()) for n in ("cloud21ema_all", "cloudwick_all", "ma50bounce_all"))
+        add("21EMA cloud / wick / 50MA bounce", f"{_c21} / {_cw} / {_mb}", "level to be set once history is logged", None, counts=False,
+            backtest="proxy +0.11R (candidate)")
+    except Exception:
+        add("21EMA cloud / wick / 50MA bounce", "no data", "level to be set once history is logged", None, counts=False, backtest="candidate")
+    add("Bot trade results", "checked by each bot", "PAST 4 WEEKS > 0% (8+ trades) or last 10 trades net > 0%", None, counts=False,
+        backtest="+0.18R; required by the bots")
+
+    score = sum(1 for r in rows if r["Counts"] and r["Met"] is True)
+    return rows, score
+
+
+st.markdown("---")
+try:
+    _re_rows, _re_score = compute_risk_env_checklist()
+    _re_date = _risk_env_trading_date()
+    _re_memo = _risk_env_memo()
+    _re_prev, _re_err = None, None
+    try:
+        if "rows" not in _re_memo:
+            _re_memo["rows"] = _risk_env_fetch()[1]
+        _older = [d for d in _re_memo["rows"] if d < _re_date]
+        _re_prev = _re_memo["rows"][max(_older)] if _older else None
+    except Exception as _e:
+        _re_err = f"{type(_e).__name__}: {str(_e)[:120]}"
+    _re_on = (_re_score > RISK_ENV_OFF_SCORE) if _re_prev == "yes" else (_re_score >= RISK_ENV_ON_SCORE)
+    _re_value = "yes" if _re_on else "no"
+
+    _re_col = "#00e676" if _re_on else "#FF6B6B"
+    st.markdown(
+        f"<h4>🎚️ Risk Mode <span style='color:{_re_col};font-weight:bold;'>({_re_score}/8 · "
+        f"{'0.5% ALLOWED' if _re_on else '0.25%'})</span> "
+        f"<span style='color:#888;font-size:12px;'>(ON at {RISK_ENV_ON_SCORE}+ of 8, stays ON until {RISK_ENV_OFF_SCORE} or fewer · "
+        f"previous day: {_re_prev or 'none'} · risk_env.txt {_re_date},{_re_value})</span></h4>",
+        unsafe_allow_html=True,
+    )
+    _cell = "padding:5px 10px;border-bottom:1px solid #333;font-size:13px;"
+    _html = ("<table style='width:100%;border-collapse:collapse;'><thead><tr style='background:#1e1e1e;color:#ccc;'>"
+             + "".join(f"<th style='{_cell}text-align:left;'>{h}</th>" for h in ("#", "Metric", "Today", "Healthy level", "Met", "Backtest lift"))
+             + "</tr></thead><tbody>")
+    _n = 0
+    for _r in _re_rows:
+        if _r["Counts"]:
+            _n += 1
+            _idx = str(_n)
+        else:
+            _idx = "watch"
+        _met = _r["Met"]
+        _mtxt = "✅" if _met is True else ("❌" if _met is False else "—")
+        _style = "" if _r["Counts"] else "color:#888;"
+        _html += (f"<tr style='{_style}'><td style='{_cell}'>{_idx}</td><td style='{_cell}'>{_r['Metric']}</td>"
+                  f"<td style='{_cell}'>{_r['Today']}</td><td style='{_cell}'>{_r['Healthy']}</td>"
+                  f"<td style='{_cell}text-align:center;'>{_mtxt}</td><td style='{_cell}'>{_r['Backtest']}</td></tr>")
+    _html += "</tbody></table>"
+    st.markdown(_html, unsafe_allow_html=True)
+    st.caption(
+        "Rows 1-8 count toward the score; grey 'watch' rows are shown only. A check with no data counts as not met. "
+        "The bots use 0.5% only when risk_env.txt says yes AND their own PAST 4 WEEKS result is positive (8+ trades) or the last 10 "
+        "closed trades are net positive; otherwise 0.25%. Backtest lift = average R per trade when the check was met minus when it "
+        "was not (2019 - Nov 2026, 3,918 backtest trades)."
+        + (f" History read failed ({_re_err}): treated as no previous day." if _re_err else "")
+    )
+
+    if _re_memo.get("last") != (_re_date, _re_value):
+        try:
+            _ok = save_risk_env_to_public_repo(_re_date, _re_value)
+        except Exception as _exc:
+            _ok = False
+            notify_github_push_failure("risk_env.txt", _exc)
+        else:
+            if not _ok:
+                notify_github_push_failure("risk_env.txt", "GitHub error or config missing")
+        if _ok:
+            _re_memo["last"] = (_re_date, _re_value)
+except Exception as _re_e:
+    st.warning(f"Risk Mode checklist unavailable right now: {_re_e}")
