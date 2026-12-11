@@ -188,6 +188,7 @@ SECTION_KEYWORDS = [
     "Gap Tracker",
     "Calm in Turbulence",
     "KY v1 New Strategies",
+    "Risk Mode",
 ]
 
 # The very last section to appear on the page. Its presence anywhere in the

@@ -25647,7 +25647,8 @@ except Exception as _ns4_e:
 #   3 Distribution: fewer than 3 of SPY/QQQ/SMH/IWM triggered (dist_history no)
 #   4 Market Regime (% above 200 EMA) >= 60%
 #   5 VIX < 20
-#   6 RS Leader count AND TML count both above their 60-day low
+#   6 RS Leader + TML counts: average of their 60-day percentiles >= 50 (changed 11 Dec 2026 from
+#     'neither at its 60-day low'; backtest: met 0.205R / not met 0.018R, same 29 Apr 2026 turn-on)
 #   7 Deepvue theme: >= 60% of LIME_STOCKS above their 21 EMA
 #   8 Pine RS table: none of XLV / XLP / XLU in the top 10 (defensive leadership)
 # Watch-only rows (shown, not counted; kept for building history): stall days,
@@ -25668,6 +25669,7 @@ RISK_ENV_ON_SCORE = 6
 RISK_ENV_OFF_SCORE = 4
 RISK_ENV_REGIME_MIN = 60.0
 RISK_ENV_VIX_MAX = 20.0
+RISK_ENV_LEAD_PCT_MIN = 50          # check 6: average 60-day percentile of the RS Leader + TML counts
 RISK_ENV_THEME_MIN = 60.0
 RISK_ENV_DEFENSIVE = ("XLV", "XLP", "XLU")
 _RISK_ENV_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}),(yes|no)$")
@@ -25798,17 +25800,19 @@ def compute_risk_env_checklist():
     add("VIX", f"{_vix:.1f}" if _vix is not None else "no data", f"< {RISK_ENV_VIX_MAX:g}",
         (_vix < RISK_ENV_VIX_MAX) if _vix is not None else None, backtest="+0.05R")
 
-    # 6. RS Leader and TML counts not at their 60-day low
+    # 6. RS Leader and TML counts: average of their 60-day percentiles (today's count vs the last 60 rows: % of rows <= today)
+    _c6_healthy = f"average 60-day percentile >= {RISK_ENV_LEAD_PCT_MIN:g}"
     try:
         _lh = globals().get("leader_hist"); _th = globals().get("tml_hist")
-        lc = _lh["Leader Count"].astype(float).tail(60); tc = _th["TML Count"].astype(float).tail(60)
+        lc = _lh["Leader Count"].astype(float).dropna().tail(60); tc = _th["TML Count"].astype(float).dropna().tail(60)
         if lc.empty or tc.empty:
             raise ValueError("no history")
-        l_ok, t_ok = lc.iloc[-1] > lc.min(), tc.iloc[-1] > tc.min()
-        add("RS Leader + TML counts", f"Leaders {lc.iloc[-1]:.0f} (60d low {lc.min():.0f}) · TML {tc.iloc[-1]:.0f} (60d low {tc.min():.0f})",
-            "neither count at its 60-day low", bool(l_ok and t_ok), backtest="+0.09R")
+        l_pct = float((lc <= lc.iloc[-1]).mean() * 100); t_pct = float((tc <= tc.iloc[-1]).mean() * 100)
+        avg_pct = (l_pct + t_pct) / 2
+        add("RS Leader + TML counts", f"avg percentile {avg_pct:.0f} · Leaders {lc.iloc[-1]:.0f} (p{l_pct:.0f}) · TML {tc.iloc[-1]:.0f} (p{t_pct:.0f})",
+            _c6_healthy, bool(avg_pct >= RISK_ENV_LEAD_PCT_MIN), backtest="+0.19R")
     except Exception as _e:
-        add("RS Leader + TML counts", f"no data ({_e})", "neither count at its 60-day low", None, backtest="+0.09R")
+        add("RS Leader + TML counts", f"no data ({_e})", _c6_healthy, None, backtest="+0.19R")
 
     # 7. Deepvue theme breadth
     try:
