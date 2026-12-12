@@ -25586,7 +25586,7 @@ try:
         "<h4>🆕 KY v1 New Strategies "
         "<span style='color:#888; font-size:12px; font-weight:normal;'>"
         "(same rules as the KY Pine v1 screening alerts NS Gap_PEG / NS Gap_Hold / NS Undercut_Rally / NS Bottom_Hunt · "
-        "KNOWN_STOCKS · market gates (RS group, index drop, distribution days, KQ) are applied by the bots, not here · "
+        #"KNOWN_STOCKS · market gates (RS group, index drop, distribution days, KQ) are applied by the bots, not here · "
         "during the session the close rules use the current price)</span></h4>",
         unsafe_allow_html=True,
     )
@@ -25912,7 +25912,7 @@ try:
     )
     _cell = "padding:5px 10px;border-bottom:1px solid #333;font-size:13px;"
     _html = ("<table style='width:100%;border-collapse:collapse;'><thead><tr style='background:#1e1e1e;color:#ccc;'>"
-             + "".join(f"<th style='{_cell}text-align:left;'>{h}</th>" for h in ("#", "Metric", "Today", "Healthy level", "Met", "Backtest lift"))
+             + "".join(f"<th style='{_cell}text-align:left;{'border-right:none;' if h == 'Backtest lift' else ''}'>{h}</th>" for h in ("#", "Metric", "Today", "Healthy level", "Met", "Backtest lift"))
              + "</tr></thead><tbody>")
     _n = 0
     for _r in _re_rows:
@@ -25924,9 +25924,10 @@ try:
         _met = _r["Met"]
         _mtxt = "✅" if _met is True else ("❌" if _met is False else "—")
         _style = "" if _r["Counts"] else "color:#888;"
-        _html += (f"<tr style='{_style}'><td style='{_cell}'>{_idx}</td><td style='{_cell}'>{_r['Metric']}</td>"
-                  f"<td style='{_cell}'>{_r['Today']}</td><td style='{_cell}'>{_r['Healthy']}</td>"
-                  f"<td style='{_cell}text-align:center;'>{_mtxt}</td><td style='{_cell}'>{_r['Backtest']}</td></tr>")
+        _c = _cell + ("border-bottom:3px solid #fff;" if _r["Counts"] and _n == 8 else "")
+        _html += (f"<tr style='{_style}'><td style='{_c}'>{_idx}</td><td style='{_c}'>{_r['Metric']}</td>"
+                  f"<td style='{_c}'>{_r['Today']}</td><td style='{_c}'>{_r['Healthy']}</td>"
+                  f"<td style='{_c}text-align:center;'>{_mtxt}</td><td style='{_c}border-right:none;'>{_r['Backtest']}</td></tr>")
     _html += "</tbody></table>"
     st.markdown(_html, unsafe_allow_html=True)
     st.caption(
@@ -25997,7 +25998,7 @@ try:
     )):
         _k = int(_kqy_counts.get(_c, 0))
         _col.markdown(
-            f"<div style='border:1px solid #333;border-radius:8px;padding:10px;text-align:center;'>"
+            f"<div style='border:1px solid {_clr if _k == _kqy_counts.max() else '#333'};border-radius:8px;padding:10px;text-align:center;'>"
             f"<div style='color:{_clr};font-size:28px;font-weight:bold;'>{_k / _kqy_n * 100:.1f}%</div>"
             f"<div style='font-size:14px;'>{_c} · {_k} days</div>"
             f"<div style='color:#888;font-size:12px;'>{_lbl}</div></div>",
