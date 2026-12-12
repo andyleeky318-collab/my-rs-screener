@@ -25079,7 +25079,7 @@ try:
     st.markdown(
         "<h4>📊 Stage Distribution History "
         "<span style='color:#888; font-size:12px; font-weight:normal;'>"
-        "(% of stocks in Stage 1/2/3/4 · last 60 sessions)</span></h4>",
+        "(last 60 sessions)</span></h4>",
         unsafe_allow_html=True,
     )
     _sdh = timed(
