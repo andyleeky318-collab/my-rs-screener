@@ -20102,7 +20102,7 @@ pillar_timeframes = {
     "Market Regime": "Long term",
     "Minervini Breadth Trend": "Short term",
     "Market Internal": "Short term + Long term",
-    "Healthy Pullback vs Deterioration": "Short term + Long term",
+    "Healthy Pullback vs Deterioration": "ST+LT",
     "Breakout Health": "Short term",
     "Distribution Days": "Short term",
     "VIX Term Structure": "Short term",
@@ -20124,7 +20124,7 @@ for name, score, label, detail in pillar_breakdown:
     pillar_rows_html += (
         f"<tr style='{row_border}'>"
         f"<td style='padding:6px 10px;color:#e0e0e0;font-weight:bold;white-space:nowrap;'>{display_name}</td>"
-        f"<td style='padding:6px 10px;'>"
+        f"<td style='padding:6px 10px;width:10%;'>"
         f"<div style='width:100%;background:#333;border-radius:4px;height:14px;position:relative;'>"
         f"<div style='width:{score:.0f}%;background:{bar_color};height:14px;border-radius:4px;'></div>"
         f"</div></td>"
@@ -23025,7 +23025,7 @@ def _compute_secular_bull_bear(ticker_dfs, tickers, ref_date):
 # KNOWN_STOCKS whose LATEST CLOSE is above that date's High, and % whose
 # latest close is below that date's Low. Denominator = stocks with a bar on
 # that date. Read-only, same ticker_dfs_shared data, own soft-fail.
-SECULAR_BB_TABLE_DATES = [datetime.date(2026, 11, 20), datetime.date(2026, 11, 23)]
+SECULAR_BB_TABLE_DATES = [datetime.date(2026, 11, 5), datetime.date(2026, 11, 20), datetime.date(2026, 11, 23)]
 
 
 def _secular_bb_high_low_pcts(ticker_dfs, tickers, ref_date):
@@ -23069,14 +23069,14 @@ try:
     else:
         _sbb_pct = len(_sbb_above) / _sbb_total * 100
         _sbb_color = "#00e676" if _sbb_pct >= 50 else "#ff5252"
-        st.markdown(
-            f"<div style='font-size:28px;font-weight:900;color:{_sbb_color};'>{_sbb_pct:.1f}%</div>"
-            f"<div style='font-size:13px;color:#ccc;margin-bottom:8px;'>"
-            f"{len(_sbb_above):,} of {_sbb_total:,} known stocks closed above their "
-            f"{SECULAR_BB_REF_DATE.strftime('%d %b %Y')} high"
-            f"{' (latest bar ' + _sbb_latest.isoformat() + ')' if _sbb_latest else ''}</div>",
-            unsafe_allow_html=True,
-        )
+        # st.markdown(
+        #     f"<div style='font-size:28px;font-weight:900;color:{_sbb_color};'>{_sbb_pct:.1f}%</div>"
+        #     f"<div style='font-size:13px;color:#ccc;margin-bottom:8px;'>"
+        #     f"{len(_sbb_above):,} of {_sbb_total:,} known stocks closed above their "
+        #     f"{SECULAR_BB_REF_DATE.strftime('%d %b %Y')} high"
+        #     f"{' (latest bar ' + _sbb_latest.isoformat() + ')' if _sbb_latest else ''}</div>",
+        #     unsafe_allow_html=True,
+        # )
         if _sbb_above:
             # Same setup color-coding as other sections (orange/aqua/purple/blue ring etc.)
             st.markdown(
