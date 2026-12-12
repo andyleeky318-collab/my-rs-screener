@@ -14197,52 +14197,53 @@ def fetch_reddit_mentions_apewisdom(stocks_tuple, filter_type="wallstreetbets"):
     df["Δ Mentions"] = df["Mentions"] - df["Mentions 24h Ago"]
     return df.sort_values("Mentions", ascending=False).reset_index(drop=True)
 
-@st.cache_data(ttl=3600)
-def fetch_spikepanel_surge_tickers(window="24h"):
-    """
-    Fetch the ranked list of tickers from SpikePanel's '热议' (Hot Discussion)
-    page: https://spikepanel.com/surge
+# fetch_spikepanel_surge_tickers masked off: spikepanel.com is no longer fetch-able.
+# @st.cache_data(ttl=3600)
+# def fetch_spikepanel_surge_tickers(window="24h"):
+    # """
+    # Fetch the ranked list of tickers from SpikePanel's '热议' (Hot Discussion)
+    # page: https://spikepanel.com/surge
 
-    window: "latest" | "24h" | "7d" | "30d" — maps to the tabs on the page.
-    Returns a list of up to 20 tickers, in the same rank order shown on
-    the page (rank #1 first).
-    """
-    url = "https://spikepanel.com/surge"
+    # window: "latest" | "24h" | "7d" | "30d" — maps to the tabs on the page.
+    # Returns a list of up to 20 tickers, in the same rank order shown on
+    # the page (rank #1 first).
+    # """
+    # url = "https://spikepanel.com/surge"
 
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36"
-        ),
-        "Accept-Language": "en-US,en;q=0.9",
-    }
+    # headers = {
+        # "User-Agent": (
+            # "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            # "AppleWebKit/537.36 (KHTML, like Gecko) "
+            # "Chrome/124.0.0.0 Safari/537.36"
+        # ),
+        # "Accept-Language": "en-US,en;q=0.9",
+    # }
 
-    try:
-        resp = requests.get(url, headers=headers, timeout=15)
-        resp.raise_for_status()
-        html = resp.text
-    except Exception as e:
-        st.warning(f"SpikePanel fetch error: {e}")
-        return []
+    # try:
+        # resp = requests.get(url, headers=headers, timeout=15)
+        # resp.raise_for_status()
+        # html = resp.text
+    # except Exception as e:
+        # st.warning(f"SpikePanel fetch error: {e}")
+        # return []
 
-    # Every stock card links to /ticker/{SYMBOL}?from=surge — this pattern
-    # is stable regardless of CSS/markup changes, and both the main list
-    # and the compact re-render on the page use the same href, so we
-    # dedupe while preserving first-seen (i.e. rank) order.
-    matches = re.findall(r'/ticker/([A-Z][A-Z0-9\.\-]{0,6})\?from=surge', html)
+    # # Every stock card links to /ticker/{SYMBOL}?from=surge — this pattern
+    # # is stable regardless of CSS/markup changes, and both the main list
+    # # and the compact re-render on the page use the same href, so we
+    # # dedupe while preserving first-seen (i.e. rank) order.
+    # matches = re.findall(r'/ticker/([A-Z][A-Z0-9\.\-]{0,6})\?from=surge', html)
 
-    seen = set()
-    tickers = []
-    for raw_sym in matches:
-        sym = normalize_ticker(raw_sym)
-        if sym and sym not in seen:
-            seen.add(sym)
-            tickers.append(sym)
+    # seen = set()
+    # tickers = []
+    # for raw_sym in matches:
+        # sym = normalize_ticker(raw_sym)
+        # if sym and sym not in seen:
+            # seen.add(sym)
+            # tickers.append(sym)
 
-    # Page shows exactly 20 ranked stocks — trim defensively in case the
-    # dedupe above ever lets extra unrelated /ticker/ links slip through.
-    return tickers[:20]
+    # # Page shows exactly 20 ranked stocks — trim defensively in case the
+    # # dedupe above ever lets extra unrelated /ticker/ links slip through.
+    # return tickers[:20]
 
 # NEW: cross-section glow — ticker glows if it appears in >=2 of
 # {Quant Sentiment, Reddit top 30, X.com}. Fetches are cached, so this
@@ -14256,10 +14257,11 @@ _reddit_top30_syms_pre = (
     set(_reddit_df_pre[~_reddit_df_pre["Ticker"].isin(["SPY", "QQQ", "VOO"])].head(30)["Ticker"])
     if not _reddit_df_pre.empty else set()
 )
-_spikepanel_syms_pre = set(timed(
-    "fetch_spikepanel_surge_tickers_preload",
-    fetch_spikepanel_surge_tickers
-))
+# _spikepanel_syms_pre = set(timed(
+    # "fetch_spikepanel_surge_tickers_preload",
+    # fetch_spikepanel_surge_tickers
+# ))
+_spikepanel_syms_pre = set()   # X.com (SpikePanel) masked off — no longer fetch-able
 _quant_sentiment_syms_pre = set(trending_today)
 
 cross_section_glow_syms = {
@@ -14516,34 +14518,35 @@ else:
 
 
 
-spikepanel_tickers = timed(
-    "fetch_spikepanel_surge_tickers",
-    fetch_spikepanel_surge_tickers
-)
+# X.com (SpikePanel) section masked off: spikepanel.com is no longer fetch-able.
+# spikepanel_tickers = timed(
+    # "fetch_spikepanel_surge_tickers",
+    # fetch_spikepanel_surge_tickers
+# )
 
-st.markdown(f"#### 🧵 X.com")#({len(spikepanel_tickers)})
+# st.markdown(f"#### 🧵 X.com")#({len(spikepanel_tickers)})
 
-if spikepanel_tickers:
-    badges_html = "<div style='display:flex; flex-wrap:wrap; gap:6px; margin-top:6px;'>"
-    for sym in spikepanel_tickers:
-        # NEW: setup badge coloring (50ma_bounce > 21ema_wick > 21ema_cloud)
-        if sym in ma50bounce_all:
-            badge_bg, badge_border, badge_color = "#FFE5CC", "#FFA500", "#111111"
-        elif sym in cloudwick_all:
-            badge_bg, badge_border, badge_color = "#99e6e6", "#99e6e6", "#000000"
-        elif sym in cloud21ema_all:
-            badge_bg, badge_border, badge_color = "#c084fc", "#c084fc", "#000000"
-        else:
-            badge_bg, badge_border, badge_color = "#1e1e1e", "#444", "#eee"
+# if spikepanel_tickers:
+    # badges_html = "<div style='display:flex; flex-wrap:wrap; gap:6px; margin-top:6px;'>"
+    # for sym in spikepanel_tickers:
+        # # NEW: setup badge coloring (50ma_bounce > 21ema_wick > 21ema_cloud)
+        # if sym in ma50bounce_all:
+            # badge_bg, badge_border, badge_color = "#FFE5CC", "#FFA500", "#111111"
+        # elif sym in cloudwick_all:
+            # badge_bg, badge_border, badge_color = "#99e6e6", "#99e6e6", "#000000"
+        # elif sym in cloud21ema_all:
+            # badge_bg, badge_border, badge_color = "#c084fc", "#c084fc", "#000000"
+        # else:
+            # badge_bg, badge_border, badge_color = "#1e1e1e", "#444", "#eee"
 
-        glow_style = CROSS_SECTION_GLOW_STYLE if sym in cross_section_glow_syms else ""
-        badges_html += (
-            f"<span style='display:inline-block; padding:2px 6px; border:1px solid {badge_border}; "
-            f"border-radius:4px; background-color:{badge_bg}; color:{badge_color}; font-size:12px; "
-            f"font-weight:bold; white-space:nowrap; {glow_style}'>{sym}</span>"
-        )
-    badges_html += "</div>"
-    st.markdown(badges_html, unsafe_allow_html=True)
+        # glow_style = CROSS_SECTION_GLOW_STYLE if sym in cross_section_glow_syms else ""
+        # badges_html += (
+            # f"<span style='display:inline-block; padding:2px 6px; border:1px solid {badge_border}; "
+            # f"border-radius:4px; background-color:{badge_bg}; color:{badge_color}; font-size:12px; "
+            # f"font-weight:bold; white-space:nowrap; {glow_style}'>{sym}</span>"
+        # )
+    # badges_html += "</div>"
+    # st.markdown(badges_html, unsafe_allow_html=True)
 # else:
 #     st.info("None")
 
