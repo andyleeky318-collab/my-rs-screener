@@ -25136,7 +25136,7 @@ except Exception as _sdh_e:
 #   Market gates (RS group, index drop, distribution days, KQ) are NOT applied: the trading bots apply them.
 #     Gap PEG          gapped >= 5 % today (open vs yesterday's close), today's high above the 09:30-09:35 high, volume >= 3x the
 #                      50-day average (projected volume during the session), yesterday's baseCond2 + strucCond3 without its extension part
-#     Gap Hold         yesterday was D+5 of a >= 3 % gap that held (no close below the gap-day close) or recovered (broke the gap-day low,
+#     Gap Hold         yesterday was D+5 of a >= 3 % gap (gap day up on the day, gap-day low >= 3 % above the prior day's high) that held (no close below the gap-day close) or recovered (broke the gap-day low,
 #                      closed back above the gap-day close); today's high above the 09:30-09:35 high; yesterday's baseCond2 + strucCore
 #     Undercut & Rally the latest swing low (pivot 5/5) 8-40 bars back was undercut in the last 3 days and today closes back above it for
 #                      the first time; baseCond2, strucCond3; risk (stop = 3-day low - 0.10) 0.5 % .. min(8 %, max(ADR %, ATR %)) and <= ADR %
@@ -25407,7 +25407,9 @@ def compute_ns4_daily(stocks_list, data_key, _ticker_dfs, _benchmark_df):
                 gd, pc = j - 5, j - 6                                                    # gap day D and the close before it
                 vma_pc = k["vol_ma50"].iat[pc]
                 if (c[pc] > 0 and (o[gd] / c[pc] - 1) * 100 >= 3 and 20 <= c[pc] < 3000
-                        and vma_pc == vma_pc and vma_pc * c[pc] >= 20e6):
+                        and vma_pc == vma_pc and vma_pc * c[pc] >= 20e6
+                        and c[gd] > c[pc]                                                # D0 % change (close vs prior close) is positive
+                        and l[gd] >= h[pc] * 1.03):                                      # D0 low is at least 3 % above the prior day's high
                     broke = l[j - 4:j + 1].min() < l[gd]
                     held = (not broke) and c[j - 4:j + 1].min() >= c[gd]
                     rec = broke and c[j] > c[gd]
