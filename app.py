@@ -8277,128 +8277,569 @@ else:
     st.info("None")
 
 #st.markdown("<br>", unsafe_allow_html=True) # Spacer
+# ==============================================================================
+# FIRST PULLBACK AFTER NEW HIGH — read-only; reuses ticker_dfs_shared.
+# Logic (per ticker, on its latest bar):
+#   1. Breakout: first bar of the most recent new-high streak where Close exceeds
+#      the highest High of the prior 260 bars, and that bar is within the last
+#      FPB_LOOKBACK bars. Pivot = that prior 260-bar high (the breakout level).
+#   2. Pullback: latest bar's Low comes back to the pivot area (Low <= pivot*(1+tol)).
+#   3. "First": no bar between the breakout and today has already touched the
+#      pivot area, and no close since the breakout fell below pivot*(1-tol)
+#      (the breakout must still be holding).
+# Soft-fail; never affects other sections.
+# ==============================================================================
+FPB_LOOKBACK = 20
+FPB_52W_BARS = 260
+FPB_PIVOT_TOL = 0.03
+
+
+def _compute_first_pullback_after_high(ticker_dfs, tickers, lookback=FPB_LOOKBACK,
+                                       bars_52w=FPB_52W_BARS, tol=FPB_PIVOT_TOL):
+    hits = []
+    for t in tickers:
+        df = ticker_dfs.get(t) if isinstance(ticker_dfs, dict) else None
+        if df is None or not all(c in df for c in ("High", "Low", "Close")):
+            continue
+        if not liq_ok(df):  # price $20..$3000, 50d avg $vol >= $20M
+            continue
+        d = df[["High", "Low", "Close"]].dropna()
+        n = len(d)
+        if n < bars_52w + lookback + 1:
+            continue
+        hi = d["High"].values
+        lo = d["Low"].values
+        cl = d["Close"].values
+
+        def _is_nh(i):
+            return i >= bars_52w and cl[i] > hi[i - bars_52w:i].max()
+
+        bo = None
+        for i in range(n - 1 - lookback, n - 1):  # breakout can't be today
+            if _is_nh(i):
+                bo = i
+                break
+        if bo is None:
+            continue
+        while bo > bars_52w and _is_nh(bo - 1):  # walk back to start of streak
+            bo -= 1
+        if n - 1 - bo > lookback:
+            continue
+        pivot = float(hi[bo - bars_52w:bo].max())
+        upper = pivot * (1 + tol)
+        lower = pivot * (1 - tol)
+        post_lo = lo[bo + 1:]
+        post_cl = cl[bo + 1:]
+        if len(post_lo) == 0:
+            continue
+        if (post_cl < lower).any():          # breakout failed
+            continue
+        if (post_lo[:-1] <= upper).any():    # pivot already retested earlier
+            continue
+        if post_lo[-1] <= upper:             # today is the first pullback to pivot
+            hits.append(t)
+    return sorted(hits)
+
+
 st.markdown("---")
+try:
+    _fpb_hits = _compute_first_pullback_after_high(
+        ticker_dfs_shared, sorted(set(KNOWN_STOCKS))
+    )
+    st.markdown(
+        f"<h3 style='margin-bottom:0;'>First Pullback After New High <span style='color:{'#FF6B6B' if len(_fpb_hits) == 0 else 'inherit'}; font-weight:bold;'>({len(_fpb_hits)})</span> "
+        "<span style='font-size:12px;font-weight:normal;color:#888;'>if market permitted "
+        f"(New 52-week high breakout within last {FPB_LOOKBACK} bars; today is the first "
+        f"pullback to the breakout pivot area (±{FPB_PIVOT_TOL * 100:.0f}%) with the breakout still holding.)</span></h3>",
+        unsafe_allow_html=True,
+    )
+    if _fpb_hits:
+        st.markdown(
+            "".join(setup_badge(_t) for _t in _fpb_hits),
+            unsafe_allow_html=True,
+        )
+    else:
+        #st.write("None")
+        st.info("None")
+except Exception as _fpb_e:
+    st.warning(f"First Pullback After New High unavailable right now: {_fpb_e}")
 
-# ── RS NEW HIGH BEFORE PRICE ─────────────────────────────────────────────────
+
+# ==============================================================================
+# 21EMA / 50MA CONFLUENCE PULLBACK — KNOWN_STOCKS that already qualify for the
+# 21ema_cloud setup (the normal 21ema pullback, cloud21ema_all), PLUS one more
+# condition: the 21 EMA sits near the 50 SMA so the two act as one support
+# zone (confluence). "Near" = |EMA21 - SMA50| <= CONFLUENCE_MAX_ATR x ATR(14),
+# using the same EMA21 (close), SMA50 (close) and ATR(14) definitions as the
+# 21ema_cloud / buyable logic. Read-only: no other section's lists change.
+# ==============================================================================
+CONFLUENCE_MAX_ATR = 1.0
+
+
+def _compute_ema21_ma50_confluence(ticker_dfs, tickers, max_atr):
+    """Return [(ticker, gap_in_ATR)] where the 21 EMA is within max_atr x
+    ATR(14) of the 50 SMA on the latest bar, tightest confluence first."""
+    hits = []
+    for t in tickers:
+        df = ticker_dfs.get(t)
+        if df is None or len(df) < 50 or not {"High", "Low", "Close"} <= set(df.columns):
+            continue
+        if not liq_ok(df):  # price $20..$3000, 50d avg $vol >= $20M
+            continue
+        close, high, low = df["Close"], df["High"], df["Low"]
+        ema21 = close.ewm(span=21, adjust=False).mean().iloc[-1]
+        sma50 = close.rolling(50).mean().iloc[-1]
+        tr = pd.concat([
+            high - low,
+            (high - close.shift(1)).abs(),
+            (low - close.shift(1)).abs()
+        ], axis=1).max(axis=1)
+        atr14 = tr.rolling(14).mean().iloc[-1]
+        if pd.isna(ema21) or pd.isna(sma50) or pd.isna(atr14) or atr14 <= 0:
+            continue
+        gap_atr = abs(ema21 - sma50) / atr14
+        if gap_atr <= max_atr:
+            hits.append((t, float(gap_atr)))
+    return sorted(hits, key=lambda x: (x[1], x[0]))
+
+
+st.markdown("---")
+try:
+    _conf_universe = sorted(set(cloud21ema_all) & set(KNOWN_STOCKS))
+    _conf_hits = _compute_ema21_ma50_confluence(
+        ticker_dfs_shared, _conf_universe, CONFLUENCE_MAX_ATR
+    )
+    st.markdown(
+        f"<h3 style='margin-bottom:0;'>21EMA + 50MA Confluence Pullback <span style='color:{'#FF6B6B' if len(_conf_hits) == 0 else 'inherit'}; font-weight:bold;'>({len(_conf_hits)})</span> "
+        "<span style='font-size:12px;font-weight:normal;color:#888;'>"
+        f"(21ema_cloud pullback, 21 EMA within {CONFLUENCE_MAX_ATR:g} ATR of 50 MA)</span></h3>",
+        unsafe_allow_html=True,
+    )
+    if _conf_hits:
+        st.markdown(
+            "".join(setup_badge(_t) for _t, _gap in _conf_hits),
+            unsafe_allow_html=True,
+        )
+    else:
+        st.info("None")
+except Exception as _conf_e:
+    st.warning(f"21EMA + 50MA Confluence Pullback unavailable right now: {_conf_e}")
+
+# ==============================================================================
+# BOTTOM HUNT — long bottom wick, closing below its own 50-day MA, with the
+# low poking far (>=1.5 ATR) below that MA. Ported from the user's Pine v5
+# snippet. Read-only, additive.
+# ==============================================================================
 @st.cache_data(ttl=3600)
-def compute_rs_nh_b4_price(stocks_list, ticker_dfs, benchmark_df_input):
-    """
-    Pine Script port of rs_nh_b4_price:
-    RS is at a 20-bar high BUT price high is NOT yet at its 20-bar high.
-    Signals RS leading price — early breakout precursor.
-    """
-    today_matches = []
-    yest_matches  = []
-
+def compute_bottom_hunt(stocks_list, ticker_dfs, wick_pct=70.0, ma_len=50, atr_mult_threshold=1.5):
+    matches = []
     for ticker in stocks_list:
         try:
             df = ticker_dfs.get(ticker)
-            if df is None or len(df) < 25:
+            if df is None or len(df) < ma_len + 15:
                 continue
 
-            close_s = df['Close']
-            high_s  = df['High']
+            close = df['Close']
+            open_ = df['Open']
+            high = df['High']
+            low = df['Low']
 
-            # Align with benchmark
-            rs = close_s / benchmark_df_input['Close']
-            rs = rs.dropna()
-            if len(rs) < 22:
+            ma = close.rolling(ma_len).mean()
+
+            tr = pd.concat([
+                high - low,
+                (high - close.shift(1)).abs(),
+                (low - close.shift(1)).abs()
+            ], axis=1).max(axis=1)
+            atr_val = tr.rolling(14).mean()
+
+            c = close.iloc[-1]
+            o = open_.iloc[-1]
+            h = high.iloc[-1]
+            l = low.iloc[-1]
+            m = ma.iloc[-1]
+            atr_today = atr_val.iloc[-1]
+
+            if pd.isna(m) or pd.isna(atr_today) or atr_today == 0:
                 continue
 
-            sma50_s  = close_s.rolling(50).mean()
-            sma200_s = close_s.rolling(200).mean()
+            below_ma = c < m
 
-            # ── TODAY (idx = -1) ──────────────────────────────────────────
-            rs_20h    = rs.rolling(20).max()
-            price_20h = high_s.rolling(20).max()
+            dist_from_ma = m - l  # how far the low poked below the MA
+            atr_multiple = dist_from_ma / atr_today
+            far_from_ma = atr_multiple >= atr_mult_threshold
 
-            rs_today      = rs.iloc[-1]
-            rs_20h_today  = rs_20h.iloc[-1]
-            ph_20h_today  = price_20h.iloc[-1]
-            h_today       = high_s.iloc[-1]
-            c_today       = close_s.iloc[-1]
-            sma50_today   = sma50_s.iloc[-1]
-            sma200_today  = sma200_s.iloc[-1]
+            range_total = h - l
+            body_bot = min(o, c)
+            bottom_wick = body_bot - l
+            bottom_wick_pct = (bottom_wick / range_total * 100) if range_total > 0 else 0
 
-            cond_today = (
-                (not pd.isna(rs_20h_today)) and
-                (rs_today == rs_20h_today) and
-                (h_today < ph_20h_today) and
-                (c_today >= 20) and (c_today < 3000) and
-                liq_ok(df, -1) and
-                (c_today >= sma200_today or c_today >= sma50_today)
-            )
-            if cond_today:
-                today_matches.append(ticker)
+            # cond1: ADR% band (same filter used elsewhere in the dashboard)
+            adr_pct = 100 * ((high / low).rolling(20).mean() - 1)
+            adr_today = adr_pct.iloc[-1]
+            cond1 = pd.notna(adr_today) and (2.95 <= adr_today < 8.05)
 
-            # ── YESTERDAY (idx = -2) ─────────────────────────────────────
-            rs_yest     = rs.iloc[-2]
-            rs_20h_yest = rs_20h.iloc[-2]
-            ph_20h_yest = price_20h.iloc[-2]
-            h_yest      = high_s.iloc[-2]
-            c_yest      = close_s.iloc[-2]
-            sma50_yest  = sma50_s.iloc[-2]
-            sma200_yest = sma200_s.iloc[-2]
+            # dollarVolM >= 20 (50-day avg volume * close, in $M) — same as KY Indicator
+            dollar_vol_m = df['Volume'].rolling(50).mean().iloc[-1] * c / 1_000_000
+            dollar_vol_ok = pd.notna(dollar_vol_m) and dollar_vol_m >= 20
 
-            cond_yest = (
-                (not pd.isna(rs_20h_yest)) and
-                (rs_yest == rs_20h_yest) and
-                (h_yest < ph_20h_yest) and
-                (c_yest >= 20) and (c_yest < 3000) and
-                liq_ok(df, -2) and
-                (c_yest >= sma200_yest or c_yest >= sma50_yest)
-            )
-            if cond_yest:
-                yest_matches.append(ticker)
+            if (bottom_wick_pct >= wick_pct and below_ma and far_from_ma
+                    and 20 <= c < 3000 and cond1 and dollar_vol_ok):
+                matches.append(ticker)
 
         except Exception:
             continue
 
-    return sorted(today_matches), sorted(yest_matches)
+    return sorted(matches)
 
 
-with st.spinner("Scanning RS New High Before Price..."):
-    rs_nh_b4_today, rs_nh_b4_yest = timed(
-        "compute_rs_nh_b4_price",
-        compute_rs_nh_b4_price,
-        stocks_tuple, ticker_dfs_shared, benchmark_df_shared
+st.markdown("---")
+
+with st.spinner("Scanning for Bottom Hunt setups..."):
+    bottom_hunt_list = timed(
+        "compute_bottom_hunt",
+        compute_bottom_hunt,
+        stocks_tuple, ticker_dfs_shared
     )
 
-# st.markdown("---")
 render_section_header_with_copy(
-    lambda: st.markdown(f"<h4>🔵 RS NH B4 Price = Opportunity <span style='color:{'#FF6B6B' if len(rs_nh_b4_today) == 0 else 'inherit'}; font-weight:bold;'>({len(rs_nh_b4_today)})</span></h4>", unsafe_allow_html=True),
-    rs_nh_b4_today
+    lambda: st.markdown(
+        f"<h4>🎯 Bottom Hunt Oversold Rally - Shooting Star, Hammer <span style='color:{'#FF6B6B' if len(bottom_hunt_list) == 0 else 'inherit'}; font-weight:bold;'>({len(bottom_hunt_list)})</span> "
+        "<span style='color:#888; font-size:12px; font-weight:normal;'>"
+        "(<span style='color:#FF4B4B;'>Red glow</span> = Top 20 industry, "
+        "<span style='color:#00FF00;'>Lime glow</span> = also in Value Trap, "
+        "red border if also Top 20 industry)</span></h4>",
+        unsafe_allow_html=True,
+    ),
+    bottom_hunt_list
 )
 
-if rs_nh_b4_today or rs_nh_b4_yest:
-    # ── NEW: map to industries for top-20 glow check ──
-    rsnh_industry_counts, rsnh_ticker_industry = build_leader_industry_map(rs_nh_b4_today, INDUSTRIES)
+if bottom_hunt_list:
+    bh_industry_counts, bh_ticker_industry = build_leader_industry_map(bottom_hunt_list, INDUSTRIES)
+    # Tickers that are ALSO in Value Trap (vt_list holds (ticker, atr) tuples)
+    _bh_vt_set = {item[0] if isinstance(item, tuple) else item for item in globals().get("vt_list", [])}
+    html_bh = ""
+    for sym in bottom_hunt_list:
+        industries = bh_ticker_industry.get(sym, [])
+        ranks = [industry_rank_map[ind] for ind in industries if ind in industry_rank_map]
+        is_top20_industry = any(r <= 20 for r in ranks) if ranks else False
+        if sym in _bh_vt_set:
+            # Lime glow = also in Value Trap; border stays red when also Top 20 industry
+            _bh_border = "#FF4B4B" if is_top20_industry else "#00FF00"
+            glow_style = f"box-shadow:0 0 8px 2px #00FF00; border:1px solid {_bh_border};"
+        elif is_top20_industry:
+            glow_style = "box-shadow:0 0 8px 2px #FF4B4B; border:1px solid #FF4B4B;"
+        else:
+            glow_style = ""
+        html_bh += setup_badge(sym, extra_style=glow_style)
+    st.markdown(html_bh, unsafe_allow_html=True)
+else:
+    st.info("None")
 
-    html_rsnh = ""
-    for sym in rs_nh_b4_today:
-        industries = rsnh_ticker_industry.get(sym, [])
+# ==============================================================================
+# GAP UP 10%+ UNFILLED (LAST 30 DAYS) — ported from Pine v6 indicator.
+# Tracks the most recent qualifying gap-up bar's low, persisting until price
+# trades back below it (filled) or falls outside the lookback window. Flags
+# tickers where the gap is still unfilled, we're past the gap day itself, and
+# today's close has drifted back down to within riskPct of the gap low.
+# Read-only, additive.
+# ==============================================================================
+@st.cache_data(ttl=3600)
+def compute_gap_up_unfilled(stocks_list, ticker_dfs, gap_pct=5.0, risk_pct=5.0, lookback_bars=30, min_price=20):
+    matches = []
+    for ticker in stocks_list:
+        try:
+            df = ticker_dfs.get(ticker)
+            if df is None or len(df) < lookback_bars + 5:
+                continue
+
+            close = df['Close'].to_numpy()
+            high = df['High'].to_numpy()
+            low = df['Low'].to_numpy()
+            n = len(close)
+
+            gap_low = np.nan
+            gap_bar_idx = None
+            gap_unfilled = False
+
+            for i in range(1, n):
+                gap_up_pct = (low[i] - high[i - 1]) / high[i - 1] * 100
+                is_gap_up = gap_up_pct >= gap_pct
+
+                if is_gap_up:
+                    gap_low = low[i]
+                    gap_bar_idx = i
+                    gap_unfilled = True
+
+                if gap_unfilled and not np.isnan(gap_low) and low[i] < gap_low:
+                    gap_unfilled = False
+                    gap_low = np.nan
+                    gap_bar_idx = None
+
+            # ── Evaluate state at the LAST bar (mirrors barstate.islast) ──
+            last_idx = n - 1
+            if gap_bar_idx is None:
+                continue
+
+            bars_since_gap = last_idx - gap_bar_idx
+            within_lookback = bars_since_gap <= lookback_bars
+            still_unfilled = gap_unfilled and within_lookback
+
+            is_gap_up_today = (low[last_idx] - high[last_idx - 1]) / high[last_idx - 1] * 100 >= gap_pct
+            still_unfilled_after_gap_day = still_unfilled and not is_gap_up_today
+
+            if np.isnan(gap_low):
+                continue
+            close_to_gap_low_pct = (close[last_idx] - gap_low) / gap_low * 100
+            near_gap_low = 0 <= close_to_gap_low_pct <= risk_pct
+
+            still_unfilled_near_low = still_unfilled_after_gap_day and near_gap_low
+
+            # KY baseCond2 ($20M avg $vol, <3000, >50MA & >=200MA, ADR band)
+            if (still_unfilled_near_low and close[last_idx] >= min_price
+                    and base_cond2_ok(df['Close'], df['High'], df['Low'], df['Volume'])):
+                matches.append(ticker)
+
+        except Exception:
+            continue
+
+    return sorted(matches)
+
+
+st.markdown("---")
+
+with st.spinner("Scanning for Gap Up Unfilled setups..."):
+    gap_up_unfilled_list = timed(
+        "compute_gap_up_unfilled",
+        compute_gap_up_unfilled,
+        stocks_tuple, ticker_dfs_shared
+    )
+
+render_section_header_with_copy(
+    lambda: st.markdown(f"<h4>🧡 Gap Up Unfilled (Risk/Reward, EP/PEAD/DEP) <span style='color:{'#FF6B6B' if len(gap_up_unfilled_list) == 0 else 'inherit'}; font-weight:bold;'>({len(gap_up_unfilled_list)})</span></h4>", unsafe_allow_html=True),
+    gap_up_unfilled_list
+)
+
+if gap_up_unfilled_list:
+    gu_industry_counts, gu_ticker_industry = build_leader_industry_map(gap_up_unfilled_list, INDUSTRIES)
+    html_gu = ""
+    for sym in gap_up_unfilled_list:
+        industries = gu_ticker_industry.get(sym, [])
         ranks = [industry_rank_map[ind] for ind in industries if ind in industry_rank_map]
         is_top20_industry = any(r <= 20 for r in ranks) if ranks else False
         glow_style = (
             "box-shadow:0 0 8px 2px #FF4B4B; border:1px solid #FF4B4B;"
             if is_top20_industry else ""
         )
-        html_rsnh += setup_badge(sym, is_new=(sym not in rs_nh_b4_yest), extra_style=glow_style)
-
-    removed_rsnh = [sym for sym in rs_nh_b4_yest if sym not in rs_nh_b4_today]
-    for sym in removed_rsnh:
-        html_rsnh += f'<div class="ticker-badge removed-badge">{sym}</div>'
-
-    st.markdown(html_rsnh, unsafe_allow_html=True)
-
-    render_group_ai_insight(
-        rs_nh_b4_today,
-        "RS New High Before Price (opportunity)",
-        "rs_nh_b4_price",
-        extra_note="the stock's relative strength vs the S&P 500 just hit a 20-day high, but the stock's own price high has not yet reached its 20-day high — RS is leading price, often an early breakout precursor"
-    )
+        html_gu += setup_badge(sym, extra_style=glow_style)
+    st.markdown(html_gu, unsafe_allow_html=True)
 else:
     st.info("None")
+# ==============================================================================
+# FUNDAMENTAL — William O'Neil EPS & Sales filter, ported from Pine v6
+# "EPS & Sales (O'Neil Filter)". Latest reported quarter vs same quarter a
+# year ago (YoY):
+#   1. EPS growth  >= min_eps %
+#   2. EPS > 0 in both quarters (a shrinking loss is not growth)
+#   3. Sales growth >= min_sales %
+#   4/5. Optional (OFF by default) EPS / Sales growth accelerating vs prior qtr
+# EPS = reported (adjusted) EPS per earnings event (same series as Pine's
+# earnings.actual). Sales = quarterly Total Revenue. Fetched once per 12h
+# (fundamentals only change on earnings), in parallel. Read-only, additive.
+# Badge "new" (gold) = latest earnings released within the last 7 days AND the
+# stock did not pass on the prior quarter (i.e. newly entered the list).
+# ==============================================================================
+def _oneil_pct(cur, prev):
+    if cur is None or prev is None or pd.isna(cur) or pd.isna(prev) or prev == 0:
+        return None
+    return (cur - prev) / abs(prev) * 100
+
+
+def _oneil_pass(eps, sal, L, R, min_eps, min_sales, need_acc_eps, need_acc_sales):
+    """Evaluate O'Neil test with eps[L] as latest EPS event and sal[R] as latest
+    revenue quarter. Mirrors the Pine 'pass' logic exactly (incl. sz >= 6)."""
+    if L < 5 or R < 4:
+        return False
+    eps0, eps4 = eps[L], eps[L - 4]
+    sal0, sal4 = sal[R], sal[R - 4]
+    gE = _oneil_pct(eps0, eps4)
+    gS = _oneil_pct(sal0, sal4)
+    eps_ok = gE is not None and eps0 > 0 and eps4 > 0 and gE >= min_eps
+    sal_ok = gS is not None and gS >= min_sales
+    acc_e = True
+    if need_acc_eps:
+        gEp = _oneil_pct(eps[L - 1], eps[L - 5])
+        acc_e = gEp is not None and gE is not None and gE > gEp
+    acc_s = True
+    if need_acc_sales:
+        gSp = _oneil_pct(sal[R - 1], sal[R - 5]) if R >= 5 else None
+        acc_s = gSp is not None and gS is not None and gS > gSp
+    return bool(eps_ok and sal_ok and acc_e and acc_s)
+
+
+def _fetch_oneil_one(sym, min_eps, min_sales, need_acc_eps, need_acc_sales):
+    """Returns (passes_now, is_new) or None if data unavailable."""
+    t = yf.Ticker(sym)
+    try:
+        ed = t.get_earnings_dates(limit=12)
+    except Exception:
+        time.sleep(1.5)                      # one retry (Yahoo throttling)
+        ed = yf.Ticker(sym).get_earnings_dates(limit=12)
+    if ed is None or ed.empty or "Reported EPS" not in ed.columns:
+        return None
+    ed = ed[ed["Reported EPS"].notna()].copy()
+    if ed.empty:
+        return None
+    ed.index = pd.to_datetime(ed.index, utc=True)
+    ed = ed.sort_index()
+    ed = ed[~ed.index.normalize().duplicated(keep="last")]   # one event per day
+    eps = [float(v) for v in ed["Reported EPS"].tolist()][-9:]  # Pine maxKeep = nQ+5
+    eps_dates = list(ed.index)[-9:]
+
+    q = t.quarterly_income_stmt
+    # Yahoo dropped the "Total Revenue" row (Dec 2026); "Operating Revenue" is
+    # the same quarterly sales figure, so use whichever row is present.
+    rev_row = next((r for r in ("Total Revenue", "Operating Revenue")
+                    if q is not None and r in q.index), None)
+    if q is None or q.empty or rev_row is None:
+        return None
+    rev = q.loc[rev_row].dropna()
+    rev.index = pd.to_datetime(rev.index)
+    rev = rev.sort_index()
+    if len(rev) < 5:
+        return None
+    sal = [float(v) for v in rev.tolist()]
+    rev_dates = list(rev.index)
+
+    # Revenue YoY must compare quarters ~1 year apart (no missing quarters).
+    def _yoy_ok(r):
+        return r >= 4 and 330 <= (rev_dates[r] - rev_dates[r - 4]).days <= 400
+
+    L, R = len(eps) - 1, len(sal) - 1
+    if not _yoy_ok(R):
+        return None
+    # Latest revenue quarter must belong to the latest earnings report
+    # (period end within 0..120 days before the release), else data is stale.
+    lag = (eps_dates[L].tz_convert(None).normalize() - rev_dates[R].normalize()).days
+    if not (0 <= lag <= 120):
+        return None
+
+    passes = _oneil_pass(eps, sal, L, R, min_eps, min_sales, need_acc_eps, need_acc_sales)
+    if not passes:
+        return (False, False)
+
+    days_since = (pd.Timestamp.now(tz="UTC") - eps_dates[L]).days
+    prev_pass = _yoy_ok(R - 1) and _oneil_pass(
+        eps, sal, L - 1, R - 1, min_eps, min_sales, need_acc_eps, need_acc_sales
+    )
+    is_new = days_since <= 7 and not prev_pass
+    return (True, is_new)
+
+
+@st.cache_resource(show_spinner=False)
+def _oneil_store():
+    """Process-wide per-ticker result store: {key: (fetched_ts, result)}.
+    Only successful fetches are stored, so throttled tickers retry next run."""
+    return {}
+
+
+def compute_oneil_fundamental(stocks_tuple_in, min_eps=25.0, min_sales=25.0,
+                              need_acc_eps=False, need_acc_sales=False,
+                              ttl_sec=43200, err_retry_sec=900, max_err_per_run=25):
+    """Per-ticker cached O'Neil scan. Successful results live 12h; failed
+    (rate-limited) tickers are retried after 15 min, and a run stops calling
+    Yahoo after max_err_per_run errors so page reruns never hang."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    store = _oneil_store()
+    params = (min_eps, min_sales, need_acc_eps, need_acc_sales)
+    now = time.time()
+    syms = sorted(set(stocks_tuple_in))
+
+    def _stale(sym):
+        entry = store.get((sym, params))
+        if entry is None:
+            return True
+        age = now - entry[0]
+        return age > (err_retry_sec if entry[1] == "ERR" else ttl_sec)
+
+    todo = [s_ for s_ in syms if _stale(s_)]
+    lock = threading.Lock()
+    run_err = [0]
+
+    def _safe(sym):
+        if run_err[0] >= max_err_per_run:        # circuit breaker: Yahoo throttling
+            return sym, "ERR"
+        try:
+            return sym, _fetch_oneil_one(sym, *params)
+        except Exception:
+            with lock:
+                run_err[0] += 1
+            return sym, "ERR"
+
+    if todo:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for sym, res in ex.map(_safe, todo):
+                prev = store.get((sym, params))
+                if res == "ERR" and prev is not None and prev[1] != "ERR":
+                    # keep last good result; make it due for retry in err_retry_sec
+                    store[(sym, params)] = (now - ttl_sec + err_retry_sec, prev[1])
+                else:
+                    store[(sym, params)] = (now, res)
+
+    passed, new_syms, n_err = [], [], 0
+    for sym in syms:
+        res = store.get((sym, params), (0, "ERR"))[1]
+        if res == "ERR":
+            n_err += 1
+        elif res and res[0]:
+            passed.append(sym)
+            if res[1]:
+                new_syms.append(sym)
+    return passed, new_syms, n_err
+
+
+st.markdown("---")
+
+try:
+    with st.spinner("Scanning O'Neil fundamentals (EPS & Sales)..."):
+        oneil_list, oneil_new, oneil_err = timed(
+            "compute_oneil_fundamental",
+            compute_oneil_fundamental,
+            tuple(sorted(set(stocks_tuple)))
+        )
+    # Liquidity gate: price $20..$3000 and 50d avg $vol >= $20M
+    oneil_list = [s_ for s_ in oneil_list if liq_ok(ticker_dfs_shared.get(s_))]
+    oneil_new = [s_ for s_ in oneil_new if s_ in oneil_list]
+
+    render_section_header_with_copy(
+        lambda: st.markdown(f"#### 📑 Fundamental — O'Neil EPS & Sales ≥25% YoY ({len(oneil_list)})"),
+        oneil_list
+    )
+
+    if oneil_err:
+        st.caption(f"⚠️ {oneil_err} tickers could not be loaded from Yahoo (rate limit) — retried automatically after 15 min.")
+
+    if oneil_list:
+        _oneil_new_set = set(oneil_new)
+        _oneil_rank_map = industry_rank_map if "industry_rank_map" in globals() else {}
+        on_industry_counts, on_ticker_industry = build_leader_industry_map(oneil_list, INDUSTRIES)
+        html_on = ""
+        for sym in oneil_list:
+            industries = on_ticker_industry.get(sym, [])
+            ranks = [_oneil_rank_map[ind] for ind in industries if ind in _oneil_rank_map]
+            is_top20_industry = any(r <= 20 for r in ranks) if ranks else False
+            glow_style = (
+                "box-shadow:0 0 8px 2px #FF4B4B; border:1px solid #FF4B4B;"
+                if is_top20_industry else ""
+            )
+            html_on += setup_badge(sym, is_new=(sym in _oneil_new_set), extra_style=glow_style)
+        st.markdown(html_on, unsafe_allow_html=True)
+    else:
+        st.info("No stocks currently meet the O'Neil EPS & Sales criteria.")
+except Exception as _e:
+    st.warning(f"Fundamental section error: {_e}")
 
 # ==============================================================================
 # 28. DOWNTREND LINE BREAKOUT — dynamic descending-resistance trendline breakout
@@ -8681,6 +9122,129 @@ def compute_quality_filter_pass(stocks_list, ticker_dfs):
             continue
 
     return passing
+
+st.markdown("---")
+
+# ── RS NEW HIGH BEFORE PRICE ─────────────────────────────────────────────────
+@st.cache_data(ttl=3600)
+def compute_rs_nh_b4_price(stocks_list, ticker_dfs, benchmark_df_input):
+    """
+    Pine Script port of rs_nh_b4_price:
+    RS is at a 20-bar high BUT price high is NOT yet at its 20-bar high.
+    Signals RS leading price — early breakout precursor.
+    """
+    today_matches = []
+    yest_matches  = []
+
+    for ticker in stocks_list:
+        try:
+            df = ticker_dfs.get(ticker)
+            if df is None or len(df) < 25:
+                continue
+
+            close_s = df['Close']
+            high_s  = df['High']
+
+            # Align with benchmark
+            rs = close_s / benchmark_df_input['Close']
+            rs = rs.dropna()
+            if len(rs) < 22:
+                continue
+
+            sma50_s  = close_s.rolling(50).mean()
+            sma200_s = close_s.rolling(200).mean()
+
+            # ── TODAY (idx = -1) ──────────────────────────────────────────
+            rs_20h    = rs.rolling(20).max()
+            price_20h = high_s.rolling(20).max()
+
+            rs_today      = rs.iloc[-1]
+            rs_20h_today  = rs_20h.iloc[-1]
+            ph_20h_today  = price_20h.iloc[-1]
+            h_today       = high_s.iloc[-1]
+            c_today       = close_s.iloc[-1]
+            sma50_today   = sma50_s.iloc[-1]
+            sma200_today  = sma200_s.iloc[-1]
+
+            cond_today = (
+                (not pd.isna(rs_20h_today)) and
+                (rs_today == rs_20h_today) and
+                (h_today < ph_20h_today) and
+                (c_today >= 20) and (c_today < 3000) and
+                liq_ok(df, -1) and
+                (c_today >= sma200_today or c_today >= sma50_today)
+            )
+            if cond_today:
+                today_matches.append(ticker)
+
+            # ── YESTERDAY (idx = -2) ─────────────────────────────────────
+            rs_yest     = rs.iloc[-2]
+            rs_20h_yest = rs_20h.iloc[-2]
+            ph_20h_yest = price_20h.iloc[-2]
+            h_yest      = high_s.iloc[-2]
+            c_yest      = close_s.iloc[-2]
+            sma50_yest  = sma50_s.iloc[-2]
+            sma200_yest = sma200_s.iloc[-2]
+
+            cond_yest = (
+                (not pd.isna(rs_20h_yest)) and
+                (rs_yest == rs_20h_yest) and
+                (h_yest < ph_20h_yest) and
+                (c_yest >= 20) and (c_yest < 3000) and
+                liq_ok(df, -2) and
+                (c_yest >= sma200_yest or c_yest >= sma50_yest)
+            )
+            if cond_yest:
+                yest_matches.append(ticker)
+
+        except Exception:
+            continue
+
+    return sorted(today_matches), sorted(yest_matches)
+
+
+with st.spinner("Scanning RS New High Before Price..."):
+    rs_nh_b4_today, rs_nh_b4_yest = timed(
+        "compute_rs_nh_b4_price",
+        compute_rs_nh_b4_price,
+        stocks_tuple, ticker_dfs_shared, benchmark_df_shared
+    )
+
+# st.markdown("---")
+render_section_header_with_copy(
+    lambda: st.markdown(f"<h4>🔵 RS NH B4 Price = Opportunity <span style='color:{'#FF6B6B' if len(rs_nh_b4_today) == 0 else 'inherit'}; font-weight:bold;'>({len(rs_nh_b4_today)})</span></h4>", unsafe_allow_html=True),
+    rs_nh_b4_today
+)
+
+if rs_nh_b4_today or rs_nh_b4_yest:
+    # ── NEW: map to industries for top-20 glow check ──
+    rsnh_industry_counts, rsnh_ticker_industry = build_leader_industry_map(rs_nh_b4_today, INDUSTRIES)
+
+    html_rsnh = ""
+    for sym in rs_nh_b4_today:
+        industries = rsnh_ticker_industry.get(sym, [])
+        ranks = [industry_rank_map[ind] for ind in industries if ind in industry_rank_map]
+        is_top20_industry = any(r <= 20 for r in ranks) if ranks else False
+        glow_style = (
+            "box-shadow:0 0 8px 2px #FF4B4B; border:1px solid #FF4B4B;"
+            if is_top20_industry else ""
+        )
+        html_rsnh += setup_badge(sym, is_new=(sym not in rs_nh_b4_yest), extra_style=glow_style)
+
+    removed_rsnh = [sym for sym in rs_nh_b4_yest if sym not in rs_nh_b4_today]
+    for sym in removed_rsnh:
+        html_rsnh += f'<div class="ticker-badge removed-badge">{sym}</div>'
+
+    st.markdown(html_rsnh, unsafe_allow_html=True)
+
+    render_group_ai_insight(
+        rs_nh_b4_today,
+        "RS New High Before Price (opportunity)",
+        "rs_nh_b4_price",
+        extra_note="the stock's relative strength vs the S&P 500 just hit a 20-day high, but the stock's own price high has not yet reached its 20-day high — RS is leading price, often an early breakout precursor"
+    )
+else:
+    st.info("None")
 
 #st.markdown("<br>", unsafe_allow_html=True) # Spacer
 st.markdown("---")
@@ -10194,570 +10758,6 @@ if not value_trap_hist.empty:
         color="Bar_Color",
         use_container_width=True
     )
-
-# ==============================================================================
-# FIRST PULLBACK AFTER NEW HIGH — read-only; reuses ticker_dfs_shared.
-# Logic (per ticker, on its latest bar):
-#   1. Breakout: first bar of the most recent new-high streak where Close exceeds
-#      the highest High of the prior 260 bars, and that bar is within the last
-#      FPB_LOOKBACK bars. Pivot = that prior 260-bar high (the breakout level).
-#   2. Pullback: latest bar's Low comes back to the pivot area (Low <= pivot*(1+tol)).
-#   3. "First": no bar between the breakout and today has already touched the
-#      pivot area, and no close since the breakout fell below pivot*(1-tol)
-#      (the breakout must still be holding).
-# Soft-fail; never affects other sections.
-# ==============================================================================
-FPB_LOOKBACK = 20
-FPB_52W_BARS = 260
-FPB_PIVOT_TOL = 0.03
-
-
-def _compute_first_pullback_after_high(ticker_dfs, tickers, lookback=FPB_LOOKBACK,
-                                       bars_52w=FPB_52W_BARS, tol=FPB_PIVOT_TOL):
-    hits = []
-    for t in tickers:
-        df = ticker_dfs.get(t) if isinstance(ticker_dfs, dict) else None
-        if df is None or not all(c in df for c in ("High", "Low", "Close")):
-            continue
-        if not liq_ok(df):  # price $20..$3000, 50d avg $vol >= $20M
-            continue
-        d = df[["High", "Low", "Close"]].dropna()
-        n = len(d)
-        if n < bars_52w + lookback + 1:
-            continue
-        hi = d["High"].values
-        lo = d["Low"].values
-        cl = d["Close"].values
-
-        def _is_nh(i):
-            return i >= bars_52w and cl[i] > hi[i - bars_52w:i].max()
-
-        bo = None
-        for i in range(n - 1 - lookback, n - 1):  # breakout can't be today
-            if _is_nh(i):
-                bo = i
-                break
-        if bo is None:
-            continue
-        while bo > bars_52w and _is_nh(bo - 1):  # walk back to start of streak
-            bo -= 1
-        if n - 1 - bo > lookback:
-            continue
-        pivot = float(hi[bo - bars_52w:bo].max())
-        upper = pivot * (1 + tol)
-        lower = pivot * (1 - tol)
-        post_lo = lo[bo + 1:]
-        post_cl = cl[bo + 1:]
-        if len(post_lo) == 0:
-            continue
-        if (post_cl < lower).any():          # breakout failed
-            continue
-        if (post_lo[:-1] <= upper).any():    # pivot already retested earlier
-            continue
-        if post_lo[-1] <= upper:             # today is the first pullback to pivot
-            hits.append(t)
-    return sorted(hits)
-
-
-st.markdown("---")
-try:
-    _fpb_hits = _compute_first_pullback_after_high(
-        ticker_dfs_shared, sorted(set(KNOWN_STOCKS))
-    )
-    st.markdown(
-        f"<h3 style='margin-bottom:0;'>First Pullback After New High <span style='color:{'#FF6B6B' if len(_fpb_hits) == 0 else 'inherit'}; font-weight:bold;'>({len(_fpb_hits)})</span> "
-        "<span style='font-size:12px;font-weight:normal;color:#888;'>if market permitted "
-        f"(New 52-week high breakout within last {FPB_LOOKBACK} bars; today is the first "
-        f"pullback to the breakout pivot area (±{FPB_PIVOT_TOL * 100:.0f}%) with the breakout still holding.)</span></h3>",
-        unsafe_allow_html=True,
-    )
-    if _fpb_hits:
-        st.markdown(
-            "".join(setup_badge(_t) for _t in _fpb_hits),
-            unsafe_allow_html=True,
-        )
-    else:
-        #st.write("None")
-        st.info("None")
-except Exception as _fpb_e:
-    st.warning(f"First Pullback After New High unavailable right now: {_fpb_e}")
-
-
-# ==============================================================================
-# 21EMA / 50MA CONFLUENCE PULLBACK — KNOWN_STOCKS that already qualify for the
-# 21ema_cloud setup (the normal 21ema pullback, cloud21ema_all), PLUS one more
-# condition: the 21 EMA sits near the 50 SMA so the two act as one support
-# zone (confluence). "Near" = |EMA21 - SMA50| <= CONFLUENCE_MAX_ATR x ATR(14),
-# using the same EMA21 (close), SMA50 (close) and ATR(14) definitions as the
-# 21ema_cloud / buyable logic. Read-only: no other section's lists change.
-# ==============================================================================
-CONFLUENCE_MAX_ATR = 1.0
-
-
-def _compute_ema21_ma50_confluence(ticker_dfs, tickers, max_atr):
-    """Return [(ticker, gap_in_ATR)] where the 21 EMA is within max_atr x
-    ATR(14) of the 50 SMA on the latest bar, tightest confluence first."""
-    hits = []
-    for t in tickers:
-        df = ticker_dfs.get(t)
-        if df is None or len(df) < 50 or not {"High", "Low", "Close"} <= set(df.columns):
-            continue
-        if not liq_ok(df):  # price $20..$3000, 50d avg $vol >= $20M
-            continue
-        close, high, low = df["Close"], df["High"], df["Low"]
-        ema21 = close.ewm(span=21, adjust=False).mean().iloc[-1]
-        sma50 = close.rolling(50).mean().iloc[-1]
-        tr = pd.concat([
-            high - low,
-            (high - close.shift(1)).abs(),
-            (low - close.shift(1)).abs()
-        ], axis=1).max(axis=1)
-        atr14 = tr.rolling(14).mean().iloc[-1]
-        if pd.isna(ema21) or pd.isna(sma50) or pd.isna(atr14) or atr14 <= 0:
-            continue
-        gap_atr = abs(ema21 - sma50) / atr14
-        if gap_atr <= max_atr:
-            hits.append((t, float(gap_atr)))
-    return sorted(hits, key=lambda x: (x[1], x[0]))
-
-
-st.markdown("---")
-try:
-    _conf_universe = sorted(set(cloud21ema_all) & set(KNOWN_STOCKS))
-    _conf_hits = _compute_ema21_ma50_confluence(
-        ticker_dfs_shared, _conf_universe, CONFLUENCE_MAX_ATR
-    )
-    st.markdown(
-        f"<h3 style='margin-bottom:0;'>21EMA + 50MA Confluence Pullback <span style='color:{'#FF6B6B' if len(_conf_hits) == 0 else 'inherit'}; font-weight:bold;'>({len(_conf_hits)})</span> "
-        "<span style='font-size:12px;font-weight:normal;color:#888;'>"
-        f"(21ema_cloud pullback, 21 EMA within {CONFLUENCE_MAX_ATR:g} ATR of 50 MA)</span></h3>",
-        unsafe_allow_html=True,
-    )
-    if _conf_hits:
-        st.markdown(
-            "".join(setup_badge(_t) for _t, _gap in _conf_hits),
-            unsafe_allow_html=True,
-        )
-    else:
-        st.info("None")
-except Exception as _conf_e:
-    st.warning(f"21EMA + 50MA Confluence Pullback unavailable right now: {_conf_e}")
-
-# ==============================================================================
-# BOTTOM HUNT — long bottom wick, closing below its own 50-day MA, with the
-# low poking far (>=1.5 ATR) below that MA. Ported from the user's Pine v5
-# snippet. Read-only, additive.
-# ==============================================================================
-@st.cache_data(ttl=3600)
-def compute_bottom_hunt(stocks_list, ticker_dfs, wick_pct=70.0, ma_len=50, atr_mult_threshold=1.5):
-    matches = []
-    for ticker in stocks_list:
-        try:
-            df = ticker_dfs.get(ticker)
-            if df is None or len(df) < ma_len + 15:
-                continue
-
-            close = df['Close']
-            open_ = df['Open']
-            high = df['High']
-            low = df['Low']
-
-            ma = close.rolling(ma_len).mean()
-
-            tr = pd.concat([
-                high - low,
-                (high - close.shift(1)).abs(),
-                (low - close.shift(1)).abs()
-            ], axis=1).max(axis=1)
-            atr_val = tr.rolling(14).mean()
-
-            c = close.iloc[-1]
-            o = open_.iloc[-1]
-            h = high.iloc[-1]
-            l = low.iloc[-1]
-            m = ma.iloc[-1]
-            atr_today = atr_val.iloc[-1]
-
-            if pd.isna(m) or pd.isna(atr_today) or atr_today == 0:
-                continue
-
-            below_ma = c < m
-
-            dist_from_ma = m - l  # how far the low poked below the MA
-            atr_multiple = dist_from_ma / atr_today
-            far_from_ma = atr_multiple >= atr_mult_threshold
-
-            range_total = h - l
-            body_bot = min(o, c)
-            bottom_wick = body_bot - l
-            bottom_wick_pct = (bottom_wick / range_total * 100) if range_total > 0 else 0
-
-            # cond1: ADR% band (same filter used elsewhere in the dashboard)
-            adr_pct = 100 * ((high / low).rolling(20).mean() - 1)
-            adr_today = adr_pct.iloc[-1]
-            cond1 = pd.notna(adr_today) and (2.95 <= adr_today < 8.05)
-
-            # dollarVolM >= 20 (50-day avg volume * close, in $M) — same as KY Indicator
-            dollar_vol_m = df['Volume'].rolling(50).mean().iloc[-1] * c / 1_000_000
-            dollar_vol_ok = pd.notna(dollar_vol_m) and dollar_vol_m >= 20
-
-            if (bottom_wick_pct >= wick_pct and below_ma and far_from_ma
-                    and 20 <= c < 3000 and cond1 and dollar_vol_ok):
-                matches.append(ticker)
-
-        except Exception:
-            continue
-
-    return sorted(matches)
-
-
-st.markdown("---")
-
-with st.spinner("Scanning for Bottom Hunt setups..."):
-    bottom_hunt_list = timed(
-        "compute_bottom_hunt",
-        compute_bottom_hunt,
-        stocks_tuple, ticker_dfs_shared
-    )
-
-render_section_header_with_copy(
-    lambda: st.markdown(
-        f"<h4>🎯 Bottom Hunt Oversold Rally - Shooting Star, Hammer <span style='color:{'#FF6B6B' if len(bottom_hunt_list) == 0 else 'inherit'}; font-weight:bold;'>({len(bottom_hunt_list)})</span> "
-        "<span style='color:#888; font-size:12px; font-weight:normal;'>"
-        "(<span style='color:#FF4B4B;'>Red glow</span> = Top 20 industry, "
-        "<span style='color:#00FF00;'>Lime glow</span> = also in Value Trap, "
-        "red border if also Top 20 industry)</span></h4>",
-        unsafe_allow_html=True,
-    ),
-    bottom_hunt_list
-)
-
-if bottom_hunt_list:
-    bh_industry_counts, bh_ticker_industry = build_leader_industry_map(bottom_hunt_list, INDUSTRIES)
-    # Tickers that are ALSO in Value Trap (vt_list holds (ticker, atr) tuples)
-    _bh_vt_set = {item[0] if isinstance(item, tuple) else item for item in globals().get("vt_list", [])}
-    html_bh = ""
-    for sym in bottom_hunt_list:
-        industries = bh_ticker_industry.get(sym, [])
-        ranks = [industry_rank_map[ind] for ind in industries if ind in industry_rank_map]
-        is_top20_industry = any(r <= 20 for r in ranks) if ranks else False
-        if sym in _bh_vt_set:
-            # Lime glow = also in Value Trap; border stays red when also Top 20 industry
-            _bh_border = "#FF4B4B" if is_top20_industry else "#00FF00"
-            glow_style = f"box-shadow:0 0 8px 2px #00FF00; border:1px solid {_bh_border};"
-        elif is_top20_industry:
-            glow_style = "box-shadow:0 0 8px 2px #FF4B4B; border:1px solid #FF4B4B;"
-        else:
-            glow_style = ""
-        html_bh += setup_badge(sym, extra_style=glow_style)
-    st.markdown(html_bh, unsafe_allow_html=True)
-else:
-    st.info("None")
-
-# ==============================================================================
-# GAP UP 10%+ UNFILLED (LAST 30 DAYS) — ported from Pine v6 indicator.
-# Tracks the most recent qualifying gap-up bar's low, persisting until price
-# trades back below it (filled) or falls outside the lookback window. Flags
-# tickers where the gap is still unfilled, we're past the gap day itself, and
-# today's close has drifted back down to within riskPct of the gap low.
-# Read-only, additive.
-# ==============================================================================
-@st.cache_data(ttl=3600)
-def compute_gap_up_unfilled(stocks_list, ticker_dfs, gap_pct=5.0, risk_pct=5.0, lookback_bars=30, min_price=20):
-    matches = []
-    for ticker in stocks_list:
-        try:
-            df = ticker_dfs.get(ticker)
-            if df is None or len(df) < lookback_bars + 5:
-                continue
-
-            close = df['Close'].to_numpy()
-            high = df['High'].to_numpy()
-            low = df['Low'].to_numpy()
-            n = len(close)
-
-            gap_low = np.nan
-            gap_bar_idx = None
-            gap_unfilled = False
-
-            for i in range(1, n):
-                gap_up_pct = (low[i] - high[i - 1]) / high[i - 1] * 100
-                is_gap_up = gap_up_pct >= gap_pct
-
-                if is_gap_up:
-                    gap_low = low[i]
-                    gap_bar_idx = i
-                    gap_unfilled = True
-
-                if gap_unfilled and not np.isnan(gap_low) and low[i] < gap_low:
-                    gap_unfilled = False
-                    gap_low = np.nan
-                    gap_bar_idx = None
-
-            # ── Evaluate state at the LAST bar (mirrors barstate.islast) ──
-            last_idx = n - 1
-            if gap_bar_idx is None:
-                continue
-
-            bars_since_gap = last_idx - gap_bar_idx
-            within_lookback = bars_since_gap <= lookback_bars
-            still_unfilled = gap_unfilled and within_lookback
-
-            is_gap_up_today = (low[last_idx] - high[last_idx - 1]) / high[last_idx - 1] * 100 >= gap_pct
-            still_unfilled_after_gap_day = still_unfilled and not is_gap_up_today
-
-            if np.isnan(gap_low):
-                continue
-            close_to_gap_low_pct = (close[last_idx] - gap_low) / gap_low * 100
-            near_gap_low = 0 <= close_to_gap_low_pct <= risk_pct
-
-            still_unfilled_near_low = still_unfilled_after_gap_day and near_gap_low
-
-            # KY baseCond2 ($20M avg $vol, <3000, >50MA & >=200MA, ADR band)
-            if (still_unfilled_near_low and close[last_idx] >= min_price
-                    and base_cond2_ok(df['Close'], df['High'], df['Low'], df['Volume'])):
-                matches.append(ticker)
-
-        except Exception:
-            continue
-
-    return sorted(matches)
-
-
-st.markdown("---")
-
-with st.spinner("Scanning for Gap Up Unfilled setups..."):
-    gap_up_unfilled_list = timed(
-        "compute_gap_up_unfilled",
-        compute_gap_up_unfilled,
-        stocks_tuple, ticker_dfs_shared
-    )
-
-render_section_header_with_copy(
-    lambda: st.markdown(f"<h4>🧡 Gap Up Unfilled (Risk/Reward, EP/PEAD/DEP) <span style='color:{'#FF6B6B' if len(gap_up_unfilled_list) == 0 else 'inherit'}; font-weight:bold;'>({len(gap_up_unfilled_list)})</span></h4>", unsafe_allow_html=True),
-    gap_up_unfilled_list
-)
-
-if gap_up_unfilled_list:
-    gu_industry_counts, gu_ticker_industry = build_leader_industry_map(gap_up_unfilled_list, INDUSTRIES)
-    html_gu = ""
-    for sym in gap_up_unfilled_list:
-        industries = gu_ticker_industry.get(sym, [])
-        ranks = [industry_rank_map[ind] for ind in industries if ind in industry_rank_map]
-        is_top20_industry = any(r <= 20 for r in ranks) if ranks else False
-        glow_style = (
-            "box-shadow:0 0 8px 2px #FF4B4B; border:1px solid #FF4B4B;"
-            if is_top20_industry else ""
-        )
-        html_gu += setup_badge(sym, extra_style=glow_style)
-    st.markdown(html_gu, unsafe_allow_html=True)
-else:
-    st.info("None")
-# ==============================================================================
-# FUNDAMENTAL — William O'Neil EPS & Sales filter, ported from Pine v6
-# "EPS & Sales (O'Neil Filter)". Latest reported quarter vs same quarter a
-# year ago (YoY):
-#   1. EPS growth  >= min_eps %
-#   2. EPS > 0 in both quarters (a shrinking loss is not growth)
-#   3. Sales growth >= min_sales %
-#   4/5. Optional (OFF by default) EPS / Sales growth accelerating vs prior qtr
-# EPS = reported (adjusted) EPS per earnings event (same series as Pine's
-# earnings.actual). Sales = quarterly Total Revenue. Fetched once per 12h
-# (fundamentals only change on earnings), in parallel. Read-only, additive.
-# Badge "new" (gold) = latest earnings released within the last 7 days AND the
-# stock did not pass on the prior quarter (i.e. newly entered the list).
-# ==============================================================================
-def _oneil_pct(cur, prev):
-    if cur is None or prev is None or pd.isna(cur) or pd.isna(prev) or prev == 0:
-        return None
-    return (cur - prev) / abs(prev) * 100
-
-
-def _oneil_pass(eps, sal, L, R, min_eps, min_sales, need_acc_eps, need_acc_sales):
-    """Evaluate O'Neil test with eps[L] as latest EPS event and sal[R] as latest
-    revenue quarter. Mirrors the Pine 'pass' logic exactly (incl. sz >= 6)."""
-    if L < 5 or R < 4:
-        return False
-    eps0, eps4 = eps[L], eps[L - 4]
-    sal0, sal4 = sal[R], sal[R - 4]
-    gE = _oneil_pct(eps0, eps4)
-    gS = _oneil_pct(sal0, sal4)
-    eps_ok = gE is not None and eps0 > 0 and eps4 > 0 and gE >= min_eps
-    sal_ok = gS is not None and gS >= min_sales
-    acc_e = True
-    if need_acc_eps:
-        gEp = _oneil_pct(eps[L - 1], eps[L - 5])
-        acc_e = gEp is not None and gE is not None and gE > gEp
-    acc_s = True
-    if need_acc_sales:
-        gSp = _oneil_pct(sal[R - 1], sal[R - 5]) if R >= 5 else None
-        acc_s = gSp is not None and gS is not None and gS > gSp
-    return bool(eps_ok and sal_ok and acc_e and acc_s)
-
-
-def _fetch_oneil_one(sym, min_eps, min_sales, need_acc_eps, need_acc_sales):
-    """Returns (passes_now, is_new) or None if data unavailable."""
-    t = yf.Ticker(sym)
-    try:
-        ed = t.get_earnings_dates(limit=12)
-    except Exception:
-        time.sleep(1.5)                      # one retry (Yahoo throttling)
-        ed = yf.Ticker(sym).get_earnings_dates(limit=12)
-    if ed is None or ed.empty or "Reported EPS" not in ed.columns:
-        return None
-    ed = ed[ed["Reported EPS"].notna()].copy()
-    if ed.empty:
-        return None
-    ed.index = pd.to_datetime(ed.index, utc=True)
-    ed = ed.sort_index()
-    ed = ed[~ed.index.normalize().duplicated(keep="last")]   # one event per day
-    eps = [float(v) for v in ed["Reported EPS"].tolist()][-9:]  # Pine maxKeep = nQ+5
-    eps_dates = list(ed.index)[-9:]
-
-    q = t.quarterly_income_stmt
-    # Yahoo dropped the "Total Revenue" row (Dec 2026); "Operating Revenue" is
-    # the same quarterly sales figure, so use whichever row is present.
-    rev_row = next((r for r in ("Total Revenue", "Operating Revenue")
-                    if q is not None and r in q.index), None)
-    if q is None or q.empty or rev_row is None:
-        return None
-    rev = q.loc[rev_row].dropna()
-    rev.index = pd.to_datetime(rev.index)
-    rev = rev.sort_index()
-    if len(rev) < 5:
-        return None
-    sal = [float(v) for v in rev.tolist()]
-    rev_dates = list(rev.index)
-
-    # Revenue YoY must compare quarters ~1 year apart (no missing quarters).
-    def _yoy_ok(r):
-        return r >= 4 and 330 <= (rev_dates[r] - rev_dates[r - 4]).days <= 400
-
-    L, R = len(eps) - 1, len(sal) - 1
-    if not _yoy_ok(R):
-        return None
-    # Latest revenue quarter must belong to the latest earnings report
-    # (period end within 0..120 days before the release), else data is stale.
-    lag = (eps_dates[L].tz_convert(None).normalize() - rev_dates[R].normalize()).days
-    if not (0 <= lag <= 120):
-        return None
-
-    passes = _oneil_pass(eps, sal, L, R, min_eps, min_sales, need_acc_eps, need_acc_sales)
-    if not passes:
-        return (False, False)
-
-    days_since = (pd.Timestamp.now(tz="UTC") - eps_dates[L]).days
-    prev_pass = _yoy_ok(R - 1) and _oneil_pass(
-        eps, sal, L - 1, R - 1, min_eps, min_sales, need_acc_eps, need_acc_sales
-    )
-    is_new = days_since <= 7 and not prev_pass
-    return (True, is_new)
-
-
-@st.cache_resource(show_spinner=False)
-def _oneil_store():
-    """Process-wide per-ticker result store: {key: (fetched_ts, result)}.
-    Only successful fetches are stored, so throttled tickers retry next run."""
-    return {}
-
-
-def compute_oneil_fundamental(stocks_tuple_in, min_eps=25.0, min_sales=25.0,
-                              need_acc_eps=False, need_acc_sales=False,
-                              ttl_sec=43200, err_retry_sec=900, max_err_per_run=25):
-    """Per-ticker cached O'Neil scan. Successful results live 12h; failed
-    (rate-limited) tickers are retried after 15 min, and a run stops calling
-    Yahoo after max_err_per_run errors so page reruns never hang."""
-    from concurrent.futures import ThreadPoolExecutor
-    import threading
-
-    store = _oneil_store()
-    params = (min_eps, min_sales, need_acc_eps, need_acc_sales)
-    now = time.time()
-    syms = sorted(set(stocks_tuple_in))
-
-    def _stale(sym):
-        entry = store.get((sym, params))
-        if entry is None:
-            return True
-        age = now - entry[0]
-        return age > (err_retry_sec if entry[1] == "ERR" else ttl_sec)
-
-    todo = [s_ for s_ in syms if _stale(s_)]
-    lock = threading.Lock()
-    run_err = [0]
-
-    def _safe(sym):
-        if run_err[0] >= max_err_per_run:        # circuit breaker: Yahoo throttling
-            return sym, "ERR"
-        try:
-            return sym, _fetch_oneil_one(sym, *params)
-        except Exception:
-            with lock:
-                run_err[0] += 1
-            return sym, "ERR"
-
-    if todo:
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            for sym, res in ex.map(_safe, todo):
-                prev = store.get((sym, params))
-                if res == "ERR" and prev is not None and prev[1] != "ERR":
-                    # keep last good result; make it due for retry in err_retry_sec
-                    store[(sym, params)] = (now - ttl_sec + err_retry_sec, prev[1])
-                else:
-                    store[(sym, params)] = (now, res)
-
-    passed, new_syms, n_err = [], [], 0
-    for sym in syms:
-        res = store.get((sym, params), (0, "ERR"))[1]
-        if res == "ERR":
-            n_err += 1
-        elif res and res[0]:
-            passed.append(sym)
-            if res[1]:
-                new_syms.append(sym)
-    return passed, new_syms, n_err
-
-
-st.markdown("---")
-
-try:
-    with st.spinner("Scanning O'Neil fundamentals (EPS & Sales)..."):
-        oneil_list, oneil_new, oneil_err = timed(
-            "compute_oneil_fundamental",
-            compute_oneil_fundamental,
-            tuple(sorted(set(stocks_tuple)))
-        )
-    # Liquidity gate: price $20..$3000 and 50d avg $vol >= $20M
-    oneil_list = [s_ for s_ in oneil_list if liq_ok(ticker_dfs_shared.get(s_))]
-    oneil_new = [s_ for s_ in oneil_new if s_ in oneil_list]
-
-    render_section_header_with_copy(
-        lambda: st.markdown(f"#### 📑 Fundamental — O'Neil EPS & Sales ≥25% YoY ({len(oneil_list)})"),
-        oneil_list
-    )
-
-    if oneil_err:
-        st.caption(f"⚠️ {oneil_err} tickers could not be loaded from Yahoo (rate limit) — retried automatically after 15 min.")
-
-    if oneil_list:
-        _oneil_new_set = set(oneil_new)
-        _oneil_rank_map = industry_rank_map if "industry_rank_map" in globals() else {}
-        on_industry_counts, on_ticker_industry = build_leader_industry_map(oneil_list, INDUSTRIES)
-        html_on = ""
-        for sym in oneil_list:
-            industries = on_ticker_industry.get(sym, [])
-            ranks = [_oneil_rank_map[ind] for ind in industries if ind in _oneil_rank_map]
-            is_top20_industry = any(r <= 20 for r in ranks) if ranks else False
-            glow_style = (
-                "box-shadow:0 0 8px 2px #FF4B4B; border:1px solid #FF4B4B;"
-                if is_top20_industry else ""
-            )
-            html_on += setup_badge(sym, is_new=(sym in _oneil_new_set), extra_style=glow_style)
-        st.markdown(html_on, unsafe_allow_html=True)
-    else:
-        st.info("No stocks currently meet the O'Neil EPS & Sales criteria.")
-except Exception as _e:
-    st.warning(f"Fundamental section error: {_e}")
 
 # ==============================================================================
 # 19. 10x ATR ABOVE MA50 — dollar distance from 50-day MA >= 10x ATR(14)
