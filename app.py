@@ -10615,9 +10615,13 @@ def _fetch_oneil_one(sym, min_eps, min_sales, need_acc_eps, need_acc_sales):
     eps_dates = list(ed.index)[-9:]
 
     q = t.quarterly_income_stmt
-    if q is None or q.empty or "Total Revenue" not in q.index:
+    # Yahoo dropped the "Total Revenue" row (Dec 2026); "Operating Revenue" is
+    # the same quarterly sales figure, so use whichever row is present.
+    rev_row = next((r for r in ("Total Revenue", "Operating Revenue")
+                    if q is not None and r in q.index), None)
+    if q is None or q.empty or rev_row is None:
         return None
-    rev = q.loc["Total Revenue"].dropna()
+    rev = q.loc[rev_row].dropna()
     rev.index = pd.to_datetime(rev.index)
     rev = rev.sort_index()
     if len(rev) < 5:
@@ -11926,7 +11930,16 @@ with st.spinner("Scanning for Wick Cluster History..."):
     )
 
 st.markdown("---")
-st.markdown("#### 📊 Long Bottom Wick Cluster (Total Count)")
+def _wick_cluster_latest(col):
+    """Latest day's count for the heading, or '--' when there is no data."""
+    try:
+        v = wick_cluster_hist[col].iloc[-1]
+        return f"{int(v)}" if pd.notna(v) else "--"
+    except Exception:
+        return "--"
+
+
+st.markdown(f"#### 📊 Long Bottom Wick Cluster ({_wick_cluster_latest('Lower Wick Cluster Count')})")
 
 if not wick_cluster_hist.empty:
     chart_df_lwc = wick_cluster_hist.copy()
@@ -11958,7 +11971,7 @@ else:
     st.info("Insufficient data to compute Long Bottom Wick Cluster history.")
 
 st.write("")
-st.markdown("#### 📊 Long Upper Wick Cluster (Total Count)")
+st.markdown(f"#### 📊 Long Upper Wick Cluster ({_wick_cluster_latest('Upper Wick Cluster Count')})")
 
 if not wick_cluster_hist.empty:
     chart_df_uwc = wick_cluster_hist.copy()
