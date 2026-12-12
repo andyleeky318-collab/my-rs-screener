@@ -24727,7 +24727,7 @@ try:
         lambda: st.markdown(
             f"<h4>🧘 Calm in Turbulence <span style='font-weight:bold;'>({len(_cit_matches)})</span> "
             f"<span style='color:#888; font-size:12px; font-weight:normal;'>"
-            f"[KNOWN_STOCKS · price ${LIQ_MIN_PRICE}–${LIQ_MAX_PRICE}, 50-day avg $ vol ≥${LIQ_MIN_DOLLAR_VOL_M}M · "
+            #f"[KNOWN_STOCKS · price ${LIQ_MIN_PRICE}–${LIQ_MAX_PRICE}, 50-day avg $ vol ≥${LIQ_MIN_DOLLAR_VOL_M}M · "
             f"change today ≥0% · today's ATR ≤{CALM_ATR_MULT}× ATR({CALM_ATR_LEN}) · "
             f"suffix = today's ATR ÷ ATR({CALM_ATR_LEN})]</span></h4>",
             unsafe_allow_html=True,
@@ -24741,7 +24741,7 @@ try:
             unsafe_allow_html=True,
         )
     else:
-        st.info("Calm in Turbulence: no stocks match today.")
+        st.info("None")
 except Exception as _cit_e:
     st.warning(f"Calm in Turbulence unavailable right now: {_cit_e}")
 
@@ -24791,7 +24791,7 @@ try:
         lambda: st.markdown(
             f"<h4>🩳 Short Playbook (Engulfing Shorts, etc) <span style='font-weight:bold;'>({len(_spb_matches)})</span> "
             f"<span style='color:#888; font-size:12px; font-weight:normal;'>"
-            f"[KNOWN_STOCKS · price ${LIQ_MIN_PRICE}–${LIQ_MAX_PRICE}, 50-day avg $ vol ≥${LIQ_MIN_DOLLAR_VOL_M}M · "
+            #f"[KNOWN_STOCKS · price ${LIQ_MIN_PRICE}–${LIQ_MAX_PRICE}, 50-day avg $ vol ≥${LIQ_MIN_DOLLAR_VOL_M}M · "
             f"≥{SHORT_PB_MIN_ENGULF} bullish engulfing bars in last {SHORT_PB_LOOKBACK} days · "
             f"close below the low of all of them · suffix = # engulfing, % below lowest engulfing low]</span></h4>",
             unsafe_allow_html=True,
@@ -24805,7 +24805,7 @@ try:
             unsafe_allow_html=True,
         )
     else:
-        st.info("Short Playbook: no stocks match today.")
+        st.info("None")
 except Exception as _spb_e:
     st.warning(f"Short Playbook unavailable right now: {_spb_e}")
 
@@ -24968,7 +24968,7 @@ try:
         lambda: st.markdown(
             f"<h4>🎢 Short Candidate (Parabolic Short) <span style='font-weight:bold;'>({len(_spc_rows)})</span> "
             f"<span style='color:#888; font-size:12px; font-weight:normal;'>"
-            f"[KNOWN_STOCKS · price ${LIQ_MIN_PRICE}–${LIQ_MAX_PRICE}, 50-day avg $ vol ≥${LIQ_MIN_DOLLAR_VOL_M}M · "
+            #f"[KNOWN_STOCKS · price ${LIQ_MIN_PRICE}–${LIQ_MAX_PRICE}, 50-day avg $ vol ≥${LIQ_MIN_DOLLAR_VOL_M}M · "
             f"mkt cap ≥${SHORT_PARA_MIN_MCAP / 1e6:.0f}M · close ≥{SHORT_PARA_MIN_PCT_ABOVE_50MA:.0f}% above 50MA · "
             f"≥{SHORT_PARA_MIN_RUN_PCT:.0f}% above the {SHORT_PARA_RUN_DAYS}-day low · "
             f"suffix = % above 50MA]</span></h4>",
@@ -24992,7 +24992,7 @@ try:
             "Record vol = today's volume is the highest of the last 50 sessions."
         )
     else:
-        st.info("Short Candidate (Parabolic Short): no stocks match today.")
+        st.info("None")
     if _spc_no_cap:
         st.caption(
             f"Market cap unavailable from yfinance, so not shown (price rules passed): {', '.join(sorted(_spc_no_cap))}"
@@ -25621,7 +25621,7 @@ try:
         st.info("None")
 
     _ns4_header("🔵 Bottom Hunt", [s for s, _, _ in _ns4_bh],
-                "close below the 50 SMA · wick (W) / hammer (H) / doji (D) / value trap (V) · price $20–$3000, $20M+, "
+                "close below the 50 SMA · wick (W) / hammer (H) / doji (D) / value trap (V) · "
                 "ADR 2.95–8.05% · extension from the 50 SMA < −4 ATR · suffix = candle, extension in ATR")
     if _ns4_bh:
         st.markdown("".join(setup_badge(s, extra_suffix=f"{kd} {e:.1f}") for s, kd, e in _ns4_bh), unsafe_allow_html=True)
