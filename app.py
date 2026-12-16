@@ -26026,3 +26026,431 @@ try:
                "every day is exactly one cond, so the three add up to 100%.")
 except Exception as _kqy_e:
     st.warning(f"KQ Condition Mix unavailable right now: {_kqy_e}")
+
+
+# ==============================================================================
+# THEME ANALYSIS TERMINAL (added 16 Dec 2026)
+# Ideas from The Setup Factory post "Your Theme Analysis & Market Regime Terminal
+# Is Ready" (16 Dec 2026), built for every INDUSTRIES group and for the whole
+# KNOWN_STOCKS universe ("Broad Market"):
+#   equal-weight basket vs S&P 500, RS A/D line (a stock beating the S&P 500
+#   that day = advancer, else decliner, cumulative), breadth above SMA10 /
+#   EMA21 / SMA50 / SMA200 (90%+ above SMA10 or EMA21 = overheated), stage
+#   distribution + 10-session net stage flow, altitude (distance from 52-week
+#   high), summation index + oscillator, new highs vs new lows with 10 EMA,
+#   5-day velocity (stocks up / down 10%+ in 5 days, 20% for the broad market),
+#   4% thrust days, xATR extension from 50 SMA, bottoming velocity (stocks near
+#   their 3-month low) and a ranking of all themes with 5-day score change.
+# Uses only data already downloaded above: download_industry_ohlc() with the
+# same tuple as the RS loop (cache hit) and ticker_dfs_shared / benchmark_df_shared.
+# Everything here is prefixed _tsf. Display-only and soft-fail.
+# ==============================================================================
+_TSF_ALT_BUCKETS = (
+    ("≤5% off high", "#00e676"),
+    ("5-15% off", "#66bb6a"),
+    ("15-25% off", "#FFD54F"),
+    ("25-40% off", "#FF8A65"),
+    (">40% off", "#c62828"),
+)
+_TSF_BROAD = "Broad Market (all KNOWN_STOCKS)"
+
+
+def _tsf_naive(obj):
+    idx = pd.DatetimeIndex(obj.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    obj = obj.copy()
+    obj.index = idx.normalize()
+    return obj[~obj.index.duplicated(keep="last")]
+
+
+def _tsf_theme_frames(raw, tickers):
+    """yfinance multi-ticker frame -> {'High','Low','Close'}: DataFrame date x ticker."""
+    wanted = list(dict.fromkeys(tickers))
+    out = {}
+    for f in ("High", "Low", "Close"):
+        x = raw[f]
+        if isinstance(x, pd.Series):
+            x = x.to_frame(wanted[0])
+        x = x.loc[:, ~pd.Index(x.columns).duplicated()]
+        x = x[[c for c in x.columns if c in wanted]]
+        out[f] = _tsf_naive(x.astype(float))
+    return out
+
+
+def _tsf_metrics(C, H, L, bench, vel_pct):
+    """Daily theme metrics (DataFrame indexed by date) + today's xATR-from-50SMA per stock (Series)."""
+    def pct(mask, valid):
+        return (mask & valid).sum(axis=1) / valid.sum(axis=1).replace(0, np.nan) * 100
+
+    have = C.notna()
+    ret = C.pct_change(fill_method=None)
+    b_ret = bench.pct_change(fill_method=None)
+    out = pd.DataFrame(index=C.index)
+    out["n"] = have.sum(axis=1)
+    out["bench"] = bench
+    out["ew"] = (1 + ret.mean(axis=1).fillna(0)).cumprod()
+
+    # RS advance / decline line: beat the S&P 500 today = advancer, lagged = decliner
+    out["rs_adv"] = ret.gt(b_ret, axis=0).sum(axis=1)
+    out["rs_dec"] = ret.lt(b_ret, axis=0).sum(axis=1)
+    out["rs_ad"] = (out["rs_adv"] - out["rs_dec"]).cumsum()
+
+    # breadth
+    sma10 = C.rolling(10).mean()
+    ema21 = C.ewm(span=21, adjust=False, min_periods=21).mean()
+    sma50 = C.rolling(50).mean()
+    sma200 = C.rolling(200).mean()
+    for col, ma in (("above10", sma10), ("above21", ema21), ("above50", sma50), ("above200", sma200)):
+        out[col] = pct(C > ma, have & ma.notna())
+
+    # stage (30-week / 150-day SMA and its 20-day slope)
+    sma150 = C.rolling(150).mean()
+    s_prev = sma150.shift(20)
+    v = have & sma150.notna() & s_prev.notna()
+    above, up, dn = C > sma150, sma150 > s_prev, sma150 < s_prev
+    out["stage1"] = pct(~above & ~dn, v)
+    out["stage2"] = pct(above & up, v)
+    out["stage3"] = pct(above & ~up, v)
+    out["stage4"] = pct(~above & dn, v)
+    out["stage_flow10"] = (out["stage2"] - out["stage4"]).diff(10)
+
+    # altitude: distance from 52-week high
+    hi = H.rolling(252, min_periods=200).max()
+    dd = C / hi - 1
+    vh = have & hi.notna()
+    edges = (np.inf, -0.05, -0.15, -0.25, -0.40, -np.inf)
+    for k, (lbl, _clr) in enumerate(_TSF_ALT_BUCKETS):
+        out[f"alt{k}"] = pct((dd <= edges[k]) & (dd > edges[k + 1]) if k else (dd > edges[1]), vh)
+    out["within15"] = pct(dd > -0.15, vh)
+
+    # summation index / oscillator (ratio-adjusted, McClellan style)
+    adv, dec = (ret > 0).sum(axis=1), (ret < 0).sum(axis=1)
+    ra = ((adv - dec) / (adv + dec).replace(0, np.nan) * 1000).fillna(0)
+    out["osc"] = ra.ewm(span=19, adjust=False).mean() - ra.ewm(span=39, adjust=False).mean()
+    out["summ"] = out["osc"].cumsum()
+
+    # 52-week new highs / new lows
+    lo = L.rolling(252, min_periods=200).min()
+    out["nh"] = ((H >= hi) & vh).sum(axis=1)
+    out["nl"] = ((L <= lo) & have & lo.notna()).sum(axis=1)
+    out["net_hl"] = out["nh"] - out["nl"]
+    out["net_hl_ema10"] = out["net_hl"].ewm(span=10, adjust=False).mean()
+
+    # momentum: 5-day velocity and 4% thrust days
+    r5 = C / C.shift(5) - 1
+    out["vel_up"] = (r5 >= vel_pct).sum(axis=1)
+    out["vel_dn"] = (r5 <= -vel_pct).sum(axis=1)
+    out["up4"] = (ret >= 0.04).sum(axis=1)
+    out["dn4"] = (ret <= -0.04).sum(axis=1)
+
+    # bottoming velocity: share of stocks within 5% of their 3-month low
+    lo63 = L.rolling(63, min_periods=50).min()
+    out["near_low"] = pct(C <= lo63 * 1.05, have & lo63.notna())
+
+    # xATR extension from 50 SMA, today, per stock
+    prev_c = C.shift(1)
+    tr = np.maximum(np.maximum(H - L, (H - prev_c).abs()), (L - prev_c).abs())
+    atr = tr.rolling(14).mean()
+    ext = ((C - sma50) / atr.replace(0, np.nan)).iloc[-1].dropna()
+    return out, ext
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _tsf_compute_all(industry_items, _ticker_dfs, _bench_close, data_key):
+    """-> (themes {name: metrics}, ext {name: xATR series}, broad metrics, broad ext, errors). data_key only keys the cache."""
+    bench = _tsf_naive(pd.Series(_bench_close, dtype=float)).dropna()
+    master = bench.index
+
+    def prep(C, H, L):
+        C = C.reindex(master)
+        H = H.reindex(index=master, columns=C.columns)
+        L = L.reindex(index=master, columns=C.columns)
+        keep = C.notna().sum() >= 60
+        return C.loc[:, keep], H.loc[:, keep], L.loc[:, keep]
+
+    themes, exts, errors = {}, {}, []
+    for name, tickers in industry_items:
+        try:
+            raw = download_industry_ohlc(tuple(tickers))   # same key as the RS loop -> cache hit
+            fr = _tsf_theme_frames(raw, list(tickers))
+            C, H, L = prep(fr["Close"], fr["High"], fr["Low"])
+            if C.shape[1] == 0:
+                continue
+            m, e = _tsf_metrics(C, H, L, bench, 0.10)
+            themes[name], exts[name] = m.iloc[-260:], e
+        except Exception as _ex:
+            errors.append(f"{name} ({type(_ex).__name__})")
+
+    broad, broad_ext = None, None
+    try:
+        frames = {t: _tsf_naive(d) for t, d in (_ticker_dfs or {}).items()
+                  if isinstance(d, pd.DataFrame) and not str(t).startswith("^")
+                  and {"High", "Low", "Close"} <= set(d.columns)}
+        if frames:
+            C = pd.DataFrame({t: d["Close"] for t, d in frames.items()}).astype(float)
+            H = pd.DataFrame({t: d["High"] for t, d in frames.items()}).astype(float)
+            L = pd.DataFrame({t: d["Low"] for t, d in frames.items()}).astype(float)
+            C, H, L = prep(C, H, L)
+            m, broad_ext = _tsf_metrics(C, H, L, bench, 0.20)
+            broad = m.iloc[-260:]
+    except Exception as _ex:
+        errors.append(f"Broad Market ({type(_ex).__name__})")
+    return themes, exts, broad, broad_ext, errors
+
+
+def _tsf_factors(m, i):
+    """Ranking inputs at row i (negative offset), or None when history is too short."""
+    if len(m) < 30 - i or m["n"].iloc[i] < 3:
+        return None
+    n = max(float(m["n"].iloc[i]), 1.0)
+    ew, b = m["ew"], m["bench"]
+    rel1m = ((ew.iloc[i] / ew.iloc[i - 21]) - (b.iloc[i] / b.iloc[i - 21])) * 100
+    return {
+        "rel1m": rel1m,
+        "rsad10": (m["rs_ad"].iloc[i] - m["rs_ad"].iloc[i - 10]) / n,
+        "above21": m["above21"].iloc[i],
+        "above50": m["above50"].iloc[i],
+        "stage2": m["stage2"].iloc[i],
+        "flow10": m["stage_flow10"].iloc[i],
+        "within15": m["within15"].iloc[i],
+        "summ5": m["summ"].iloc[i] - m["summ"].iloc[i - 5],
+        "nethl": m["net_hl_ema10"].iloc[i] / n,
+    }
+
+
+def _tsf_scores(themes, i):
+    rows = {k: f for k, f in ((k, _tsf_factors(m, i)) for k, m in themes.items()) if f}
+    if not rows:
+        return pd.Series(dtype=float), pd.DataFrame()
+    df = pd.DataFrame(rows).T.astype(float)
+    return (df.rank(pct=True).mean(axis=1) * 100).round(0), df
+
+
+def _tsf_layout(fig, height=280, title=None):
+    fig.update_layout(
+        height=height, margin=dict(l=20, r=20, t=36 if title else 10, b=20),
+        title=dict(text=title, font=dict(size=13, color="#dddddd"), x=0.01) if title else None,
+        plot_bgcolor="rgba(20,22,30,1)", paper_bgcolor="rgba(13,17,23,0)",
+        font=dict(color="#cccccc"), barmode="relative",
+        legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="right", x=1, font=dict(size=10)),
+        xaxis=dict(showgrid=False, tickfont=dict(size=9, color="#888888")),
+        yaxis=dict(showgrid=True, gridcolor="rgba(120,120,120,0.15)", tickfont=dict(color="#888888")),
+    )
+    return fig
+
+
+st.markdown("---")
+try:
+    _tsf_bench_close = benchmark_df_shared["Close"].dropna()
+    _tsf_key = f"{_tsf_bench_close.index[-1]}|{float(_tsf_bench_close.iloc[-1]):.4f}|{len(ticker_dfs_shared)}"
+    with st.spinner("Building Theme Analysis Terminal..."):
+        _tsf_themes, _tsf_exts, _tsf_broad, _tsf_broad_ext, _tsf_errs = _tsf_compute_all(
+            tuple((k, tuple(v)) for k, v in INDUSTRIES.items()),
+            ticker_dfs_shared, _tsf_bench_close, _tsf_key,
+        )
+    if not _tsf_themes:
+        raise ValueError("no theme data available")
+
+    st.markdown("#### 🧭 Theme Analysis Terminal "
+                "<span style='color:#888;font-size:12px;'>(equal-weight themes vs S&P 500 · "
+                f"{len(_tsf_themes)} themes · data to {_tsf_bench_close.index[-1]:%d %b %Y})</span>",
+                unsafe_allow_html=True)
+
+    # ---- broad market regime strip -------------------------------------------------
+    if _tsf_broad is not None and len(_tsf_broad) > 10:
+        _b = _tsf_broad.iloc[-1]
+        _b_hl_up = _tsf_broad["net_hl_ema10"].iloc[-1] >= _tsf_broad["net_hl_ema10"].iloc[-2]
+        _b_summ_up = _tsf_broad["summ"].iloc[-1] >= _tsf_broad["summ"].iloc[-6]
+        _tiles = (
+            ("% > SMA50", f"{_b['above50']:.0f}%", _b["above50"] >= 50),
+            ("% > SMA200", f"{_b['above200']:.0f}%", _b["above200"] >= 50),
+            ("Stage 2 / 4", f"{_b['stage2']:.0f}% / {_b['stage4']:.0f}%", _b["stage2"] > _b["stage4"]),
+            ("Summation (5d)", "rising" if _b_summ_up else "falling", _b_summ_up),
+            ("NH-NL 10 EMA", f"{_tsf_broad['net_hl_ema10'].iloc[-1]:+.1f} {'↑' if _b_hl_up else '↓'}", _b_hl_up),
+            ("5d ±20% movers", f"{int(_b['vel_up'])} up / {int(_b['vel_dn'])} down", _b["vel_up"] >= _b["vel_dn"]),
+        )
+        for _col, (_lbl, _val, _ok) in zip(st.columns(len(_tiles)), _tiles):
+            _clr = "#00e676" if _ok else "#FF6B6B"
+            _col.markdown(
+                f"<div style='border:1px solid #333;border-radius:8px;padding:6px;text-align:center;'>"
+                f"<div style='color:#888;font-size:11px;'>Broad market · {_lbl}</div>"
+                f"<div style='color:{_clr};font-size:16px;font-weight:bold;'>{_val}</div></div>",
+                unsafe_allow_html=True,
+            )
+
+    # ---- thematic ranking -----------------------------------------------------------
+    _tsf_score_now, _tsf_fac_now = _tsf_scores(_tsf_themes, -1)
+    _tsf_score_prev, _ = _tsf_scores(_tsf_themes, -6)
+    _tsf_rows = []
+    for _name, _score in _tsf_score_now.sort_values(ascending=False).items():
+        _m, _f = _tsf_themes[_name], _tsf_fac_now.loc[_name]
+        _last = _m.iloc[-1]
+        _d5 = _score - _tsf_score_prev.get(_name, np.nan)
+        _sig = []
+        if pd.notna(_d5) and _d5 >= 15:
+            _sig.append("🚀 strengthening")
+        if pd.notna(_d5) and _d5 <= -15:
+            _sig.append("⚠️ weakening")
+        if _last["above10"] >= 90 or _last["above21"] >= 90:
+            _sig.append("🔥 overheated")
+        if len(_m) > 6 and _m["near_low"].iloc[-6] >= 40 and _m["near_low"].iloc[-6] - _last["near_low"] >= 30:
+            _sig.append("🟢 leaving lows")
+        if _last["vel_up"] >= max(2, 0.3 * _last["n"]):
+            _sig.append("⚡ momentum burst")
+        _tsf_rows.append({
+            "Theme": _name, "Stocks": int(_last["n"]), "Score": float(_score),
+            "Δ5d": None if pd.isna(_d5) else float(_d5), "Signals": " ".join(_sig),
+            "1M vs SPX %": round(_f["rel1m"], 1),
+            "%>EMA21": round(_last["above21"], 0), "%>SMA50": round(_last["above50"], 0),
+            "%>SMA200": round(_last["above200"], 0), "Stage2 %": round(_last["stage2"], 0),
+            "Stage4 %": round(_last["stage4"], 0), "Stage flow 10d": round(_last["stage_flow10"], 0),
+            "Within 15% of high": round(_last["within15"], 0),
+            "NH-NL 10EMA": round(_last["net_hl_ema10"], 1),
+            "5d ±10%": f"{int(_last['vel_up'])}/{int(_last['vel_dn'])}",
+            "Near 3M low %": round(_last["near_low"], 0),
+        })
+    _tsf_rank_df = pd.DataFrame(_tsf_rows, columns=["Theme", "Stocks", "Score", "Δ5d", "Signals", "1M vs SPX %",
+                                                     "%>EMA21", "%>SMA50", "%>SMA200", "Stage2 %", "Stage4 %",
+                                                     "Stage flow 10d", "Within 15% of high", "NH-NL 10EMA",
+                                                     "5d ±10%", "Near 3M low %"])
+    st.markdown("<div style='font-size:14px;font-weight:bold;margin:8px 0 4px;'>Thematic ranking "
+                "<span style='color:#888;font-size:12px;font-weight:normal;'>(score 0-100 = average percentile "
+                "across 9 theme metrics · Δ5d = change vs 5 sessions ago)</span></div>", unsafe_allow_html=True)
+    st.dataframe(
+        _tsf_rank_df, hide_index=True, width="stretch", height=420,
+        column_config={
+            "Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%d"),
+            "Δ5d": st.column_config.NumberColumn("Δ5d", format="%+d"),
+            "Signals": st.column_config.TextColumn("Signals", width="medium"),
+        },
+    )
+    st.caption(
+        "Score metrics: 1-month return vs S&P 500, RS A/D line 10-day change, % above EMA21 and SMA50, % Stage 2, "
+        "10-day net stage flow (Stage 2 % change minus Stage 4 % change), % within 15% of 52-week high, "
+        "summation index 5-day change and NH-NL 10 EMA (per stock). Themes with fewer than 3 stocks with data are not ranked. "
+        "🔥 = 90%+ of stocks above SMA10 or EMA21 (crowded, pullback risk) · 🟢 = near-3-month-low share fell 30+ points in 5 days "
+        "· ⚡ = 30%+ of stocks up 10%+ in 5 days."
+    )
+
+    # ---- single theme deep dive --------------------------------------------------------
+    _tsf_opts = list(_tsf_rank_df["Theme"]) + [n for n in sorted(_tsf_themes) if n not in set(_tsf_rank_df["Theme"])]
+    if _tsf_broad is not None:
+        _tsf_opts.append(_TSF_BROAD)
+    _tsf_pick = st.selectbox("Theme to analyse", _tsf_opts, index=0, key="tsf_theme_pick")
+    _tm = _tsf_broad if _tsf_pick == _TSF_BROAD else _tsf_themes[_tsf_pick]
+    _te = _tsf_broad_ext if _tsf_pick == _TSF_BROAD else _tsf_exts.get(_tsf_pick)
+    _bm = _tsf_broad
+    _vel = "20%" if _tsf_pick == _TSF_BROAD else "10%"
+    _x = _tm.index
+
+    _c1, _c2 = st.columns(2)
+    with _c1:
+        _f = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.6, 0.4], vertical_spacing=0.06)
+        _f.add_trace(go.Scatter(x=_x, y=_tm["ew"] / _tm["ew"].iloc[0] * 100, name=_tsf_pick[:28],
+                                line=dict(color="#00e676", width=2)), row=1, col=1)
+        _f.add_trace(go.Scatter(x=_x, y=_tm["bench"] / _tm["bench"].iloc[0] * 100, name="S&P 500",
+                                line=dict(color="#888888", width=1.5)), row=1, col=1)
+        _f.add_trace(go.Scatter(x=_x, y=_tm["rs_ad"] - _tm["rs_ad"].iloc[0], name="RS A/D line",
+                                line=dict(color="#378ADD", width=2)), row=2, col=1)
+        if _bm is not None and _tm is not _bm:
+            _f.add_trace(go.Scatter(x=_bm.index, y=(_bm["rs_ad"] - _bm["rs_ad"].iloc[0]) / max(_bm["n"].iloc[-1], 1) * max(_tm["n"].iloc[-1], 1),
+                                    name="Broad RS A/D (scaled)", line=dict(color="#888888", width=1, dash="dot")), row=2, col=1)
+        st.plotly_chart(_tsf_layout(_f, 360, "Equal-weight basket vs S&P 500 (=100) · RS A/D line"),
+                        width="stretch", key="tsf_fig_basket")
+    with _c2:
+        _f = go.Figure()
+        for _col_name, _lbl, _clr in (("above10", "% > SMA10", "#FF8A65"), ("above21", "% > EMA21", "#FFD54F"),
+                                      ("above50", "% > SMA50", "#378ADD"), ("above200", "% > SMA200", "#00e676")):
+            _f.add_trace(go.Scatter(x=_x, y=_tm[_col_name], name=_lbl, line=dict(color=_clr, width=1.6)))
+        if _bm is not None and _tm is not _bm:
+            _f.add_trace(go.Scatter(x=_bm.index, y=_bm["above200"], name="Broad % > SMA200",
+                                    line=dict(color="#888888", width=1, dash="dot")))
+        _f.add_hline(y=90, line=dict(color="#FF6B6B", width=1, dash="dash"))
+        _f.add_hline(y=10, line=dict(color="#00e676", width=1, dash="dash"))
+        _f.update_yaxes(range=[0, 100])
+        st.plotly_chart(_tsf_layout(_f, 360, "Theme breadth (90%+ short-term = overheated)"),
+                        width="stretch", key="tsf_fig_breadth")
+
+    _c1, _c2 = st.columns(2)
+    with _c1:
+        _f = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.65, 0.35], vertical_spacing=0.06)
+        for _k, _clr in ((1, "#9e9e9e"), (2, "#00e676"), (3, "#FFD54F"), (4, "#FF6B6B")):
+            _f.add_trace(go.Scatter(x=_x, y=_tm[f"stage{_k}"], name=f"Stage {_k}", stackgroup="st",
+                                    line=dict(width=0.5, color=_clr)), row=1, col=1)
+        _fl = _tm["stage_flow10"]
+        _f.add_trace(go.Bar(x=_x, y=_fl, name="Net stage flow 10d",
+                            marker_color=np.where(_fl >= 0, "#00e676", "#FF6B6B")), row=2, col=1)
+        st.plotly_chart(_tsf_layout(_f, 360, "Stage distribution % · net stage flow (10 sessions)"),
+                        width="stretch", key="tsf_fig_stage")
+    with _c2:
+        _f = go.Figure()
+        for _k, (_lbl, _clr) in enumerate(_TSF_ALT_BUCKETS):
+            _f.add_trace(go.Scatter(x=_x, y=_tm[f"alt{_k}"], name=_lbl, stackgroup="alt",
+                                    line=dict(width=0.5, color=_clr)))
+        st.plotly_chart(_tsf_layout(_f, 360, "Altitude: distance of each stock from its 52-week high (%)"),
+                        width="stretch", key="tsf_fig_alt")
+
+    _c1, _c2 = st.columns(2)
+    with _c1:
+        _f = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.5, 0.5], vertical_spacing=0.06,
+                           specs=[[{"secondary_y": True}], [{}]])
+        _f.add_trace(go.Scatter(x=_x, y=_tm["summ"], name="Summation", line=dict(color="#378ADD", width=2)),
+                     row=1, col=1, secondary_y=False)
+        _f.add_trace(go.Bar(x=_x, y=_tm["osc"], name="Oscillator", opacity=0.45,
+                            marker_color=np.where(_tm["osc"] >= 0, "#00e676", "#FF6B6B")), row=1, col=1, secondary_y=True)
+        _f.add_trace(go.Bar(x=_x, y=_tm["net_hl"], name="Net new highs - lows",
+                            marker_color=np.where(_tm["net_hl"] >= 0, "#00e676", "#FF6B6B")), row=2, col=1)
+        _f.add_trace(go.Scatter(x=_x, y=_tm["net_hl_ema10"], name="10 EMA", line=dict(color="#FFD54F", width=1.6)),
+                     row=2, col=1)
+        st.plotly_chart(_tsf_layout(_f, 360, "Summation & oscillator · 52-week net new highs vs lows"),
+                        width="stretch", key="tsf_fig_summ")
+    with _c2:
+        _f = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.5, 0.5], vertical_spacing=0.06)
+        _f.add_trace(go.Bar(x=_x, y=_tm["vel_up"], name=f"Up {_vel}+ in 5d", marker_color="#00e676"), row=1, col=1)
+        _f.add_trace(go.Bar(x=_x, y=-_tm["vel_dn"], name=f"Down {_vel}+ in 5d", marker_color="#FF6B6B"), row=1, col=1)
+        _f.add_trace(go.Bar(x=_x, y=_tm["up4"], name="Up 4%+ today", marker_color="#66bb6a"), row=2, col=1)
+        _f.add_trace(go.Bar(x=_x, y=-_tm["dn4"], name="Down 4%+ today", marker_color="#FF8A65"), row=2, col=1)
+        st.plotly_chart(_tsf_layout(_f, 360, f"Momentum: 5-day velocity (±{_vel}) · 4% thrust days"),
+                        width="stretch", key="tsf_fig_mom")
+
+    _c1, _c2 = st.columns(2)
+    with _c1:
+        if _te is not None and len(_te):
+            _f = go.Figure(go.Histogram(x=_te.clip(-10, 15), xbins=dict(start=-10, end=15, size=1),
+                                        marker_color="#378ADD", name="stocks"))
+            _f.add_vline(x=0, line=dict(color="#888888", width=1, dash="dash"))
+            st.plotly_chart(_tsf_layout(_f, 300, "Distribution of xATR extension from 50 SMA (today)"),
+                            width="stretch", key="tsf_fig_ext")
+            if _tsf_pick != _TSF_BROAD and len(_te) <= 40:
+                st.caption("Most extended: " + ", ".join(f"{t} {v:+.1f}" for t, v in _te.sort_values(ascending=False).head(8).items()))
+        else:
+            st.info("No xATR data for this theme.")
+        _w = _tm["within15"].iloc[-1]
+        _med = float(np.nanmedian([m["within15"].iloc[-1] for m in _tsf_themes.values()]))
+        st.markdown(f"<span style='font-size:13px;'>% of stocks within 15% of 52-week high: "
+                    f"<b style='color:{'#00e676' if _w >= _med else '#FF6B6B'};'>{_w:.0f}%</b> "
+                    f"<span style='color:#888;'>(median theme {_med:.0f}%"
+                    + (f", broad market {_bm['within15'].iloc[-1]:.0f}%" if _bm is not None else "")
+                    + ")</span></span>", unsafe_allow_html=True)
+    with _c2:
+        _f = go.Figure()
+        _f.add_trace(go.Scatter(x=_x, y=_tm["near_low"], name=_tsf_pick[:28], fill="tozeroy",
+                                line=dict(color="#FF8A65", width=2)))
+        if _bm is not None and _tm is not _bm:
+            _f.add_trace(go.Scatter(x=_bm.index, y=_bm["near_low"], name="Broad market",
+                                    line=dict(color="#888888", width=1, dash="dot")))
+        _f.update_yaxes(range=[0, 100])
+        st.plotly_chart(_tsf_layout(_f, 300, "Bottoming velocity: % of stocks within 5% of 3-month low"),
+                        width="stretch", key="tsf_fig_lows")
+
+    st.caption(
+        "Theme Analysis Terminal (ideas from The Setup Factory): equal-weight basket rebalanced daily; RS A/D line counts a stock as an "
+        "advancer when it beats the S&P 500 that day; stages use the 150-day SMA and its 20-day slope (2 = above & rising, "
+        "4 = below & falling); summation = cumulative 19/39 EMA oscillator of ratio-adjusted advances minus declines. "
+        "Rising summation and a rising RS A/D line while the broad market falls = strong theme. "
+        "Uses the same cached prices as the industry RS table, no extra download."
+        + (f" Skipped: {', '.join(_tsf_errs[:8])}{'…' if len(_tsf_errs) > 8 else ''}." if _tsf_errs else "")
+    )
+except Exception as _tsf_e:
+    st.warning(f"Theme Analysis Terminal unavailable right now: {_tsf_e}")

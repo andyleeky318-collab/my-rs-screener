@@ -198,6 +198,7 @@ SECTION_KEYWORDS = [
     "Calm in Turbulence",
     "KY v1 New Strategies",
     "Risk Mode",
+    "Theme Analysis Terminal",
 ]
 
 # The very last section to appear on the page. Its presence anywhere in the
