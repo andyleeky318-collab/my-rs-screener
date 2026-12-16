@@ -165,7 +165,7 @@ SECTION_KEYWORDS = [
     "Breakdown of Character",
     "Biggest Move Today",
     "Gap Up (",
-    "Long Bottom Wick Cluster",
+    "Long Bottom Wick Cluster (",
     "Pie Chart",
     #"ETF Ratio",
     "Pullback Setup Quality",
