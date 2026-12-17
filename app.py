@@ -95,6 +95,115 @@ def format_unavailable_reasons(failures):
         parts.append(f"{provider} unavailable ({clue})")
     return "; ".join(parts)
 
+
+# ── Shared AI fallback chain (17 Dec 2026) ─────────────────────────────────────
+# Every AI analysis tries these in order and returns the first usable answer.
+# ANY error (quota, bad key, retired model, timeout, empty answer) moves on to
+# the next entry. Entries whose secret is missing are skipped. Free tiers as of
+# Dec 2026:
+#   Gemini      GEMINI_API_KEY(_2/_3)   each model has its own daily quota
+#   Groq        GROQ_API_KEY            gpt-oss-120b / gpt-oss-20b (free Llama models retired Aug 2026)
+#   OpenRouter  OPENROUTER_API_KEY      "openrouter/free" picks a free model, never a paid one
+#   NVIDIA      NVIDIA_API_KEY          free key from build.nvidia.com
+#   Cloudflare  CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID   10,000 free Neurons a day
+#   GitHub      GITHUB_MODELS_TOKEN     kept last; GitHub reportedly retired the service in 2026
+# To add a model later, add one line below (OpenAI-compatible providers only need
+# a base URL in _AI_BASE_URLS).
+# (header emoji, label, provider, model, secret name, max_tokens multiplier for reasoning models)
+AI_PROVIDER_CHAIN = [
+    ("🟦", "Gemini 2.5 Flash [GEMINI_API_KEY]",        "gemini",     "gemini-2.5-flash",                       "GEMINI_API_KEY",       1),
+    ("🟦", "Gemini 3.5 Flash [GEMINI_API_KEY_2]",      "gemini",     "gemini-3.5-flash",                       "GEMINI_API_KEY_2",     1),
+    ("🟦", "Gemini 3.5 Flash [GEMINI_API_KEY_3]",      "gemini",     "gemini-3.5-flash",                       "GEMINI_API_KEY_3",     1),
+    ("🟦", "Gemini 3.5 Flash-Lite [GEMINI_API_KEY]",   "gemini",     "gemini-3.5-flash-lite",                  "GEMINI_API_KEY",       1),
+    ("🟦", "Gemini 3.5 Flash-Lite [GEMINI_API_KEY_2]", "gemini",     "gemini-3.5-flash-lite",                  "GEMINI_API_KEY_2",     1),
+    ("🟦", "Gemini 3.5 Flash-Lite [GEMINI_API_KEY_3]", "gemini",     "gemini-3.5-flash-lite",                  "GEMINI_API_KEY_3",     1),
+    ("🟧", "Groq / gpt-oss-120b",                      "groq",       "openai/gpt-oss-120b",                    "GROQ_API_KEY",         2),
+    ("🟧", "Groq / gpt-oss-20b",                       "groq",       "openai/gpt-oss-20b",                     "GROQ_API_KEY",         2),
+    ("🟣", "OpenRouter / free models",                 "openrouter", "openrouter/free",                        "OPENROUTER_API_KEY",   2),
+    ("🟩", "NVIDIA / Nemotron 3 Ultra",                "nvidia",     "nvidia/nemotron-3-ultra-550b-a55b",      "NVIDIA_API_KEY",       2),
+    ("🟩", "NVIDIA / Qwen4 35B",                       "nvidia",     "qwen/qwen4-35b-a3b",                     "NVIDIA_API_KEY",       2),
+    ("🟨", "Cloudflare / gpt-oss-120b",                "cloudflare", "@cf/openai/gpt-oss-120b",                "CLOUDFLARE_API_TOKEN", 2),
+    ("🟨", "Cloudflare / Llama-3.3-70b",               "cloudflare", "@cf/meta/llama-3.3-70b-instruct-fp8-fast", "CLOUDFLARE_API_TOKEN", 1),
+    ("⬜", "GitHub Models / gpt-4o-mini",              "github",     "openai/gpt-4o-mini",                     "GITHUB_MODELS_TOKEN",  1),
+]
+_AI_BASE_URLS = {
+    "groq": "https://api.groq.com/openai/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "nvidia": "https://integrate.api.nvidia.com/v1",
+    "cloudflare": "https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1",
+    "github": "https://models.github.ai/inference",
+}
+AI_CHAIN_DEADLINE_SECONDS = 100   # stay inside timed_llm's 120 s so the failure list can still be shown
+
+
+def ai_try_chain(prompt, system=None, max_tokens=600, temperature=0.4, accept=None,
+                 deadline=AI_CHAIN_DEADLINE_SECONDS):
+    """Walk AI_PROVIDER_CHAIN. -> ((emoji, label, provider), text, failures) for the first usable
+    answer, or (None, None, failures). accept(text) -> bool can reject an answer (moves on)."""
+    failures = {}
+    t0 = time.perf_counter()
+    for emoji, label, provider, model, secret, mult in AI_PROVIDER_CHAIN:
+        key = st.secrets.get(secret)
+        if not key:
+            failures[label] = f"No {secret} in secrets"
+            continue
+        left = deadline - (time.perf_counter() - t0)
+        if left < 5:
+            failures[label] = "Skipped: AI time budget used up"
+            continue
+        try:
+            if provider == "gemini":
+                from google import genai as google_genai
+                client = google_genai.Client(api_key=key, http_options={"timeout": int(min(45, left) * 1000)})
+                text = client.models.generate_content(model=model, contents=prompt).text
+            else:
+                from openai import OpenAI as OpenAIClient
+                base = _AI_BASE_URLS[provider]
+                if provider == "cloudflare":
+                    account = st.secrets.get("CLOUDFLARE_ACCOUNT_ID")
+                    if not account:
+                        failures[label] = "No CLOUDFLARE_ACCOUNT_ID in secrets"
+                        continue
+                    base = base.format(account=account)
+                headers = ({"HTTP-Referer": "https://your-app-name.streamlit.app", "X-Title": "Theme Tracker"}
+                           if provider == "openrouter" else None)
+                client = OpenAIClient(api_key=key, base_url=base, timeout=min(30, left), max_retries=0,
+                                      default_headers=headers)
+                messages = ([{"role": "system", "content": system}] if system else []) + \
+                           [{"role": "user", "content": prompt}]
+                completion = client.chat.completions.create(model=model, messages=messages,
+                                                            max_tokens=int(max_tokens * mult),
+                                                            temperature=temperature)
+                text = completion.choices[0].message.content
+            text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
+            if not text:
+                raise ValueError(f"Empty content from {label}")
+            if accept is not None and not accept(text):
+                raise ValueError("Answer not usable")
+            return (emoji, label, provider), text, failures
+        except Exception as e:
+            failures[label] = (str(e) or type(e).__name__)[:120]
+    return None, None, failures
+
+
+def ai_generate(prompt, system="You are a concise IBD-style market analyst.", max_tokens=600, temperature=0.4):
+    """Run the shared fallback chain; return the text with the usual provider header line."""
+    entry, text, failures = ai_try_chain(prompt, system=system, max_tokens=max_tokens, temperature=temperature)
+    if entry is None:
+        failure_lines = "\n".join(f"- {p}: {r}" for p, r in failures.items())
+        return f"🔴 **All AI providers failed**\n\n{failure_lines}"
+    emoji, label, provider = entry
+    if provider == "gemini":
+        return f"{emoji} **{label}**\n\n{text}"
+    tried = {p: r for p, r in failures.items() if not r.startswith("No ")}
+    if tried:
+        summary = format_unavailable_reasons(dict(list(tried.items())[:3]))
+        if len(tried) > 3:
+            summary += f"; +{len(tried) - 3} more"
+    else:
+        summary = f"{len(failures)} earlier provider(s) have no key in secrets" if failures else "first choice"
+    return f"{emoji} **{label}** *({summary})*\n\n{text}"
+
 _timing_log = {}  # module-level dict, accumulates across all call sites
 _latest_bar_dropped = False
 _latest_nan_report_log = {}
@@ -3693,105 +3802,8 @@ Respond with EXACTLY these lines, each starting with the bolded label below foll
 Be direct, name industries explicitly with the bracket format above, no fluff, no repeating the prompt. Each line's content should be 1-2 sentences max.
 """
 
-    TRANSIENT_CODES = ["503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "quota",
-                        "overloaded", "high demand", "rate_limit", "capacity", "timeout", "502", "529", "404"]
-    def is_transient(e):
-        return any(c.lower() in e.lower() for c in TRANSIENT_CODES)
-
-    failures = {}
-
-    gemini_attempts = [
-        ("Gemini 2.5 Flash [GEMINI_API_KEY]", st.secrets.get("GEMINI_API_KEY"),   "gemini-2.5-flash"),
-        ("Gemini 3.5 Flash [GEMINI_API_KEY_2]", st.secrets.get("GEMINI_API_KEY_2"), "gemini-3.5-flash"),
-        ("Gemini 3.5 Flash [GEMINI_API_KEY_3]", st.secrets.get("GEMINI_API_KEY_3"), "gemini-3.5-flash"),
-    ]
-    for gemini_label, gemini_key, gemini_model in gemini_attempts:
-        if not gemini_key:
-            failures[gemini_label] = "No key in secrets"
-            continue
-        try:
-            from google import genai as google_genai
-            client = google_genai.Client(api_key=gemini_key)
-            response = client.models.generate_content(model=gemini_model, contents=prompt)
-            return f"🟦 **{gemini_label}**\n\n{response.text}"
-        except Exception as e:
-            err = str(e)
-            if not is_transient(err):
-                failures[gemini_label] = err[:120]
-                continue
-            failures[gemini_label] = err[:120]
-
-    openrouter_key = st.secrets.get("OPENROUTER_API_KEY")
-    if openrouter_key:
-        try:
-            from openai import OpenAI as OpenAIClient
-            or_client = OpenAIClient(
-                api_key=openrouter_key, base_url="https://openrouter.ai/api/v1",
-                default_headers={"HTTP-Referer": "https://your-app-name.streamlit.app", "X-Title": "Theme Tracker"},
-            )
-            completion = or_client.chat.completions.create(
-                model="meta-llama/llama-3.1-8b-instruct",
-                messages=[{"role": "system", "content": "You are a concise IBD-style market analyst."},
-                          {"role": "user", "content": prompt}],
-                max_tokens=400, temperature=0.4,
-            )
-            summary = format_unavailable_reasons(failures)
-            return f"🟣 **OpenRouter / Llama-3.1-8b** *({summary})*\n\n{completion.choices[0].message.content}"
-        except Exception as e:
-            err = str(e)
-            if not is_transient(err):
-                return f"🔴 **OpenRouter error (non-transient)**\n\n{err}"
-            failures["OpenRouter"] = err[:120]
-    else:
-        failures["OpenRouter"] = "No OPENROUTER_API_KEY"
-
-    groq_key = st.secrets.get("GROQ_API_KEY")
-    if groq_key:
-        try:
-            from openai import OpenAI as OpenAIClient
-            groq_client = OpenAIClient(api_key=groq_key, base_url="https://api.groq.com/openai/v1")
-            completion = groq_client.chat.completions.create(
-                model="openai/gpt-oss-120b",
-                messages=[{"role": "system", "content": "You are a concise IBD-style market analyst."},
-                        {"role": "user", "content": prompt}],
-                max_tokens=700, temperature=0.4,   # was 350 — give room past reasoning tokens
-            )
-            result = completion.choices[0].message.content
-            if not result or not result.strip():
-                raise ValueError("Empty content from Groq (gpt-oss-120b)")
-            summary = format_unavailable_reasons(failures)
-            return f"🟧 **Groq / gpt-oss-120b** *({summary})*\n\n{result}"
-        except Exception as e:
-            err = str(e)
-            if not is_transient(err):
-                return f"🔴 **Groq error (non-transient)**\n\n{err}"
-            failures["Groq"] = err[:120]
-    else:
-        failures["Groq"] = "No GROQ_API_KEY"
-
-    github_token = st.secrets.get("GITHUB_MODELS_TOKEN")
-    if github_token:
-        try:
-            from openai import OpenAI as OpenAIClient
-            github_client = OpenAIClient(api_key=github_token, base_url="https://models.inference.ai.azure.com")
-            completion = github_client.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=[{"role": "system", "content": "You are a concise IBD-style market analyst."},
-                          {"role": "user", "content": prompt}],
-                max_tokens=400, temperature=0.4,
-            )
-            summary = format_unavailable_reasons(failures)
-            return f"⬜ **GitHub Models / gpt-4o-mini** *({summary})*\n\n{completion.choices[0].message.content}"
-        except Exception as e:
-            err = str(e)
-            if not is_transient(err):
-                return f"🔴 **GitHub Models error (non-transient)**\n\n{err}"
-            failures["GitHub Models"] = err[:120]
-    else:
-        failures["GitHub Models"] = "No GITHUB_MODELS_TOKEN"
-
-    failure_lines = "\n".join(f"- {p}: {r}" for p, r in failures.items())
-    return f"🔴 **All AI providers failed**\n\n{failure_lines}"
+    # Shared fallback chain (Gemini → Groq → OpenRouter free → NVIDIA → Cloudflare → GitHub), see AI_PROVIDER_CHAIN
+    return ai_generate(prompt, max_tokens=400)
 
 SECTOR_KEYWORDS = {
     "Healthcare": "#FF69B4", "Health Care": "#FF69B4", "Medical": "#FF69B4", "Medicals": "#FF69B4",
@@ -3957,7 +3969,7 @@ def parse_ai_points(raw_text):
     lines = text.split("\n")
 
     header = None
-    if lines and re.match(r'^[🟦🟧⬜🟣🔴]', lines[0].strip()):
+    if lines and re.match(r'^[🟦🟧⬜🟣🟩🟨🔴]', lines[0].strip()):
         header = lines[0].strip()
         rest_lines = lines[1:]
         while rest_lines and not rest_lines[0].strip():
@@ -7306,144 +7318,8 @@ Respond with EXACTLY these 5 lines, each starting with the bolded label below fo
 Be direct, use industry names with the bracket format above, no fluff. Each line's content should be 1-2 sentences max.
 """
 
-    TRANSIENT_CODES = [
-        "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED",
-        "quota", "overloaded", "high demand", "rate_limit",
-        "capacity", "timeout", "502", "529",
-    ]
-
-    def is_transient(error_str):
-        return any(code.lower() in error_str.lower() for code in TRANSIENT_CODES)
-
-    failures = {}
-
-    # ── Provider 1: Gemini ────────────────────────────────────────────────
-    gemini_attempts = [
-        ("Gemini 2.5 Flash [GEMINI_API_KEY]", st.secrets.get("GEMINI_API_KEY"),   "gemini-2.5-flash"),
-        ("Gemini 3.5 Flash [GEMINI_API_KEY_2]", st.secrets.get("GEMINI_API_KEY_2"), "gemini-3.5-flash"),
-        ("Gemini 3.5 Flash [GEMINI_API_KEY_3]", st.secrets.get("GEMINI_API_KEY_3"), "gemini-3.5-flash"),
-    ]
-    for gemini_label, gemini_key, gemini_model in gemini_attempts:
-        if not gemini_key:
-            failures[gemini_label] = "No key in secrets"
-            continue
-        try:
-            from google import genai as google_genai
-            client = google_genai.Client(api_key=gemini_key)
-            response = client.models.generate_content(model=gemini_model, contents=prompt)
-            return f"🟦 **{gemini_label}**\n\n{response.text}"
-        except Exception as e:
-            err = str(e)
-            if not is_transient(err):
-                failures[gemini_label] = err[:120]
-                continue
-            failures[gemini_label] = err[:120]
-
-    # ── Provider 3: OpenRouter ────────────────────────────────────────────
-    # Pay-per-token but has generous free models (look for ":free" suffix).
-    # Free models as of 2025: meta-llama/llama-3.1-8b-instruct,
-    #   mistralai/mistral-7b-instruct:free, google/gemma-3-27b-it:free
-    # Docs: openrouter.ai/docs
-    openrouter_key = st.secrets.get("OPENROUTER_API_KEY")
-    if openrouter_key:
-        try:
-            from openai import OpenAI as OpenAIClient
-            or_client = OpenAIClient(
-                api_key=openrouter_key,
-                base_url="https://openrouter.ai/api/v1",
-                default_headers={
-                    "HTTP-Referer": "https://your-app-name.streamlit.app",  # update this
-                    "X-Title": "Theme Tracker",
-                },
-            )
-            completion = or_client.chat.completions.create(
-                model="meta-llama/llama-3.1-8b-instruct",
-                messages=[
-                    {"role": "system", "content": "You are a concise IBD-style market analyst."},
-                    {"role": "user",   "content": prompt},
-                ],
-                max_tokens=600,
-                temperature=0.4,
-            )
-            result = completion.choices[0].message.content
-            summary = format_unavailable_reasons(failures)
-            return f"🟣 **OpenRouter / Llama-3.1-8b** *({summary})*\n\n{result}"
-        except Exception as e:
-            err = str(e)
-            if not is_transient(err):
-                return f"🔴 **OpenRouter error (non-transient)**\n\n{err}"
-            failures["OpenRouter"] = err[:120]
-    else:
-        failures["OpenRouter"] = "No OPENROUTER_API_KEY in secrets"
-
-# ── Provider 2: Groq ──────────────────────────────────────────────────
-    # Free tier: openai/gpt-oss-120b, mixtral-8x7b-32768, gemma2-9b-it
-    # Docs: console.groq.com/docs/openai
-    groq_key = st.secrets.get("GROQ_API_KEY")
-    if groq_key:
-        try:
-            from openai import OpenAI as OpenAIClient
-            groq_client = OpenAIClient(
-                api_key=groq_key,
-                base_url="https://api.groq.com/openai/v1",
-            )
-            completion = groq_client.chat.completions.create(
-                model="openai/gpt-oss-120b",
-                messages=[{"role": "system", "content": "You are a concise IBD-style market analyst."},
-                        {"role": "user", "content": prompt}],
-                max_tokens=700, temperature=0.4,   # was 350 — give room past reasoning tokens
-            )
-            result = completion.choices[0].message.content
-            if not result or not result.strip():
-                raise ValueError("Empty content from Groq (gpt-oss-120b)")
-            summary = format_unavailable_reasons(failures)
-            return f"🟧 **Groq / gpt-oss-120b** *({summary})*\n\n{result}"
-        except Exception as e:
-            err = str(e)
-            if not is_transient(err):
-                return f"🔴 **Groq error (non-transient)**\n\n{err}"
-            failures["Groq"] = err[:120]
-    else:
-        failures["Groq"] = "No GROQ_API_KEY in secrets"
-
-    # ── Provider 4: GitHub Models ─────────────────────────────────────────
-    # Free while in preview (as of 2025). Uses OpenAI SDK + Azure endpoint.
-    # Available models: gpt-4o, gpt-4o-mini, Phi-3, Mistral-large, Llama etc.
-    # Full list: github.com/marketplace/models
-    github_token = st.secrets.get("GITHUB_MODELS_TOKEN")
-    if github_token:
-        try:
-            from openai import OpenAI as OpenAIClient
-            github_client = OpenAIClient(
-                api_key=github_token,
-                base_url="https://models.inference.ai.azure.com",
-            )
-            completion = github_client.chat.completions.create(
-                model="gpt-4o-mini",           # or "Meta-Llama-3.1-70B-Instruct"
-                messages=[
-                    {"role": "system", "content": "You are a concise IBD-style market analyst."},
-                    {"role": "user",   "content": prompt},
-                ],
-                max_tokens=600,
-                temperature=0.4,
-            )
-            result = completion.choices[0].message.content
-            summary = format_unavailable_reasons(failures)
-            return f"⬜ **GitHub Models / gpt-4o-mini** *({summary})*\n\n{result}"
-        except Exception as e:
-            err = str(e)
-            if not is_transient(err):
-                return f"🔴 **GitHub Models error (non-transient)**\n\n{err}"
-            failures["GitHub Models"] = err[:120]
-    else:
-        failures["GitHub Models"] = "No GITHUB_MODELS_TOKEN in secrets"
-
-    # ── All providers failed ──────────────────────────────────────────────
-    failure_lines = "\n".join(f"- {p}: {r}" for p, r in failures.items())
-    return (
-        "🔴 **All AI providers failed**\n\n"
-        f"{failure_lines}"
-    )
+    # Shared fallback chain (Gemini → Groq → OpenRouter free → NVIDIA → Cloudflare → GitHub), see AI_PROVIDER_CHAIN
+    return ai_generate(prompt, max_tokens=600)
 
 def generate_group_theme_insight(tickers, section_title, session_key, extra_note="", industries_dict=None):
     if industries_dict is None:
@@ -7489,114 +7365,8 @@ Respond with EXACTLY these 3 lines, each starting with the bolded label below fo
 Be direct, name industries/tickers explicitly with the bracket format above, no fluff, no repeating the prompt. Each line's content should be 1-2 sentences max.
 """
 
-    TRANSIENT_CODES = ["503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "quota",
-                        "overloaded", "high demand", "rate_limit", "capacity", "timeout", "502", "529"]
-    def is_transient(e):
-        return any(c.lower() in e.lower() for c in TRANSIENT_CODES)
-
-    failures = {}
-
-    # ── Gemini ──
-    gemini_attempts = [
-        ("Gemini 2.5 Flash [GEMINI_API_KEY]", st.secrets.get("GEMINI_API_KEY"),   "gemini-2.5-flash"),
-        ("Gemini 3.5 Flash [GEMINI_API_KEY_2]", st.secrets.get("GEMINI_API_KEY_2"), "gemini-3.5-flash"),
-        ("Gemini 3.5 Flash [GEMINI_API_KEY_3]", st.secrets.get("GEMINI_API_KEY_3"), "gemini-3.5-flash"),
-    ]
-    for gemini_label, gemini_key, gemini_model in gemini_attempts:
-        if not gemini_key:
-            failures[gemini_label] = "No key in secrets"
-            continue
-        try:
-            from google import genai as google_genai
-            client = google_genai.Client(api_key=gemini_key)
-            response = client.models.generate_content(model=gemini_model, contents=prompt)
-            return f"🟦 **{gemini_label}**\n\n{response.text}"
-        except Exception as e:
-            err = str(e)
-            if not is_transient(err):
-                failures[gemini_label] = err[:120]
-                continue
-            failures[gemini_label] = err[:120]
-
-    # ── OpenRouter ──
-    openrouter_key = st.secrets.get("OPENROUTER_API_KEY")
-    if openrouter_key:
-        try:
-            from openai import OpenAI as OpenAIClient
-            or_client = OpenAIClient(
-                api_key=openrouter_key, base_url="https://openrouter.ai/api/v1",
-                default_headers={"HTTP-Referer": "https://your-app-name.streamlit.app", "X-Title": "Theme Tracker"},
-            )
-            completion = or_client.chat.completions.create(
-                model="meta-llama/llama-3.1-8b-instruct",
-                messages=[{"role": "system", "content": "You are a concise IBD-style market analyst."},
-                          {"role": "user", "content": prompt}],
-                max_tokens=350, temperature=0.4,
-            )
-            summary = format_unavailable_reasons(failures)
-            return f"🟣 **OpenRouter / Llama-3.1-8b** *({summary})*\n\n{completion.choices[0].message.content}"
-        except Exception as e:
-            err = str(e)
-            if not is_transient(err):
-                return f"🔴 **OpenRouter error (non-transient)**\n\n{err}"
-            failures["OpenRouter"] = err[:120]
-    else:
-        failures["OpenRouter"] = "No OPENROUTER_API_KEY"
-
-# ── Provider 2: Groq ──────────────────────────────────────────────────
-    # Free tier: openai/gpt-oss-120b, mixtral-8x7b-32768, gemma2-9b-it
-    # Docs: console.groq.com/docs/openai
-    groq_key = st.secrets.get("GROQ_API_KEY")
-    if groq_key:
-        try:
-            from openai import OpenAI as OpenAIClient
-            groq_client = OpenAIClient(
-                api_key=groq_key,
-                base_url="https://api.groq.com/openai/v1",
-            )
-            completion = groq_client.chat.completions.create(
-                model="openai/gpt-oss-120b",
-                messages=[{"role": "system", "content": "You are a concise IBD-style market analyst."},
-                        {"role": "user", "content": prompt}],
-                max_tokens=700, temperature=0.4,   # was 350 — give room past reasoning tokens
-            )
-            result = completion.choices[0].message.content
-            if not result or not result.strip():
-                raise ValueError("Empty content from Groq (gpt-oss-120b)")
-            summary = format_unavailable_reasons(failures)
-            return f"🟧 **Groq / gpt-oss-120b** *({summary})*\n\n{result}"
-        except Exception as e:
-            err = str(e)
-            if not is_transient(err):
-                return f"🔴 **Groq error (non-transient)**\n\n{err}"
-            failures["Groq"] = err[:120]
-    else:
-        failures["Groq"] = "No GROQ_API_KEY in secrets"
-
-    # ── GitHub Models ──
-    github_token = st.secrets.get("GITHUB_MODELS_TOKEN")
-    if github_token:
-        try:
-            from openai import OpenAI as OpenAIClient
-            github_client = OpenAIClient(api_key=github_token, base_url="https://models.inference.ai.azure.com")
-            completion = github_client.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=[{"role": "system", "content": "You are a concise IBD-style market analyst."},
-                          {"role": "user", "content": prompt}],
-                max_tokens=350, temperature=0.4,
-            )
-            summary = format_unavailable_reasons(failures)
-            return f"⬜ **GitHub Models / gpt-4o-mini** *({summary})*\n\n{completion.choices[0].message.content}"
-        except Exception as e:
-            err = str(e)
-            if not is_transient(err):
-                return f"🔴 **GitHub Models error (non-transient)**\n\n{err}"
-            failures["GitHub Models"] = err[:120]
-    else:
-        failures["GitHub Models"] = "No GITHUB_MODELS_TOKEN"
-
-    failure_lines = "\n".join(f"- {p}: {r}" for p, r in failures.items())
-    return f"🔴 **All AI providers failed**\n\n{failure_lines}"
+    # Shared fallback chain (Gemini → Groq → OpenRouter free → NVIDIA → Cloudflare → GitHub), see AI_PROVIDER_CHAIN
+    return ai_generate(prompt, max_tokens=350)
 
 
 def render_group_ai_insight(tickers, section_title, session_key, extra_note="", industries_dict=None):
@@ -14744,75 +14514,13 @@ def _resolve_tickers_via_ai_from_title(title):
                 out.append(tok)
         return out
 
-    for gemini_key, gemini_model in [
-        (st.secrets.get("GEMINI_API_KEY"), "gemini-2.5-flash"),
-        (st.secrets.get("GEMINI_API_KEY_2"), "gemini-3.5-flash"),
-        (st.secrets.get("GEMINI_API_KEY_3"), "gemini-3.5-flash"),
-    ]:
-        if not gemini_key:
-            continue
-        try:
-            from google import genai as google_genai
-            client = google_genai.Client(api_key=gemini_key)
-            response = client.models.generate_content(model=gemini_model, contents=prompt)
-            tickers = _parse(response.text)
-            if tickers:
-                return tickers
-        except Exception:
-            continue
-
-    openrouter_key = st.secrets.get("OPENROUTER_API_KEY")
-    if openrouter_key:
-        try:
-            from openai import OpenAI as OpenAIClient
-            or_client = OpenAIClient(
-                api_key=openrouter_key, base_url="https://openrouter.ai/api/v1",
-                default_headers={"HTTP-Referer": "https://your-app-name.streamlit.app", "X-Title": "Theme Tracker"},
-            )
-            completion = or_client.chat.completions.create(
-                model="meta-llama/llama-3.1-8b-instruct",
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=100, temperature=0.1,
-            )
-            tickers = _parse(completion.choices[0].message.content)
-            if tickers:
-                return tickers
-        except Exception:
-            pass
-
-    groq_key = st.secrets.get("GROQ_API_KEY")
-    if groq_key:
-        try:
-            from openai import OpenAI as OpenAIClient
-            groq_client = OpenAIClient(api_key=groq_key, base_url="https://api.groq.com/openai/v1")
-            completion = groq_client.chat.completions.create(
-                model="openai/gpt-oss-120b",
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=100, temperature=0.1,
-            )
-            tickers = _parse(completion.choices[0].message.content)
-            if tickers:
-                return tickers
-        except Exception:
-            pass
-
-    github_token = st.secrets.get("GITHUB_MODELS_TOKEN")
-    if github_token:
-        try:
-            from openai import OpenAI as OpenAIClient
-            github_client = OpenAIClient(api_key=github_token, base_url="https://models.inference.ai.azure.com")
-            completion = github_client.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=100, temperature=0.1,
-            )
-            tickers = _parse(completion.choices[0].message.content)
-            if tickers:
-                return tickers
-        except Exception:
-            pass
-
-    return []
+    # Shared fallback chain; an answer with no valid ticker moves on to the next model
+    try:
+        _entry, _text, _fails = ai_try_chain(prompt, system=None, max_tokens=100, temperature=0.1,
+                                             accept=lambda t: bool(_parse(t)))
+    except Exception:
+        return []
+    return _parse(_text) if _text else []
 
 @st.cache_data(ttl=86400)
 def _resolve_ibd_channel_id():
@@ -18019,81 +17727,8 @@ Keep it tight, data-driven, cite the actual % numbers, no fluff, no disclaimers.
 """
 
     def generate_finviz_rotation_report(prompt):
-        TRANSIENT_CODES = ["503","UNAVAILABLE","429","RESOURCE_EXHAUSTED","quota","overloaded","high demand","rate_limit","capacity","timeout","502","529"]
-        def is_transient(e): return any(c.lower() in e.lower() for c in TRANSIENT_CODES)
-        failures = {}
-        for label, key, model in [
-            ("Gemini 2.5 Flash [GEMINI_API_KEY]", st.secrets.get("GEMINI_API_KEY"), "gemini-2.5-flash"),
-            ("Gemini 3.5 Flash [GEMINI_API_KEY_2]", st.secrets.get("GEMINI_API_KEY_2"), "gemini-3.5-flash"),
-            ("Gemini 3.5 Flash [GEMINI_API_KEY_3]", st.secrets.get("GEMINI_API_KEY_3"), "gemini-3.5-flash"),
-        ]:
-            if not key:
-                failures[label] = "No key in secrets"; continue
-            try:
-                from google import genai as google_genai
-                client = google_genai.Client(api_key=key)
-                response = client.models.generate_content(model=model, contents=prompt)
-                return f"🟦 **{label}**\n\n{response.text}"
-            except Exception as e:
-                failures[label] = str(e)[:120]
-
-        openrouter_key = st.secrets.get("OPENROUTER_API_KEY")
-        if openrouter_key:
-            try:
-                from openai import OpenAI as OpenAIClient
-                or_client = OpenAIClient(api_key=openrouter_key, base_url="https://openrouter.ai/api/v1",
-                    default_headers={"HTTP-Referer": "https://your-app-name.streamlit.app", "X-Title": "Theme Tracker"})
-                completion = or_client.chat.completions.create(
-                    model="meta-llama/llama-3.1-8b-instruct",
-                    messages=[{"role":"system","content":"You are a concise IBD-style sector-rotation analyst."},
-                              {"role":"user","content":prompt}],
-                    max_tokens=800, temperature=0.4)
-                summary = format_unavailable_reasons(failures)
-                return f"🟣 **OpenRouter / Llama-3.1-8b** *({summary})*\n\n{completion.choices[0].message.content}"
-            except Exception as e:
-                failures["OpenRouter"] = str(e)[:120]
-        else:
-            failures["OpenRouter"] = "No OPENROUTER_API_KEY"
-
-        groq_key = st.secrets.get("GROQ_API_KEY")
-        if groq_key:
-            try:
-                from openai import OpenAI as OpenAIClient
-                groq_client = OpenAIClient(api_key=groq_key, base_url="https://api.groq.com/openai/v1")
-                completion = groq_client.chat.completions.create(
-                    model="openai/gpt-oss-120b",
-                    messages=[{"role":"system","content":"You are a concise IBD-style sector-rotation analyst."},
-                              {"role":"user","content":prompt}],
-                    max_tokens=900, temperature=0.4)
-                result = completion.choices[0].message.content
-                if not result or not result.strip():
-                    raise ValueError("Empty content from Groq")
-                summary = format_unavailable_reasons(failures)
-                return f"🟧 **Groq / gpt-oss-120b** *({summary})*\n\n{result}"
-            except Exception as e:
-                failures["Groq"] = str(e)[:120]
-        else:
-            failures["Groq"] = "No GROQ_API_KEY"
-
-        github_token = st.secrets.get("GITHUB_MODELS_TOKEN")
-        if github_token:
-            try:
-                from openai import OpenAI as OpenAIClient
-                github_client = OpenAIClient(api_key=github_token, base_url="https://models.inference.ai.azure.com")
-                completion = github_client.chat.completions.create(
-                    model="gpt-4o-mini",
-                    messages=[{"role":"system","content":"You are a concise IBD-style sector-rotation analyst."},
-                              {"role":"user","content":prompt}],
-                    max_tokens=800, temperature=0.4)
-                summary = format_unavailable_reasons(failures)
-                return f"⬜ **GitHub Models / gpt-4o-mini** *({summary})*\n\n{completion.choices[0].message.content}"
-            except Exception as e:
-                failures["GitHub Models"] = str(e)[:120]
-        else:
-            failures["GitHub Models"] = "No GITHUB_MODELS_TOKEN"
-
-        failure_lines = "\n".join(f"- {p}: {r}" for p, r in failures.items())
-        return f"🔴 **All AI providers failed**\n\n{failure_lines}"
+        # Shared fallback chain (Gemini → Groq → OpenRouter free → NVIDIA → Cloudflare → GitHub), see AI_PROVIDER_CHAIN
+        return ai_generate(prompt, system="You are a concise IBD-style sector-rotation analyst.", max_tokens=800)
 
     _finviz_sig = f"{datetime.date.today().isoformat()}_{','.join(top10_1w['Industry'].tolist())}"
     _force_finviz = st.button("🔄 Refresh Rotation Report", key="retry_finviz_rotation")
