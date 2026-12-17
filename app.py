@@ -26097,6 +26097,8 @@ def _tsf_metrics(C, H, L, bench, vel_pct):
     out["rs_ad"] = (out["rs_adv"] - out["rs_dec"]).cumsum()
 
     # breadth
+    sma5 = C.rolling(5).mean()
+    out["above5"] = pct(C > sma5, have & sma5.notna())   # "FOMO indicator" (short-term breadth)
     sma10 = C.rolling(10).mean()
     ema21 = C.ewm(span=21, adjust=False, min_periods=21).mean()
     sma50 = C.rolling(50).mean()
@@ -26156,6 +26158,31 @@ def _tsf_metrics(C, H, L, bench, vel_pct):
     return out, ext
 
 
+def _tsf_stock_table(C, H, ew, bench):
+    """Per-stock leadership inside a theme: RS new highs vs the theme's own equal-weight basket and vs the S&P 500."""
+    def nh_days(rs):
+        roll = rs.rolling(252, min_periods=120).max()
+        hit = (rs >= roll * 0.9999) & roll.notna()
+        out = {}
+        for t in rs.columns:
+            idx = np.flatnonzero(hit[t].to_numpy())
+            out[t] = float(len(hit) - 1 - idx[-1]) if len(idx) else np.nan
+        return pd.Series(out, dtype=float)
+
+    last = C.iloc[-1]
+    hi = H.rolling(252, min_periods=120).max().iloc[-1]
+    r21 = (last / C.iloc[-22] - 1) * 100
+    theme21 = (ew.iloc[-1] / ew.iloc[-22] - 1) * 100
+    df = pd.DataFrame({
+        "theme_nh_days": nh_days(C.div(ew, axis=0)),
+        "spx_nh_days": nh_days(C.div(bench, axis=0)),
+        "off_high": (last / hi - 1) * 100,
+        "r21": r21,
+        "vs_theme21": r21 - theme21,
+    })
+    return df[last.reindex(df.index).notna()]
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def _tsf_compute_all(industry_items, _ticker_dfs, _bench_close, data_key):
     """-> (themes {name: metrics}, ext {name: xATR series}, broad metrics, broad ext, errors). data_key only keys the cache."""
@@ -26169,7 +26196,7 @@ def _tsf_compute_all(industry_items, _ticker_dfs, _bench_close, data_key):
         keep = C.notna().sum() >= 60
         return C.loc[:, keep], H.loc[:, keep], L.loc[:, keep]
 
-    themes, exts, errors = {}, {}, []
+    themes, exts, tables, errors = {}, {}, {}, []
     for name, tickers in industry_items:
         try:
             raw = download_industry_ohlc(tuple(tickers))   # same key as the RS loop -> cache hit
@@ -26179,6 +26206,10 @@ def _tsf_compute_all(industry_items, _ticker_dfs, _bench_close, data_key):
                 continue
             m, e = _tsf_metrics(C, H, L, bench, 0.10)
             themes[name], exts[name] = m.iloc[-260:], e
+            try:
+                tables[name] = _tsf_stock_table(C, H, m["ew"], m["bench"])
+            except Exception:
+                pass
         except Exception as _ex:
             errors.append(f"{name} ({type(_ex).__name__})")
 
@@ -26196,7 +26227,7 @@ def _tsf_compute_all(industry_items, _ticker_dfs, _bench_close, data_key):
             broad = m.iloc[-260:]
     except Exception as _ex:
         errors.append(f"Broad Market ({type(_ex).__name__})")
-    return themes, exts, broad, broad_ext, errors
+    return themes, exts, broad, broad_ext, errors, tables
 
 
 def _tsf_factors(m, i):
@@ -26227,6 +26258,28 @@ def _tsf_scores(themes, i):
     return (df.rank(pct=True).mean(axis=1) * 100).round(0), df
 
 
+_TSF_QUAD = {"Leading": ("🟢", "#00e676"), "Improving": ("🔵", "#378ADD"),
+             "Weakening": ("🟡", "#FFD54F"), "Lagging": ("🔴", "#FF6B6B")}
+
+
+def _tsf_rotation(themes):
+    """-> (status date x theme, RS trend %, RS acceleration) for themes with 3+ stocks.
+    RS trend = theme basket / S&P 500 vs its own 50-day average (%); acceleration = 5-day change of that."""
+    s_d, a_d = {}, {}
+    for k, m in themes.items():
+        if m["n"].iloc[-1] < 3:
+            continue
+        rel = m["ew"] / m["bench"]
+        s = (rel / rel.rolling(50).mean() - 1) * 100
+        s_d[k], a_d[k] = s, s - s.shift(5)
+    S, A = pd.DataFrame(s_d), pd.DataFrame(a_d)
+    if S.empty:
+        return pd.DataFrame(), S, A
+    Q = pd.DataFrame(np.select([(S > 0) & (A > 0), S > 0, A > 0], ["Leading", "Weakening", "Improving"], "Lagging"),
+                     index=S.index, columns=S.columns).where(S.notna() & A.notna())
+    return Q, S, A
+
+
 def _tsf_layout(fig, height=280, title=None):
     fig.update_layout(
         height=height, margin=dict(l=20, r=20, t=36 if title else 10, b=20),
@@ -26245,7 +26298,7 @@ try:
     _tsf_bench_close = benchmark_df_shared["Close"].dropna()
     _tsf_key = f"{_tsf_bench_close.index[-1]}|{float(_tsf_bench_close.iloc[-1]):.4f}|{len(ticker_dfs_shared)}"
     with st.spinner("Building Theme Analysis Terminal..."):
-        _tsf_themes, _tsf_exts, _tsf_broad, _tsf_broad_ext, _tsf_errs = _tsf_compute_all(
+        _tsf_themes, _tsf_exts, _tsf_broad, _tsf_broad_ext, _tsf_errs, _tsf_tables = _tsf_compute_all(
             tuple((k, tuple(v)) for k, v in INDUSTRIES.items()),
             ticker_dfs_shared, _tsf_bench_close, _tsf_key,
         )
@@ -26332,6 +26385,64 @@ try:
         "🔥 = 90%+ of stocks above SMA10 or EMA21 (crowded, pullback risk) · 🟢 = near-3-month-low share fell 30+ points in 5 days "
         "· ⚡ = 30%+ of stocks up 10%+ in 5 days."
     )
+
+    # ---- theme rotation: leading / improving / weakening / lagging ---------------------
+    try:
+        _tsf_Q, _tsf_S, _tsf_A = _tsf_rotation(_tsf_themes)
+        _qv = _tsf_Q.dropna(how="all")
+        if len(_qv) < 20:
+            raise ValueError("not enough history")
+        _qc = pd.DataFrame({q: (_qv == q).sum(axis=1) for q in _TSF_QUAD})
+        _qn = _qv.notna().sum(axis=1).replace(0, np.nan)
+        _lead_p = float(((_qc["Leading"] / _qn).rank(pct=True)).iloc[-1] * 100)
+        _lag_p = float(((_qc["Lagging"] / _qn).rank(pct=True)).iloc[-1] * 100)
+        _counts = " · ".join(f"{_TSF_QUAD[q][0]} {int(_qc[q].iloc[-1])} {q.lower()}" for q in _TSF_QUAD)
+        st.markdown("<div style='font-size:14px;font-weight:bold;margin:12px 0 4px;'>Theme rotation "
+                    f"<span style='color:#888;font-size:12px;font-weight:normal;'>({_counts})</span></div>",
+                    unsafe_allow_html=True)
+        if _lead_p >= 90:
+            st.markdown("<span style='color:#FFD54F;font-size:13px;'>⚠️ Euphoric number of leading themes (top 10% of the "
+                        "past year): bursts like this often mark a short-term top.</span>", unsafe_allow_html=True)
+        if _lag_p >= 90:
+            st.markdown("<span style='color:#FF6B6B;font-size:13px;'>⚠️ Washout-level number of lagging themes (top 10% of the "
+                        "past year): either a quick turn soon or something bigger is in the making.</span>", unsafe_allow_html=True)
+
+        _rc1, _rc2 = st.columns([1, 1.6])
+        with _rc1:
+            _f = go.Figure()
+            for _q, (_e, _clr) in _TSF_QUAD.items():
+                _f.add_trace(go.Scatter(x=_qc.index, y=_qc[_q], name=_q, stackgroup="q", line=dict(width=0.5, color=_clr)))
+            st.plotly_chart(_tsf_layout(_f, 420, "Number of themes in each state"), width="stretch", key="tsf_fig_rot")
+        with _rc2:
+            _lb = []
+            for _t in _qv.columns:
+                _col = _qv[_t].dropna()
+                if len(_col) < 6:
+                    continue
+                _wk = list(_col.iloc[::-5].iloc[:8])          # weekly samples, newest first
+                _streak = 0
+                for _s in _wk:
+                    if _s != _wk[0]:
+                        break
+                    _streak += 1
+                _prev = _col.iloc[-6]
+                _lb.append({
+                    "Theme": _t, "State": f"{_TSF_QUAD[_wk[0]][0]} {_wk[0]}",
+                    "Weeks in state": _streak,
+                    "8-week path": "".join(_TSF_QUAD[_s][0] for _s in reversed(_wk)),
+                    "Changed (5d)": "" if _prev == _wk[0] else f"{_TSF_QUAD[_prev][0]}→{_TSF_QUAD[_wk[0]][0]}",
+                    "RS trend %": round(float(_tsf_S[_t].iloc[-1]), 2),
+                    "RS accel": round(float(_tsf_A[_t].iloc[-1]), 2),
+                })
+            _lb_df = pd.DataFrame(_lb).sort_values("RS accel", ascending=False)
+            st.dataframe(_lb_df, hide_index=True, width="stretch", height=420)
+        st.caption("RS trend = theme basket vs S&P 500 compared with its own 50-day average (above 0 = outperforming); "
+                   "RS accel = 5-day change in RS trend (speed of out/underperformance). 🟢 Leading = outperforming and "
+                   "accelerating · 🔵 Improving = still lagging but accelerating (early turn) · 🟡 Weakening = outperforming "
+                   "but slowing · 🔴 Lagging. Sorted by RS accel: themes at the top may be in the early innings of a turn. "
+                   "Path = one dot per week, oldest to newest.")
+    except Exception as _rot_e:
+        st.caption(f"Theme rotation unavailable: {_rot_e}")
 
     # ---- single theme deep dive --------------------------------------------------------
     _tsf_opts = list(_tsf_rank_df["Theme"]) + [n for n in sorted(_tsf_themes) if n not in set(_tsf_rank_df["Theme"])]
@@ -26444,6 +26555,31 @@ try:
         st.plotly_chart(_tsf_layout(_f, 300, "Bottoming velocity: % of stocks within 5% of 3-month low"),
                         width="stretch", key="tsf_fig_lows")
 
+    # ---- leaders inside the theme: RS new highs vs the theme itself ------------------
+    _tt = None if _tsf_pick == _TSF_BROAD else _tsf_tables.get(_tsf_pick)
+    if _tt is not None and len(_tt):
+        def _tsf_nh_txt(d):
+            if pd.isna(d) or d > 10:
+                return ""
+            return "✅ today" if d == 0 else f"{int(d)}d ago"
+        _lt = pd.DataFrame({
+            "Ticker": _tt.index,
+            "RS NH vs theme": [_tsf_nh_txt(d) for d in _tt["theme_nh_days"]],
+            "RS NH vs S&P": [_tsf_nh_txt(d) for d in _tt["spx_nh_days"]],
+            "RS NH before price": ["✅" if (d == 0 and o < -3) else "" for d, o in zip(_tt["spx_nh_days"], _tt["off_high"])],
+            "% off 52w high": _tt["off_high"].round(1).values,
+            "1M %": _tt["r21"].round(1).values,
+            "1M vs theme %": _tt["vs_theme21"].round(1).values,
+            "_k": _tt["theme_nh_days"].fillna(999).values,
+        }).sort_values(["_k", "1M vs theme %"], ascending=[True, False]).drop(columns="_k")
+        st.markdown("<div style='font-size:14px;font-weight:bold;margin:8px 0 4px;'>Leaders inside the theme "
+                    "<span style='color:#888;font-size:12px;font-weight:normal;'>(RS new high vs the theme's own "
+                    "equal-weight basket = true thematic leadership)</span></div>", unsafe_allow_html=True)
+        st.dataframe(_lt, hide_index=True, width="stretch", height=min(38 + 35 * len(_lt), 360))
+        st.caption("RS NH = the stock's price ratio vs the theme basket (or vs the S&P 500) is at a 52-week high, shown if within "
+                   "the last 10 sessions. RS NH before price = RS vs S&P at a new high today while price is still more than 3% "
+                   "below its 52-week high.")
+
     st.caption(
         "Theme Analysis Terminal (ideas from The Setup Factory): equal-weight basket rebalanced daily; RS A/D line counts a stock as an "
         "advancer when it beats the S&P 500 that day; stages use the 150-day SMA and its 20-day slope (2 = above & rising, "
@@ -26454,3 +26590,492 @@ try:
     )
 except Exception as _tsf_e:
     st.warning(f"Theme Analysis Terminal unavailable right now: {_tsf_e}")
+
+
+# ==============================================================================
+# BREADTH TIERS (FOMO) & RISK-ON RATIOS (added 16 Dec 2026)
+# From The Setup Factory archive (443 posts, Feb 2025 - Dec 2026):
+#   * Breadth in 3 tiers on the KNOWN_STOCKS universe: short term "FOMO
+#     indicator" (% above 5-day SMA, 85%+ = overbought FOMO, poor time to add
+#     heavy exposure), intermediate (% above 50-day, 75-80% = usual pullback
+#     zone) and long term (% above 200-day). Lasting bottoms came when
+#     intermediate AND long-term breadth were oversold together; a jump in
+#     short-term breadth from near zero to 70%+ is a thrust.
+#   * Risk-on ratios: IPO / SPY (IPOs dump before real declines), XLY / XLP,
+#     VUG / VTV, SPHB / SPY, IWM / SPY, QQQ / RSP (QQQ outperforming too much =
+#     tops, rotation away too far = lows), GLD / SPY (extremes), plus IWM vs its
+#     200-day and RSP ATR extension from its 50-day (4x+ = rotation exhausted).
+# Uses _tsf_broad (Theme Analysis Terminal above) and ticker_dfs_shared only.
+# Display-only and soft-fail.
+# ==============================================================================
+def _tsf_ohlc(sym):
+    d = ticker_dfs_shared.get(sym) if isinstance(ticker_dfs_shared, dict) else None
+    if isinstance(d, pd.DataFrame) and "Close" in d and d["Close"].notna().sum() > 60:
+        return _tsf_naive(d)
+    return None
+
+
+def _tsf_pctile(s):
+    """Where today's value sits in the series (0 = lowest, 100 = highest)."""
+    s = pd.Series(s, dtype=float).dropna()
+    return float((s <= s.iloc[-1]).mean() * 100) if len(s) else np.nan
+
+
+def _tsf_atr_ext(d, ma_len=50, atr_len=14):
+    c, h, l = d["Close"], d["High"], d["Low"]
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
+    return (c - c.rolling(ma_len).mean()) / tr.rolling(atr_len).mean()
+
+
+st.markdown("---")
+st.markdown("#### 🌡️ Breadth Tiers & Risk-On Ratios "
+            "<span style='color:#888;font-size:12px;'>(KNOWN_STOCKS universe · ideas from The Setup Factory)</span>",
+            unsafe_allow_html=True)
+
+# ---- breadth tiers -----------------------------------------------------------------
+try:
+    _bt = globals().get("_tsf_broad")
+    if not isinstance(_bt, pd.DataFrame) or len(_bt) < 30 or "above5" not in _bt:
+        raise ValueError("broad market breadth not available")
+    _bt = _bt.iloc[-252:]
+    _tiers = (("above5", "Short term · FOMO", "% > 5-day SMA", "#FF8A65"),
+              ("above50", "Intermediate", "% > 50-day SMA", "#378ADD"),
+              ("above200", "Long term", "% > 200-day SMA", "#00e676"))
+    _bnow = {k: float(_bt[k].iloc[-1]) for k, *_ in _tiers}
+    _bpct = {k: _tsf_pctile(_bt[k]) for k, *_ in _tiers}
+
+    def _tsf_tier_state(k):
+        v, p = _bnow[k], _bpct[k]
+        if k == "above5" and v >= 85:
+            return "Overbought FOMO", "#FF6B6B"
+        if k == "above50" and v >= 75:
+            return "Pullback zone (75%+)", "#FFD54F"
+        if p <= 10:
+            return "Oversold (bottom 10% of year)", "#00e676"
+        if p >= 90:
+            return "Hot (top 10% of year)", "#FFD54F"
+        return "Neutral", "#cccccc"
+
+    for _col, (_k, _name, _desc, _c) in zip(st.columns(3), _tiers):
+        _stt, _sc = _tsf_tier_state(_k)
+        _col.markdown(
+            f"<div style='border:1px solid #333;border-radius:8px;padding:8px;text-align:center;'>"
+            f"<div style='color:#888;font-size:12px;'>{_name} · {_desc}</div>"
+            f"<div style='color:{_c};font-size:26px;font-weight:bold;'>{_bnow[_k]:.0f}%</div>"
+            f"<div style='color:{_sc};font-size:13px;'>{_stt}</div>"
+            f"<div style='color:#888;font-size:11px;'>1-year percentile {_bpct[_k]:.0f}</div></div>",
+            unsafe_allow_html=True,
+        )
+    _bsig = []
+    if _bpct["above50"] <= 10 and _bpct["above200"] <= 10:
+        _bsig.append("🟢 Intermediate and long-term breadth are oversold together: where lasting bottoms formed historically.")
+    elif _bpct["above50"] <= 10 or _bpct["above5"] <= 10:
+        _bsig.append("Short/intermediate breadth oversold but long-term breadth is not: bounces likely, lasting lows usually need long-term breadth oversold too.")
+    _b5 = _bt["above5"]
+    if len(_b5) > 10 and _b5.iloc[-10:].min() <= 20 and _b5.iloc[-1] >= 70:
+        _bsig.append("🚀 Short-term breadth thrust: from 20% or less to 70%+ within 10 sessions, often a reversal that lasts.")
+    if _bnow["above5"] >= 85:
+        _bsig.append("⚠️ Peak FOMO: new breakouts fail more often; avoid adding heavy exposure (unless coming off a major low).")
+    st.markdown("<div style='font-size:13px;margin:6px 0;'>" + ("<br>".join(_bsig) if _bsig else
+                "<span style='color:#888;'>No breadth extreme today.</span>") + "</div>", unsafe_allow_html=True)
+    _f = go.Figure()
+    for _k, _name, _desc, _c in _tiers:
+        _f.add_trace(go.Scatter(x=_bt.index, y=_bt[_k], name=f"{_name} ({_desc})", line=dict(color=_c, width=1.6)))
+    _f.add_hline(y=85, line=dict(color="#FF6B6B", width=1, dash="dash"))
+    _f.add_hline(y=75, line=dict(color="#FFD54F", width=1, dash="dot"))
+    _f.update_yaxes(range=[0, 100])
+    st.plotly_chart(_tsf_layout(_f, 320, "Breadth tiers, past year (red dash 85% = FOMO overbought, yellow dot 75% = 50-day pullback zone)"),
+                    width="stretch", key="tsf_fig_tiers")
+    st.caption("Oversold / hot use this universe's own past-year range (the source uses the Nasdaq Composite, so absolute "
+               "oversold levels differ); the 85% and 75% lines are the source's fixed levels.")
+except Exception as _bt_e:
+    st.warning(f"Breadth tiers unavailable right now: {_bt_e}")
+
+# ---- risk-on ratios ----------------------------------------------------------------
+_TSF_RATIO_PAIRS = (
+    ("IPO", "SPY", "IPOs vs S&P 500", False),
+    ("XLY", "XLP", "Discretionary vs Staples", False),
+    ("VUG", "VTV", "Growth vs Value", False),
+    ("SPHB", "SPY", "High beta vs S&P 500", False),
+    ("IWM", "SPY", "Small caps vs S&P 500", False),
+    ("QQQ", "RSP", "Nasdaq-100 vs equal-weight S&P", False),
+    ("GLD", "SPY", "Gold vs S&P 500", True),     # inverted: gold lagging = risk-on
+)
+try:
+    _rr, _rs = [], []
+    for _a, _b, _lbl, _inv in _TSF_RATIO_PAIRS:
+        _da, _db = _tsf_ohlc(_a), _tsf_ohlc(_b)
+        if _da is None or _db is None:
+            continue
+        _r = (_da["Close"] / _db["Close"]).dropna()
+        if len(_r) < 60:
+            continue
+        _ma = _r.rolling(50).mean()
+        _above = bool(_r.iloc[-1] > _ma.iloc[-1])
+        _on = (not _above) if _inv else _above
+        _p = _tsf_pctile(_r.iloc[-252:])
+        _c5 = (_r.iloc[-1] / _r.iloc[-6] - 1) * 100
+        _c20 = (_r.iloc[-1] / _r.iloc[-21] - 1) * 100
+        _note = ""
+        if _a == "IPO" and _c5 <= -5:
+            _note = "⚠️ IPOs dumping vs S&P: often an early risk-off sign"
+        elif _a == "QQQ" and _p >= 95:
+            _note = "⚠️ QQQ outperforming too much: short-term tops often form here"
+        elif _a == "QQQ" and _p <= 5:
+            _note = "🟢 Rotation away from QQQ stretched: lows often form here"
+        elif _a == "GLD" and _p <= 5:
+            _note = "Gold at extreme underperformance: gold often bottoms"
+        elif _a == "GLD" and _p >= 95:
+            _note = "🟢 Gold outperforming excessively: the market often bottoms"
+        _rr.append({"Ratio": f"{_a} / {_b}", "What": _lbl, "Risk-on": "✅" if _on else "❌",
+                    "vs 50d avg": "above" if _above else "below", "5d %": round(_c5, 1), "20d %": round(_c20, 1),
+                    "1y percentile": round(_p, 0), "Signal": _note})
+        _rs.append((f"{_a}/{_b}", _r.iloc[-252:], _ma.iloc[-252:], _on))
+    if not _rr:
+        raise ValueError("none of the ratio ETFs are in the downloaded data")
+    _n_on = sum(1 for r in _rr if r["Risk-on"] == "✅")
+    _on_c = "#00e676" if _n_on / len(_rr) >= 0.6 else ("#FF6B6B" if _n_on / len(_rr) <= 0.4 else "#FFD54F")
+    st.markdown(f"<div style='font-size:14px;font-weight:bold;margin:12px 0 4px;'>Risk-on ratios "
+                f"<span style='color:{_on_c};'>({_n_on} of {len(_rr)} risk-on)</span></div>", unsafe_allow_html=True)
+    st.dataframe(pd.DataFrame(_rr), hide_index=True, width="stretch")
+
+    _x1, _x2 = st.columns(2)
+    _iwm = _tsf_ohlc("IWM")
+    if _iwm is not None and len(_iwm) > 200:
+        _ic = _iwm["Close"].dropna()
+        _i200 = _ic.rolling(200).mean()
+        _below = (_ic < _i200)
+        _run = 0
+        for _v in reversed(_below.iloc[-260:].tolist()):
+            if _v != _below.iloc[-1]:
+                break
+            _run += 1
+        _x1.markdown(f"<div style='border:1px solid #333;border-radius:8px;padding:8px;'>"
+                     f"<b>Small caps (IWM) vs 200-day SMA:</b> "
+                     f"<span style='color:{'#FF6B6B' if _below.iloc[-1] else '#00e676'};'>"
+                     f"{'below' if _below.iloc[-1] else 'above'} for {_run} day(s)</span> "
+                     f"({(_ic.iloc[-1] / _i200.iloc[-1] - 1) * 100:+.1f}%)<br>"
+                     f"<span style='color:#888;font-size:12px;'>Several days below the 200-day is a character change in risk "
+                     f"appetite; a reclaim is a strong risk-on signal.</span></div>", unsafe_allow_html=True)
+    _rsp = _tsf_ohlc("RSP")
+    if _rsp is not None and {"High", "Low"} <= set(_rsp.columns):
+        _rx = _tsf_atr_ext(_rsp).dropna()
+        if len(_rx):
+            _rxv = float(_rx.iloc[-1])
+            _x2.markdown(f"<div style='border:1px solid #333;border-radius:8px;padding:8px;'>"
+                         f"<b>RSP extension from 50-day SMA:</b> "
+                         f"<span style='color:{'#FF6B6B' if _rxv >= 4 else '#cccccc'};'>{_rxv:+.1f}× ATR</span><br>"
+                         f"<span style='color:#888;font-size:12px;'>4× ATR or more = rotation is straining to hold the market "
+                         f"up; the market usually tops and chops short term as it exhausts.</span></div>", unsafe_allow_html=True)
+
+    _ncol = 4
+    _nrow = int(np.ceil(len(_rs) / _ncol))
+    _f = make_subplots(rows=_nrow, cols=_ncol, subplot_titles=[s[0] for s in _rs],
+                       vertical_spacing=0.18, horizontal_spacing=0.05)
+    for _i, (_lbl, _r, _ma, _on) in enumerate(_rs):
+        _rw, _cl = _i // _ncol + 1, _i % _ncol + 1
+        _f.add_trace(go.Scatter(x=_r.index, y=_r, line=dict(color="#00e676" if _on else "#FF6B6B", width=1.5),
+                                showlegend=False), row=_rw, col=_cl)
+        _f.add_trace(go.Scatter(x=_ma.index, y=_ma, line=dict(color="#888888", width=1, dash="dot"),
+                                showlegend=False), row=_rw, col=_cl)
+    _tsf_layout(_f, 210 * _nrow + 40)
+    _f.update_annotations(font=dict(size=11, color="#cccccc"))
+    _f.update_xaxes(showticklabels=False)
+    _f.update_yaxes(showticklabels=False, showgrid=False)
+    st.plotly_chart(_f, width="stretch", key="tsf_fig_ratios")
+    st.caption("Each ratio = first ETF / second ETF, past year, grey dotted = 50-day average; green line = pointing risk-on. "
+               "Rising IPO, discretionary, growth, high-beta and small-cap ratios = speculative appetite (risk-on).")
+except Exception as _rr_e:
+    st.warning(f"Risk-on ratios unavailable right now: {_rr_e}")
+
+
+# ==============================================================================
+# REGIME SCORE, DISPERSION / CORRELATION & TITANIC-STYLE WARNING (added 16 Dec 2026)
+# From The Setup Factory archive:
+#   * 0-100 regime score in 4 regimes (Defensive 0-44, Caution 45-64, Tactical
+#     bull 65-84, Euphoric 85-100) built from trend, trend momentum, breadth,
+#     breadth momentum, credit, VIX and a risk-on gauge. The source's exact
+#     weights are unpublished: this is a reconstruction, NOT backtested. Rules
+#     used from the source's backtests: the first flip to Tactical bull is the
+#     entry signal (about 25 days to the first euphoric reading on average); a
+#     full score late in a trend tends to precede a cool-off, early in a trend it
+#     is a thrust; frequent flips between bullish and caution = vulnerable
+#     market; a big sudden drop in score = cracks, sideways or lower short term.
+#   * Dispersion / correlation across KNOWN_STOCKS: a high ratio is the ideal
+#     swing environment but extremes do not last; correlation spikes at bottoms.
+#   * Titanic-style warning: S&P 500 near its 52-week high while many stocks
+#     make new 52-week lows (Hindenburg / Titanic rules on this universe).
+# Only new data: HYG, IEF and ^VIX (small cached download, soft-fail; when it
+# fails the credit / VIX parts drop out and the score is rescaled).
+# Display-only and soft-fail.
+# ==============================================================================
+_TSF_REGIMES = ((85, "Euphoric", "#B388FF"), (65, "Tactical bull", "#00e676"),
+                (45, "Caution", "#FFD54F"), (0, "Defensive", "#FF6B6B"))
+_TSF_REGIME_W = {"Trend": 20, "Trend momentum": 15, "Breadth": 20, "Breadth momentum": 15,
+                 "Credit": 10, "VIX": 5, "Risk-on gauge": 15}
+
+
+def _tsf_regime_of(score):
+    for lo, name, clr in _TSF_REGIMES:
+        if score >= lo:
+            return name, clr
+    return "Defensive", "#FF6B6B"
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _tsf_extra_download():
+    raw = yf_download_batched(["HYG", "IEF", "^VIX"], period="2y", interval="1d", progress=False, auto_adjust=True)
+    out = {}
+    for s in ("HYG", "IEF", "^VIX"):
+        try:
+            c = raw["Close"][s].dropna()
+            if len(c) > 60:
+                out[s] = _tsf_naive(c.astype(float))
+        except Exception:
+            pass
+    return out
+
+
+def _tsf_regime_history(broad, extra):
+    """-> (score Series 0-100, {category: Series 0-1}, {category: [(check, Series)]}) on broad's dates."""
+    idx = broad.index
+
+    def cmp(a, b):
+        a, b = a.reindex(idx), b.reindex(idx)
+        return (a > b).astype(float).where(a.notna() & b.notna())
+
+    def close(sym):
+        d = _tsf_ohlc(sym)
+        return None if d is None else d["Close"].dropna()
+
+    checks = {k: [] for k in _TSF_REGIME_W}
+    spy, qqq = close("SPY"), close("QQQ")
+    if spy is not None:
+        e21, s50, s200 = spy.ewm(span=21, adjust=False).mean(), spy.rolling(50).mean(), spy.rolling(200).mean()
+        checks["Trend"] += [("SPY > EMA21", cmp(spy, e21)), ("SPY > SMA50", cmp(spy, s50)), ("SPY > SMA200", cmp(spy, s200))]
+        checks["Trend momentum"] += [("SPY 20-day return > 0", cmp(spy / spy.shift(20), pd.Series(1.0, index=spy.index))),
+                                     ("EMA21 rising (5d)", cmp(e21, e21.shift(5))),
+                                     ("SMA50 rising (10d)", cmp(s50, s50.shift(10)))]
+    if qqq is not None:
+        checks["Trend"].append(("QQQ > SMA50", cmp(qqq, qqq.rolling(50).mean())))
+    half = pd.Series(50.0, index=idx)
+    checks["Breadth"] += [("% > SMA50 ≥ 50", cmp(broad["above50"], half - 1e-9)),
+                          ("% > SMA200 ≥ 50", cmp(broad["above200"], half - 1e-9)),
+                          ("Stage 2 % > Stage 4 %", cmp(broad["stage2"], broad["stage4"]))]
+    zero = pd.Series(0.0, index=idx)
+    checks["Breadth momentum"] += [("Summation rising (5d)", cmp(broad["summ"], broad["summ"].shift(5))),
+                                   ("Oscillator > 0", cmp(broad["osc"], zero)),
+                                   ("NH-NL 10 EMA > 0", cmp(broad["net_hl_ema10"], zero))]
+    if "HYG" in extra and "IEF" in extra:
+        cr = (extra["HYG"] / extra["IEF"]).dropna()
+        checks["Credit"] += [("HYG / IEF > SMA50 (spreads calm)", cmp(cr, cr.rolling(50).mean())),
+                             ("HYG / IEF 20-day change > 0", cmp(cr, cr.shift(20)))]
+    if "^VIX" in extra:
+        vx = extra["^VIX"]
+        checks["VIX"] += [("VIX < 20", cmp(pd.Series(20.0, index=vx.index), vx)),
+                          ("VIX < its SMA20", cmp(vx.rolling(20).mean(), vx))]
+    _ron = []
+    for a, b, _lbl, inv in _TSF_RATIO_PAIRS:
+        ca, cb = close(a), close(b)
+        if ca is None or cb is None:
+            continue
+        r = (ca / cb).dropna()
+        ma = r.rolling(50).mean()
+        _ron.append((f"{a}/{b} on risk-on side of SMA50", cmp(ma, r) if inv else cmp(r, ma)))
+    checks["Risk-on gauge"] += _ron
+
+    cats = {}
+    for k, lst in checks.items():
+        if lst:
+            cats[k] = pd.concat([s for _, s in lst], axis=1).mean(axis=1, skipna=True)
+    num = sum(cats[k].fillna(0) * _TSF_REGIME_W[k] for k in cats)
+    den = sum(cats[k].notna().astype(float) * _TSF_REGIME_W[k] for k in cats)
+    score = (num / den.replace(0, np.nan) * 100).round(0)
+    return score, cats, checks
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _tsf_disp_corr(_ticker_dfs, data_key, win=21):
+    """Average pairwise correlation (from the variance of the equal-weight basket), dispersion (cross-sectional
+    std of daily returns, %) and their ratio, over a rolling window. data_key only keys the cache."""
+    closes = {t: _tsf_naive(d)["Close"] for t, d in (_ticker_dfs or {}).items()
+              if isinstance(d, pd.DataFrame) and "Close" in d and not str(t).startswith("^")}
+    C = pd.DataFrame(closes).astype(float).sort_index()
+    C = C.loc[:, C.notna().sum() >= 150]
+    R = C.pct_change(fill_method=None).iloc[-320:].clip(-0.5, 0.5)
+    sd = R.rolling(win, min_periods=15).std()
+    sp = R.mean(axis=1).rolling(win, min_periods=15).std()
+    n = sd.notna().sum(axis=1).astype(float)
+    s_sum, s_sq = sd.sum(axis=1), (sd ** 2).sum(axis=1)
+    corr = ((n ** 2 * sp ** 2 - s_sq) / (s_sum ** 2 - s_sq).replace(0, np.nan)).clip(-1, 1)
+    disp = R.std(axis=1).rolling(win, min_periods=15).mean() * 100
+    out = pd.DataFrame({"corr": corr, "disp": disp})
+    out["ratio"] = out["disp"] / out["corr"].clip(lower=0.02)
+    return out.dropna().iloc[-252:]
+
+
+st.markdown("---")
+st.markdown("#### 🧮 Regime Score, Dispersion & Titanic Warning "
+            "<span style='color:#888;font-size:12px;'>(ideas from The Setup Factory · reconstruction, not backtested)</span>",
+            unsafe_allow_html=True)
+
+# ---- regime score -------------------------------------------------------------------
+try:
+    _rb = globals().get("_tsf_broad")
+    if not isinstance(_rb, pd.DataFrame) or len(_rb) < 60:
+        raise ValueError("broad market breadth not available")
+    try:
+        _rx_extra = _tsf_extra_download()
+    except Exception:
+        _rx_extra = {}
+    _rsc, _rcats, _rchecks = _tsf_regime_history(_rb, _rx_extra)
+    _rsc = _rsc.dropna().iloc[-252:]
+    if len(_rsc) < 30:
+        raise ValueError("not enough history for the score")
+    _s_now = float(_rsc.iloc[-1])
+    _rg, _rc = _tsf_regime_of(_s_now)
+    _bull = _rsc >= 65
+    _cycle = 0
+    if _bull.iloc[-1]:
+        for _v in reversed(_bull.tolist()):
+            if not _v:
+                break
+            _cycle += 1
+    _flips = int((_bull.iloc[-40:].astype(int).diff().abs() == 1).sum())
+    _full = 0
+    for _v in reversed((_rsc >= 99.5).tolist()):
+        if not _v:
+            break
+        _full += 1
+    _drop3 = float(_rsc.iloc[-4] - _s_now) if len(_rsc) > 4 else 0.0
+
+    _g1, _g2 = st.columns([1, 2.2])
+    with _g1:
+        st.markdown(
+            f"<div style='border:1px solid {_rc};border-radius:10px;padding:12px;text-align:center;'>"
+            f"<div style='color:#888;font-size:12px;'>Regime score today</div>"
+            f"<div style='color:{_rc};font-size:40px;font-weight:bold;'>{_s_now:.0f}</div>"
+            f"<div style='color:{_rc};font-size:16px;font-weight:bold;'>{_rg}</div>"
+            f"<div style='color:#888;font-size:11px;'>Defensive 0-44 · Caution 45-64 · Tactical bull 65-84 · Euphoric 85-100</div>"
+            f"</div>", unsafe_allow_html=True)
+        _notes = []
+        if _cycle:
+            _notes.append(f"Day <b>{_cycle}</b> of the bullish cycle (score 65+); the source's average from the first "
+                          f"Tactical bull to the first euphoric reading was 25 days.")
+        if _bull.iloc[-1] and _cycle == 1:
+            _notes.append("🟢 First Tactical bull reading after Caution/Defensive: the source's best entry signal "
+                          "(test the market with progressive exposure).")
+        if _full:
+            _notes.append(("⚠️ Full score late in the trend: a cool-off often follows within days; sell into strength."
+                           if _cycle > 25 else
+                           "🚀 Full score early in the trend: usually a thrust, not a sell signal.")
+                          + f" ({_full} day(s) in a row at 100)")
+        if _flips >= 4:
+            _notes.append(f"⚠️ {_flips} flips between bullish and Caution/Defensive in 40 sessions: an indecisive, "
+                          "vulnerable market prone to a bigger correction.")
+        if _drop3 >= 25:
+            _notes.append(f"⚠️ Score fell {_drop3:.0f} points in 3 sessions: sudden cracks, usually sideways or lower short term.")
+        if _rg == "Defensive":
+            _notes.append("Most sharp declines happen from a Defensive (or Caution) regime: take it easy.")
+        st.markdown("<div style='font-size:12.5px;margin-top:6px;'>" + "<br>".join(_notes) + "</div>", unsafe_allow_html=True)
+    with _g2:
+        _f = go.Figure()
+        for (_lo, _nm, _cl), _hi in zip(_TSF_REGIMES, (100, 85, 65, 45)):
+            _f.add_hrect(y0=_lo, y1=_hi, fillcolor=_cl, opacity=0.08, line_width=0)
+        _f.add_trace(go.Scatter(x=_rsc.index, y=_rsc, name="Regime score", line=dict(color="#dddddd", width=1.8)))
+        _f.add_trace(go.Scatter(x=_rsc.index, y=_rsc.where(_rsc >= 99.5), mode="markers", name="Full score",
+                                marker=dict(color="#B388FF", size=7)))
+        _f.update_yaxes(range=[0, 100])
+        st.plotly_chart(_tsf_layout(_f, 300, "Regime score, past year"), width="stretch", key="tsf_fig_regime")
+
+    _crow = []
+    for _k, _w in _TSF_REGIME_W.items():
+        _lst = _rchecks.get(_k) or []
+        if not _lst:
+            _crow.append({"Part": _k, "Weight": _w, "Score %": None, "Checks": "no data (left out, score rescaled)"})
+            continue
+        _parts = []
+        for _nm, _sr in _lst:
+            _v = _sr.reindex(_rsc.index).iloc[-1]
+            _parts.append(f"{'✅' if _v == 1 else ('❌' if _v == 0 else '—')} {_nm}")
+        _cv = _rcats[_k].reindex(_rsc.index).iloc[-1]
+        _crow.append({"Part": _k, "Weight": _w, "Score %": None if pd.isna(_cv) else round(float(_cv) * 100),
+                      "Checks": " · ".join(_parts)})
+    st.dataframe(pd.DataFrame(_crow), hide_index=True, width="stretch",
+                 column_config={"Checks": st.column_config.TextColumn("Checks", width="large")})
+    st.caption("Score = weighted share of checks met (weights in the table). Rebuilt from the inputs the source names; its "
+               "real weights and its proprietary risk-on gauge are unpublished, so treat levels as approximate. "
+               "Breadth parts use the KNOWN_STOCKS universe; credit = HYG vs IEF (falling = spreads widening).")
+except Exception as _rg_e:
+    st.warning(f"Regime score unavailable right now: {_rg_e}")
+
+# ---- dispersion vs correlation ---------------------------------------------------------
+try:
+    _dk = f"{benchmark_df_shared['Close'].dropna().index[-1]}|{len(ticker_dfs_shared)}"
+    _dc = _tsf_disp_corr(ticker_dfs_shared, _dk)
+    if len(_dc) < 30:
+        raise ValueError("not enough history")
+    _pc_c, _pc_r = _tsf_pctile(_dc["corr"]), _tsf_pctile(_dc["ratio"])
+    _dsig = []
+    if _pc_r >= 90:
+        _dsig.append("⚠️ Dispersion/correlation ratio in the top 10% of the year: the ideal stock-picking environment, "
+                     "but extremes like this do not last (the source flagged tops here).")
+    if _pc_c >= 90:
+        _dsig.append("🟢 Correlation spiking (top 10% of the year): stocks moving together on fear; bottoms form when "
+                     "correlation spikes enough.")
+    if len(_dc) > 10 and _dc["ratio"].iloc[-1] < _dc["ratio"].iloc[-11] * 0.8 and _dc["corr"].iloc[-1] > _dc["corr"].iloc[-11]:
+        _dsig.append("⚠️ Ratio falling fast while correlation rises: the pattern seen as weakness starts.")
+    st.markdown("<div style='font-size:14px;font-weight:bold;margin:12px 0 4px;'>Dispersion vs correlation "
+                f"<span style='color:#888;font-size:12px;font-weight:normal;'>(21-day · correlation {_dc['corr'].iloc[-1]:.2f}, "
+                f"percentile {_pc_c:.0f} · ratio percentile {_pc_r:.0f})</span></div>", unsafe_allow_html=True)
+    if _dsig:
+        st.markdown("<div style='font-size:13px;'>" + "<br>".join(_dsig) + "</div>", unsafe_allow_html=True)
+    _f = make_subplots(specs=[[{"secondary_y": True}]])
+    _f.add_trace(go.Scatter(x=_dc.index, y=_dc["ratio"], name="Dispersion / correlation", line=dict(color="#00e676", width=2)),
+                 secondary_y=False)
+    _f.add_trace(go.Scatter(x=_dc.index, y=_dc["corr"], name="Avg correlation", line=dict(color="#FF6B6B", width=1.4)),
+                 secondary_y=True)
+    _f.add_trace(go.Scatter(x=_dc.index, y=_dc["disp"] / 10, name="Dispersion % (÷10)",
+                            line=dict(color="#378ADD", width=1, dash="dot")), secondary_y=True)
+    st.plotly_chart(_tsf_layout(_f, 300, "Dispersion / correlation (left) · correlation and dispersion (right)"),
+                    width="stretch", key="tsf_fig_disp")
+    st.caption("Correlation = average pairwise 21-day correlation of daily returns in KNOWN_STOCKS (estimated from the "
+               "equal-weight basket's variance); dispersion = average cross-sectional spread of daily returns. Low "
+               "correlation = stocks move on their own merit.")
+except Exception as _dc_e:
+    st.warning(f"Dispersion vs correlation unavailable right now: {_dc_e}")
+
+# ---- Titanic-style warning ----------------------------------------------------------------
+try:
+    _tb = globals().get("_tsf_broad")
+    if not isinstance(_tb, pd.DataFrame) or len(_tb) < 30:
+        raise ValueError("broad market breadth not available")
+    _spx = _tsf_naive(benchmark_df_shared["Close"].astype(float)).dropna()
+    _near = (_spx >= 0.97 * _spx.rolling(252, min_periods=200).max()).reindex(_tb.index, fill_value=False)
+    _nh_p = _tb["nh"] / _tb["n"].replace(0, np.nan) * 100
+    _nl_p = _tb["nl"] / _tb["n"].replace(0, np.nan) * 100
+    _hind = _near & (_nh_p >= 2.2) & (_nl_p >= 2.2) & (_tb["nh"] <= 2 * _tb["nl"]) & (_tb["osc"] < 0)
+    _tita = _near & (_tb["nl"] > _tb["nh"]) & (_nl_p >= 1)
+    _sig = (_hind | _tita).iloc[-252:]
+    _n30 = int(_sig.iloc[-30:].sum())
+    _last = _sig[_sig].index[-1] if _sig.any() else None
+    _tc = "#FF6B6B" if _n30 >= 2 else ("#FFD54F" if _n30 == 1 else "#00e676")
+    _ttxt = ("Cluster of warnings in the last 30 sessions: be careful, the source treats this as a call to tighten up."
+             if _n30 >= 2 else ("One warning in the last 30 sessions: watch for a second one." if _n30 == 1 else
+                                "No warning in the last 30 sessions."))
+    st.markdown("<div style='font-size:14px;font-weight:bold;margin:12px 0 4px;'>Titanic-style warning "
+                f"<span style='color:{_tc};'>({_n30} in last 30 sessions)</span> "
+                f"<span style='color:#888;font-size:12px;font-weight:normal;'>last fired: "
+                f"{_last.strftime('%d %b %Y') if _last is not None else 'not in the past year'}</span></div>"
+                f"<div style='font-size:13px;color:{_tc};'>{_ttxt}</div>", unsafe_allow_html=True)
+    _sx = _spx.reindex(_sig.index)
+    _f = go.Figure()
+    _f.add_trace(go.Scatter(x=_sx.index, y=_sx, name="S&P 500", line=dict(color="#cccccc", width=1.5)))
+    _f.add_trace(go.Scatter(x=_sx.index, y=_sx.where(_sig), mode="markers", name="Warning day",
+                            marker=dict(color="#FF6B6B", size=8, symbol="triangle-down")))
+    st.plotly_chart(_tsf_layout(_f, 280, "S&P 500 with Titanic-style warning days"), width="stretch", key="tsf_fig_titanic")
+    st.caption("Warning = S&P 500 within 3% of its 52-week high AND either (Hindenburg-style) 2.2%+ of stocks at new 52-week "
+               "highs and 2.2%+ at new lows, highs no more than twice the lows and the oscillator below 0, or (Titanic-style) "
+               "more new lows than new highs with 1%+ at new lows. Computed on KNOWN_STOCKS, not the NYSE, so it is an approximation.")
+except Exception as _ti_e:
+    st.warning(f"Titanic-style warning unavailable right now: {_ti_e}")
