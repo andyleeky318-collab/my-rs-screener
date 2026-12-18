@@ -22676,7 +22676,7 @@ def _compute_secular_bull_bear(ticker_dfs, tickers, ref_date):
 # KNOWN_STOCKS whose LATEST CLOSE is above that date's High, and % whose
 # latest close is below that date's Low. Denominator = stocks with a bar on
 # that date. Read-only, same ticker_dfs_shared data, own soft-fail.
-SECULAR_BB_TABLE_DATES = [datetime.date(2026, 11, 5), datetime.date(2026, 11, 20), datetime.date(2026, 11, 23)]
+SECULAR_BB_TABLE_DATES = [datetime.date(2026, 12, 17), datetime.date(2026, 11, 5), datetime.date(2026, 11, 20), datetime.date(2026, 11, 23)]
 
 
 def _secular_bb_high_low_pcts(ticker_dfs, tickers, ref_date):
