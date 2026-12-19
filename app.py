@@ -27111,7 +27111,7 @@ try:
     if len(_spyrsi) < 60:
         raise ValueError(f"only {len(_spyrsi)} days of SPY RSI")
     _spyrsi_pct = float((_spyrsi < 50).mean() * 100)
-    _spyrsi_c = "#00e676" if _spyrsi_pct < 50 else "#FF6B6B"
+    _spyrsi_c = "#00e676" if _spyrsi_pct > 50 else "#FF6B6B"
     st.markdown("---")
     st.markdown("<div style='font-size:14px;font-weight:bold;margin:12px 0 4px;'>SPY RSI(2) "
                 f"<span style='color:{_spyrsi_c};'>({_spyrsi_pct:.0f}% below 50)</span> "
@@ -27133,7 +27133,7 @@ except Exception as _spyrsi_e:
 
 # ==============================================================================
 # SetupAlpha MR (RSI2 + Bollinger limit) — setup / exit / stop ticker badges
-# Self-contained: reads ticker_dfs_shared (already downloaded), own names (_samr*), own 1-hour cache, touches nothing else.
+# Self-contained: own unadjusted price download (cached 1 hour, see _samr_download), own names (_samr*), touches nothing else.
 # Rules = backtest_fronttest engine bt/setupalpha_mr.py with saved run 20261218_234516_setupalpha_mr_star_min20_stop10close
 # (10 slots x 10 % of equity) and docs/pine/setupalpha_mr.pine:
 #   Setup  close > SMA200, SMA200 rising, SMA50 > SMA100, RSI(2) < 50, SPY RSI(2) < 50, close >= $20, ADR(20) 2-10 %,
@@ -27219,7 +27219,7 @@ def _samr_walk(O, L, C, R, setup, lim, first):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _samr_scan(_ticker_dfs, data_key):
-    """-> (last date, setups [(sym, limit, close, rsi2, score)], exits [(sym, entry, close, rsi2)], stops [(sym, entry, close)],
+    """-> (last date, setups [(sym, limit, close, rsi2, score)], exits [(sym, entry, close, rsi2)], stops [(sym, entry, close, rsi2)],
     number of stocks scanned, SPY RSI(2) on the last day).  data_key only keys the cache.
     Setups = the stock's own criteria (without SPY RSI(2) < 50); paper positions, exits and stops use every rule."""
     spy, qqq = _ticker_dfs.get("SPY"), _ticker_dfs.get("QQQ")
@@ -27272,7 +27272,7 @@ def _samr_scan(_ticker_dfs, data_key):
         if sg == 1:
             exits.append((s, float(en), float(cl), float(r)))
         elif sg == 2:
-            stops.append((s, float(en), float(cl)))
+            stops.append((s, float(en), float(cl), float(r)))
     setups.sort(key=lambda x: -x[4])                    # the engine's ranking: Close / Close[200], highest first
     return last_day, setups, sorted(exits), sorted(stops), len(syms), float(spy_rsi.iloc[-1])
 
@@ -27354,6 +27354,23 @@ def _samr_persist(bar_day, setups, n_scanned):
         return False
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def _samr_download(symbols):
+    """Own 2-year daily download WITHOUT dividend adjustment (auto_adjust=False; split-adjusted only), as TradingView,
+    the backtest engine and the Pine scripts use. The app's shared download is dividend-adjusted, which moves the
+    moving averages of dividend payers (MRK, KHC on 18 Dec 2026) enough to change the trend rules. Cached one hour."""
+    raw = yf_download_batched(list(symbols), period="2y", interval="1d", progress=False, auto_adjust=False)
+    out = {}
+    for t in symbols:
+        try:
+            df = pd.DataFrame({k: raw[k][t] for k in ("Open", "High", "Low", "Close")}).dropna()
+        except Exception:
+            continue
+        if not df.empty:
+            out[t] = df
+    return out
+
+
 def _samr_badges(items, border, bg, color):
     html = "<div style='display:flex;flex-wrap:wrap;gap:6px;padding:12px 4px;'>"
     for sym, sub in items:
@@ -27364,8 +27381,12 @@ def _samr_badges(items, border, bg, color):
 
 
 try:
-    _samr_key = f"{_samr_naive(ticker_dfs_shared['SPY']).index[-1]}|{len(ticker_dfs_shared)}"
-    _samr_day, _samr_set, _samr_ex, _samr_st, _samr_n, _samr_spy = _samr_scan(ticker_dfs_shared, _samr_key)
+    _samr_syms = tuple(sorted({t for t in KNOWN_STOCKS if t not in _SAMR_ETFS} | {"SPY", "QQQ"}))
+    _samr_dfs = _samr_download(_samr_syms)
+    if "SPY" not in _samr_dfs or "QQQ" not in _samr_dfs:
+        raise ValueError("SPY / QQQ prices not downloaded")
+    _samr_key = f"{_samr_naive(_samr_dfs['SPY']).index[-1]}|{len(_samr_dfs)}"
+    _samr_day, _samr_set, _samr_ex, _samr_st, _samr_n, _samr_spy = _samr_scan(_samr_dfs, _samr_key)
     _samr_ok = _samr_spy < 50
     st.markdown("---")
     st.markdown("<div style='font-size:14px;font-weight:bold;margin:12px 0 4px;'>SetupAlpha MR (RSI2 + Bollinger limit) "
@@ -27379,7 +27400,7 @@ try:
                             f"</span>", unsafe_allow_html=True),
         [x[0] for x in _samr_set])
     if _samr_set:
-        st.markdown(_samr_badges([(s, f"lim {lm:.2f} ({(lm / cl - 1) * 100:+.1f}%) · #{k + 1}")
+        st.markdown(_samr_badges([(s, f"lim {lm:.2f} ({(lm / cl - 1) * 100:+.1f}%) · RSI2 {r:.0f} · #{k + 1}")
                                   for k, (s, lm, cl, r, sc) in enumerate(_samr_set)],
                                  "#FF9800", "#3a2600", "#FFB74D"), unsafe_allow_html=True)
     render_section_header_with_copy(
@@ -27392,13 +27413,13 @@ try:
         lambda: st.markdown(f"**Stop: closed 10 % below the entry, sell at tomorrow's open ({len(_samr_st)})**"),
         [x[0] for x in _samr_st])
     if _samr_st:
-        st.markdown(_samr_badges([(s, f"{(cl / en - 1) * 100:+.1f}%") for s, en, cl in _samr_st],
+        st.markdown(_samr_badges([(s, f"RSI2 {r:.0f} · {(cl / en - 1) * 100:+.1f}%") for s, en, cl, r in _samr_st],
                                  "#FF5252", "#3a0f0f", "#FF8A80"), unsafe_allow_html=True)
     st.caption("Setups are ranked by Close / Close[200] (#1 = highest): with 10 slots, place limits for the best-ranked ones "
                "your free slots allow, 10 % of the account each; most limits do not fill. Exit and stop use each stock's own "
                "paper position (filled where the backtest would fill); if you hold it at a different price, use your own "
-               "entry for the stop (a close more than 10 % below it). Prices here are dividend-adjusted, so levels can "
-               "differ from TradingView by cents.")
+               "entry for the stop (a close more than 10 % below it). Prices are not dividend-adjusted, as on TradingView "
+               "and in the backtest.")
     timed("save_setupalpha_mr_setups_to_public_repo", _samr_persist, _samr_day, _samr_set, _samr_n)
 except Exception as _samr_e:
     st.warning(f"SetupAlpha MR badges unavailable right now: {_samr_e}")
