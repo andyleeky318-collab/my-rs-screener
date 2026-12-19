@@ -27130,3 +27130,189 @@ try:
     st.plotly_chart(_spyrsi_fig, width="stretch", key="spyrsi_fig")
 except Exception as _spyrsi_e:
     st.warning(f"SPY RSI(2) unavailable right now: {_spyrsi_e}")
+
+# ==============================================================================
+# SetupAlpha MR (RSI2 + Bollinger limit) — setup / exit / stop ticker badges
+# Self-contained: reads ticker_dfs_shared (already downloaded), own names (_samr*), own 1-hour cache, touches nothing else.
+# Rules = backtest_fronttest engine bt/setupalpha_mr.py with saved run 20261218_234516_setupalpha_mr_star_min20_stop10close
+# (10 slots x 10 % of equity) and docs/pine/setupalpha_mr.pine:
+#   Setup  close > SMA200, SMA200 rising, SMA50 > SMA100, RSI(2) < 50, SPY RSI(2) < 50, close >= $20, ADR(20) 2-10 %,
+#          extension from the 50 SMA < 4.1 ATR, not a day SPY and QQQ both closed -2 % or worse  -> buy limit tomorrow at the
+#          lower Bollinger band (20, 2.5, population SD)
+#   Exit   holding and RSI(2) > 70 at the close -> sell at tomorrow's open
+#   Stop   holding and the close is more than 10 % below the entry -> sell at tomorrow's open
+# "Holding" = the strategy's own paper position on each stock (filled where the engine fills: open below the limit -> open,
+# else the low trades 0.1 % of the setup close below it -> the limit), so the exit / stop badges show stocks the rules would hold.
+# Stocks only: the ETFs in KNOWN_STOCKS are left out, as in the engine run (416 stocks).
+# ==============================================================================
+_SAMR_ETFS = frozenset((
+    "ARKF ARKG ARKK ARKQ ARKW ARKX BETZ BITO BOTZ BUG CIBR CLOU COPX DRAM EEM ETHA EUV EWJ EWY FOTO GDX GLD GRID GXC HACK "
+    "HBMX HYDR IAI IAT IBB IBIT ICLN IGV IHF IHI IPAY IPO ITA ITB IWM IYT IYZ JETS KBE KBWB KRE KWEB LIT LYTE MAGS MJ NASA "
+    "NCLD NLR PALL PBW PEJ PICK PLTM QQQ QTUM REMX RSP SHLD SIL SLV SLX SMH SOLT SOXX SPHB SPMO SPY TAN TLT TQQQ UFO URA "
+    "USO VTV VUG WGMI XAR XBI XHB XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY XMAG XME XOP XRT XTL XTN XXRP").split())
+
+
+def _samr_naive(df):
+    idx = pd.DatetimeIndex(df.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    df = df.copy()
+    df.index = idx.normalize()
+    return df[~df.index.duplicated(keep="last")]
+
+
+def _samr_rsi(c, n=2):
+    # the engine's Wilder RSI (bt/setupalpha_mr.wilder_rsi)
+    d = c.diff()
+    ag = d.clip(lower=0.0).ewm(com=n - 1, min_periods=n).mean()
+    al = (-d.clip(upper=0.0)).ewm(com=n - 1, min_periods=n).mean()
+    return 100.0 - 100.0 / (1.0 + ag / al)
+
+
+def _samr_signals(o, h, l, c, spy_rsi, spy_chg, qqq_chg):
+    """Setup flags, limits and RSI(2) for one stock (Series) or many (DataFrames, one column per stock, same dates)."""
+    s50, s100, s200 = c.rolling(50).mean(), c.rolling(100).mean(), c.rolling(200).mean()
+    rsi = _samr_rsi(c)
+    bb = c.rolling(20).mean() - 2.5 * c.rolling(20).std(ddof=0)
+    adr = 100 * ((h / l).rolling(20).mean() - 1)
+    pc = c.shift()
+    tr = np.maximum(np.maximum(h - l, (h - pc).abs()), (l - pc).abs()).where(pc.notna(), h - l)
+    atr_pct = tr.ewm(alpha=1 / 14, adjust=False).mean() / c * 100
+    ext = np.trunc((((c - s50) / s50 * 100) / atr_pct) * 10) / 10      # KY atrMultiple, truncated to 0.1
+    sr = spy_rsi.reindex(c.index).ffill()
+    drop = (spy_chg.reindex(c.index) <= -2) & (qqq_chg.reindex(c.index) <= -2)
+    if isinstance(c, pd.DataFrame):
+        sr = pd.DataFrame({k: sr for k in c.columns}, index=c.index)
+        drop = pd.DataFrame({k: drop for k in c.columns}, index=c.index)
+    setup = ((c > s200) & (s200 > s200.shift()) & (s50 > s100) & (rsi < 50) & (sr < 50) & (c >= 20)
+             & (adr >= 2) & (adr <= 10) & (ext < 4.1) & ~drop & bb.notna())
+    return setup.to_numpy(), np.round(bb.to_numpy(), 2), rsi.to_numpy()
+
+
+def _samr_walk(O, L, C, R, setup, lim, first):
+    """The strategy's paper position on each column, bar by bar (arrays T x N); first = each column's first bar to trade.
+    -> (entry, sig, pend) at the last close: sig 1 = exit, 2 = stop; pend = a new limit placed for tomorrow."""
+    T, N = C.shape
+    entry = np.full(N, np.nan)
+    sig = np.zeros(N, dtype=int)
+    p_lim, p_c = np.full(N, np.nan), np.full(N, np.nan)
+    pend = np.zeros(N, dtype=bool)
+    for i in range(int(first.min()), T):
+        live = i >= first
+        entry[sig > 0] = np.nan                              # sold at this open
+        sig[:] = 0
+        free = np.isnan(entry) & pend & live                 # not holding: does yesterday's limit fill today?
+        at_open = free & (O[i] <= p_lim)
+        at_lim = free & ~at_open & (L[i] <= p_lim - 0.001 * p_c)
+        entry[at_open] = O[i][at_open]
+        entry[at_lim] = p_lim[at_lim]
+        hold = ~np.isnan(entry) & live                       # exits at the close: RSI first, then the stop
+        sig[hold & (R[i] > 70)] = 1
+        sig[hold & (sig == 0) & (C[i] < entry * 0.9)] = 2
+        pend = live & (np.isnan(entry) | (sig > 0)) & setup[i]   # a new limit, also on a day the old position is sold
+        p_lim = np.where(pend, lim[i], np.nan)
+        p_c = np.where(pend, C[i], np.nan)
+    return entry, sig, pend
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _samr_scan(_ticker_dfs, data_key):
+    """-> (last date, setups [(sym, limit, close, rsi2, score)], exits [(sym, entry, close, rsi2)], stops [(sym, entry, close)]).
+    data_key only keys the cache."""
+    spy, qqq = _ticker_dfs.get("SPY"), _ticker_dfs.get("QQQ")
+    if spy is None or qqq is None:
+        raise ValueError("SPY / QQQ data not available")
+    spy_c = _samr_naive(spy)["Close"].astype(float)
+    qqq_c = _samr_naive(qqq)["Close"].astype(float)
+    spy_rsi, spy_chg, qqq_chg = _samr_rsi(spy_c), spy_c.pct_change() * 100, qqq_c.pct_change() * 100
+    master = spy_c.index
+    last_day = master[-1]
+    tails, single = {}, {}                                  # stocks whose dates are SPY's last n dates: done together
+    for sym, raw in _ticker_dfs.items():
+        if sym in _SAMR_ETFS or sym.startswith("^") or raw is None or len(raw) < 260:
+            continue
+        try:
+            df = _samr_naive(raw)[["Open", "High", "Low", "Close"]].astype(float)
+        except Exception:
+            continue
+        if df.index[-1] != last_day:                         # stale or halted: no signal from an old bar
+            continue
+        if len(df) <= len(master) and df.index.equals(master[-len(df):]):
+            tails[sym] = df
+        else:
+            single[sym] = df
+    syms, cols = [], []
+    if tails:
+        names = list(tails)
+        W = {k: pd.DataFrame({s: tails[s][k] for s in names}, index=master) for k in ("Open", "High", "Low", "Close")}
+        su, lm, rs = _samr_signals(W["Open"], W["High"], W["Low"], W["Close"], spy_rsi, spy_chg, qqq_chg)
+        first = np.array([len(master) - len(tails[s]) + 201 for s in names])
+        O, L, C = W["Open"].to_numpy(), W["Low"].to_numpy(), W["Close"].to_numpy()
+        en, sg, pd_ = _samr_walk(O, L, C, rs, su, lm, first)
+        for k, s in enumerate(names):
+            syms.append(s)
+            cols.append((en[k], sg[k], pd_[k], lm[-1, k], C[-1, k], rs[-1, k], C[-1, k] / C[-201, k]))
+    for s, df in single.items():                            # a gap in its dates: on its own dates
+        try:
+            su, lm, rs = _samr_signals(df["Open"], df["High"], df["Low"], df["Close"], spy_rsi, spy_chg, qqq_chg)
+            O, L, C = (df[k].to_numpy()[:, None] for k in ("Open", "Low", "Close"))
+            en, sg, pd_ = _samr_walk(O, L, C, rs[:, None], su[:, None], lm[:, None], np.array([201]))
+            syms.append(s)
+            cols.append((en[0], sg[0], pd_[0], lm[-1], C[-1, 0], rs[-1], C[-1, 0] / C[-201, 0]))
+        except Exception:
+            continue
+    setups, exits, stops = [], [], []
+    for s, (en, sg, pn, lim, cl, r, sc) in zip(syms, cols):
+        if pn:
+            setups.append((s, float(lim), float(cl), float(r), float(sc)))
+        if sg == 1:
+            exits.append((s, float(en), float(cl), float(r)))
+        elif sg == 2:
+            stops.append((s, float(en), float(cl)))
+    setups.sort(key=lambda x: -x[4])                    # the engine's ranking: Close / Close[200], highest first
+    return last_day, setups, sorted(exits), sorted(stops)
+
+
+def _samr_badges(items, border, bg, color):
+    html = "<div style='display:flex;flex-wrap:wrap;gap:6px;padding:12px 4px;'>"
+    for sym, sub in items:
+        html += (f'<div class="ticker-badge" style="background-color:{bg};border:1px solid {border};">'
+                 f'<span style="color:{color};font-weight:bold;">{sym}</span>'
+                 f'<span style="color:#cccccc;font-size:11px;"> {sub}</span></div>')
+    return html + "</div>"
+
+
+try:
+    _samr_key = f"{_samr_naive(ticker_dfs_shared['SPY']).index[-1]}|{len(ticker_dfs_shared)}"
+    _samr_day, _samr_set, _samr_ex, _samr_st = _samr_scan(ticker_dfs_shared, _samr_key)
+    st.markdown("---")
+    st.markdown("<div style='font-size:14px;font-weight:bold;margin:12px 0 4px;'>SetupAlpha MR (RSI2 + Bollinger limit) "
+                "<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
+                f"{_samr_day.strftime('%d %b %Y')} · 10 slots × 10 % · during market hours this bar is not final</span></div>",
+                unsafe_allow_html=True)
+    render_section_header_with_copy(
+        lambda: st.markdown(f"**Setup: buy limit tomorrow at the lower band ({len(_samr_set)})**"),
+        [x[0] for x in _samr_set])
+    if _samr_set:
+        st.markdown(_samr_badges([(s, f"lim {lm:.2f} ({(lm / cl - 1) * 100:+.1f}%) · #{k + 1}")
+                                  for k, (s, lm, cl, r, sc) in enumerate(_samr_set)],
+                                 "#FF9800", "#3a2600", "#FFB74D"), unsafe_allow_html=True)
+    render_section_header_with_copy(
+        lambda: st.markdown(f"**Exit: RSI2 > 70, sell at tomorrow's open ({len(_samr_ex)})**"),
+        [x[0] for x in _samr_ex])
+    if _samr_ex:
+        st.markdown(_samr_badges([(s, f"RSI2 {r:.0f} · {(cl / en - 1) * 100:+.1f}%") for s, en, cl, r in _samr_ex],
+                                 "#00C853", "#0f2d1a", "#69F0AE"), unsafe_allow_html=True)
+    render_section_header_with_copy(
+        lambda: st.markdown(f"**Stop: closed 10 % below the entry, sell at tomorrow's open ({len(_samr_st)})**"),
+        [x[0] for x in _samr_st])
+    if _samr_st:
+        st.markdown(_samr_badges([(s, f"{(cl / en - 1) * 100:+.1f}%") for s, en, cl in _samr_st],
+                                 "#FF5252", "#3a0f0f", "#FF8A80"), unsafe_allow_html=True)
+    st.caption("Setups are ranked by Close / Close[200] (#1 = highest): with 10 slots, place limits for the best-ranked ones "
+               "your free slots allow, 10 % of the account each; most limits do not fill. Exit and stop use each stock's own "
+               "paper position (filled where the backtest would fill); if you hold it at a different price, use your own "
+               "entry for the stop (a close more than 10 % below it). Prices here are dividend-adjusted, so levels can "
+               "differ from TradingView by cents.")
+except Exception as _samr_e:
+    st.warning(f"SetupAlpha MR badges unavailable right now: {_samr_e}")
