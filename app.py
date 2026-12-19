@@ -15454,6 +15454,108 @@ with st.spinner("Saving 7-day rolling earnings snapshot..."):
         earnings_7d_tickers
     )
 
+
+# ── 5-day earnings snapshot -> public repo (GITHUB_PUBLIC_REPO) ──────────────
+# upcoming_earnings_5day.txt = KNOWN_STOCKS reporting from today through today + 4 days (5 calendar days; the 7-day
+# file covers today + 6). Same format as upcoming_earnings_7day.txt: one ticker per line, sorted, no trailing newline.
+# Built on the 7-day list, so its stale-date / already-reported filters (Finnhub look-back + Yahoo check) apply here too
+# and this list is always a subset of it; one extra Finnhub call (cached 6 h) keeps only dates inside the 5-day window.
+# Separate from the 7-day file: own file, own functions, own error handling; it only reads earnings_7d_tickers.
+# - not written when the Finnhub 5-day call fails (the file keeps its last list); a failed call is not cached
+# - a commit only when the list changed; nothing is shown on the page; a GitHub failure sends one Telegram
+EARNINGS_5D_FILEPATH = "upcoming_earnings_5day.txt"
+_EARNINGS_5D_LAST_DAY_OFFSET = 4                         # today + 4 = 5 calendar days, today included
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def fetch_known_stocks_earnings_next_5_days(tickers_7d_tuple):
+    """Tickers of the 7-day list whose upcoming (not yet reported) Finnhub date is within today .. today + 4.
+    Raises when the Finnhub call fails, so the failure is not cached and the caller skips the save."""
+    if not tickers_7d_tuple:
+        return []
+    finnhub_key = st.secrets.get("FINNHUB_API_KEY")
+    if not finnhub_key:
+        raise RuntimeError("FINNHUB_API_KEY not configured")
+    today = datetime.date.today()
+    end_date = today + datetime.timedelta(days=_EARNINGS_5D_LAST_DAY_OFFSET)
+    resp = requests.get(
+        "https://finnhub.io/api/v1/calendar/earnings",
+        params={"from": str(today), "to": str(end_date), "token": finnhub_key},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    rows = resp.json().get("earningsCalendar", []) or []
+    candidates = set(tickers_7d_tuple)
+    start_s, end_s = str(today), str(end_date)
+    upcoming = set()
+    for r in rows:
+        sym = r.get("symbol")
+        if sym not in candidates:
+            continue
+        d = r.get("date")
+        if d and not (start_s <= d <= end_s):          # same date rule as the 7-day list
+            continue
+        if r.get("epsActual") is not None or r.get("revenueActual") is not None:
+            continue
+        upcoming.add(sym)
+    return sorted(upcoming)
+
+
+@st.cache_resource(show_spinner=False)
+def _earnings_5d_memo():
+    """Process-wide memo of the last file content saved (or found already saved)."""
+    return {}
+
+
+def save_earnings_5day_snapshot_github(tickers):
+    """Writes upcoming_earnings_5day.txt in the public repo when its content differs. Never raises."""
+    try:
+        repo   = st.secrets.get("GITHUB_PUBLIC_REPO")
+        branch = st.secrets.get("GITHUB_PUBLIC_BRANCH", "main")
+        if not repo or not (st.secrets.get("GITHUB_PUBLIC_TOKEN") or st.secrets.get("GITHUB_TOKEN")):
+            return                                       # the 7-day save already warns about the missing config
+        content_str = "\n".join(tickers)
+        memo = _earnings_5d_memo()
+        if memo.get("last") == content_str:
+            return
+        url = f"{GITHUB_API}/repos/{repo}/contents/{EARNINGS_5D_FILEPATH}"
+        resp = requests.get(url, headers=_github_public_headers(), params={"ref": branch}, timeout=10)
+        sha = None
+        if resp.status_code == 200:
+            data = resp.json()
+            sha = data.get("sha")
+            if base64.b64decode(data.get("content", "")).decode() == content_str:
+                memo["last"] = content_str               # unchanged: no commit
+                return
+        elif resp.status_code != 404:
+            notify_github_push_failure(EARNINGS_5D_FILEPATH, f"HTTP {resp.status_code} (read)")
+            return
+        payload = {
+            "message": f"Update upcoming 5-day earnings — {datetime.date.today().isoformat()} ({len(tickers)})",
+            "content": base64.b64encode(content_str.encode()).decode(),
+            "branch": branch,
+        }
+        if sha:
+            payload["sha"] = sha
+        put_resp = requests.put(url, headers=_github_public_headers(), json=payload, timeout=10)
+        if put_resp.status_code not in (200, 201):
+            notify_github_push_failure(EARNINGS_5D_FILEPATH, f"HTTP {put_resp.status_code}")
+            return
+        memo["last"] = content_str
+    except Exception as e:
+        notify_github_push_failure(EARNINGS_5D_FILEPATH, e)
+
+
+try:
+    earnings_5d_tickers = timed(
+        "fetch_known_stocks_earnings_next_5_days",
+        fetch_known_stocks_earnings_next_5_days,
+        tuple(earnings_7d_tickers or ())
+    )
+    timed("save_earnings_5day_snapshot_github", save_earnings_5day_snapshot_github, earnings_5d_tickers)
+except Exception:
+    pass                                                 # Finnhub 5-day call failed: keep the file as it is
+
 total_week_count = len(weekly_earnings_df) if weekly_earnings_df is not None and not weekly_earnings_df.empty else 0
 week_label = f"{week_monday.strftime('%b %d')} – {week_friday.strftime('%b %d')}" if week_monday else ""
 st.markdown(f"#### 📅 Upcoming Earnings = {week_label} ({total_week_count})")
