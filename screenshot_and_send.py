@@ -200,6 +200,9 @@ SECTION_KEYWORDS = [
     "Risk Mode",
     "Theme Analysis Terminal",
     "Theme to analyse",
+    "Breadth Tiers & Risk-On Ratios",
+    "Regime Score, Dispersion & Titanic Warning",
+    "SPY RSI(2)",
 ]
 
 # The very last section to appear on the page. Its presence anywhere in the

@@ -27170,7 +27170,8 @@ def _samr_rsi(c, n=2):
 
 
 def _samr_signals(o, h, l, c, spy_rsi, spy_chg, qqq_chg):
-    """Setup flags, limits and RSI(2) for one stock (Series) or many (DataFrames, one column per stock, same dates)."""
+    """-> (setup with every rule, setup without the SPY RSI(2) < 50 rule, limits, RSI(2)) for one stock (Series) or many
+    (DataFrames, one column per stock, same dates)."""
     s50, s100, s200 = c.rolling(50).mean(), c.rolling(100).mean(), c.rolling(200).mean()
     rsi = _samr_rsi(c)
     bb = c.rolling(20).mean() - 2.5 * c.rolling(20).std(ddof=0)
@@ -27184,9 +27185,10 @@ def _samr_signals(o, h, l, c, spy_rsi, spy_chg, qqq_chg):
     if isinstance(c, pd.DataFrame):
         sr = pd.DataFrame({k: sr for k in c.columns}, index=c.index)
         drop = pd.DataFrame({k: drop for k in c.columns}, index=c.index)
-    setup = ((c > s200) & (s200 > s200.shift()) & (s50 > s100) & (rsi < 50) & (sr < 50) & (c >= 20)
+    stock = ((c > s200) & (s200 > s200.shift()) & (s50 > s100) & (rsi < 50) & (c >= 20)
              & (adr >= 2) & (adr <= 10) & (ext < 4.1) & ~drop & bb.notna())
-    return setup.to_numpy(), np.round(bb.to_numpy(), 2), rsi.to_numpy()
+    setup = stock & (sr < 50)                            # the strategy's entry also needs SPY RSI(2) < 50
+    return setup.to_numpy(), stock.to_numpy(), np.round(bb.to_numpy(), 2), rsi.to_numpy()
 
 
 def _samr_walk(O, L, C, R, setup, lim, first):
@@ -27217,8 +27219,9 @@ def _samr_walk(O, L, C, R, setup, lim, first):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _samr_scan(_ticker_dfs, data_key):
-    """-> (last date, setups [(sym, limit, close, rsi2, score)], exits [(sym, entry, close, rsi2)], stops [(sym, entry, close)]).
-    data_key only keys the cache."""
+    """-> (last date, setups [(sym, limit, close, rsi2, score)], exits [(sym, entry, close, rsi2)], stops [(sym, entry, close)],
+    number of stocks scanned, SPY RSI(2) on the last day).  data_key only keys the cache.
+    Setups = the stock's own criteria (without SPY RSI(2) < 50); paper positions, exits and stops use every rule."""
     spy, qqq = _ticker_dfs.get("SPY"), _ticker_dfs.get("QQQ")
     if spy is None or qqq is None:
         raise ValueError("SPY / QQQ data not available")
@@ -27245,32 +27248,110 @@ def _samr_scan(_ticker_dfs, data_key):
     if tails:
         names = list(tails)
         W = {k: pd.DataFrame({s: tails[s][k] for s in names}, index=master) for k in ("Open", "High", "Low", "Close")}
-        su, lm, rs = _samr_signals(W["Open"], W["High"], W["Low"], W["Close"], spy_rsi, spy_chg, qqq_chg)
+        su, ss, lm, rs = _samr_signals(W["Open"], W["High"], W["Low"], W["Close"], spy_rsi, spy_chg, qqq_chg)
         first = np.array([len(master) - len(tails[s]) + 201 for s in names])
         O, L, C = W["Open"].to_numpy(), W["Low"].to_numpy(), W["Close"].to_numpy()
         en, sg, pd_ = _samr_walk(O, L, C, rs, su, lm, first)
         for k, s in enumerate(names):
             syms.append(s)
-            cols.append((en[k], sg[k], pd_[k], lm[-1, k], C[-1, k], rs[-1, k], C[-1, k] / C[-201, k]))
+            cols.append((en[k], sg[k], bool(ss[-1, k]), lm[-1, k], C[-1, k], rs[-1, k], C[-1, k] / C[-201, k]))
     for s, df in single.items():                            # a gap in its dates: on its own dates
         try:
-            su, lm, rs = _samr_signals(df["Open"], df["High"], df["Low"], df["Close"], spy_rsi, spy_chg, qqq_chg)
+            su, ss, lm, rs = _samr_signals(df["Open"], df["High"], df["Low"], df["Close"], spy_rsi, spy_chg, qqq_chg)
             O, L, C = (df[k].to_numpy()[:, None] for k in ("Open", "Low", "Close"))
             en, sg, pd_ = _samr_walk(O, L, C, rs[:, None], su[:, None], lm[:, None], np.array([201]))
             syms.append(s)
-            cols.append((en[0], sg[0], pd_[0], lm[-1], C[-1, 0], rs[-1], C[-1, 0] / C[-201, 0]))
+            cols.append((en[0], sg[0], bool(ss[-1]), lm[-1], C[-1, 0], rs[-1], C[-1, 0] / C[-201, 0]))
         except Exception:
             continue
     setups, exits, stops = [], [], []
-    for s, (en, sg, pn, lim, cl, r, sc) in zip(syms, cols):
-        if pn:
+    for s, (en, sg, su_today, lim, cl, r, sc) in zip(syms, cols):
+        if su_today:                                     # every stock meeting the stock's setup criteria today (no slot limit;
+                                                         # SPY's RSI is shown in the heading, as TradingView's screener does)
             setups.append((s, float(lim), float(cl), float(r), float(sc)))
         if sg == 1:
             exits.append((s, float(en), float(cl), float(r)))
         elif sg == 2:
             stops.append((s, float(en), float(cl)))
     setups.sort(key=lambda x: -x[4])                    # the engine's ranking: Close / Close[200], highest first
-    return last_day, setups, sorted(exits), sorted(stops)
+    return last_day, setups, sorted(exits), sorted(stops), len(syms), float(spy_rsi.iloc[-1])
+
+
+# Setup list -> public repo (GITHUB_PUBLIC_REPO), same pattern as KQ_Breakout_Healthy.txt:
+#   setupalpha_mr_setups.txt   one line per trading day: "YYYY-MM-DD,TICK1,TICK2,..." = every stock meeting the stock's
+#   setup criteria at that day's close (SPY RSI(2) < 50 NOT required, as in TradingView's screener column), best rank
+#   (Close / Close[200]) first; "YYYY-MM-DD," = checked, no setups.  The strategy itself buys only when SPY RSI(2) < 50.
+# - written only for a finished session: a bar dated New York today is saved after 16:30 ET (never a half day)
+# - not written when fewer than _SAMR_MIN_SCANNED stocks had that day's bar (a bad Yahoo download)
+# - a commit only when that day's line changed; one GET per process per day (memo); soft-fail with one Telegram
+SAMR_PUBLIC_FILEPATH = "setupalpha_mr_setups.txt"
+_SAMR_MIN_SCANNED = 300
+_SAMR_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}),(.*)$")
+
+
+def _samr_public_headers():
+    token = st.secrets.get("GITHUB_PUBLIC_TOKEN") or st.secrets.get("GITHUB_TOKEN")
+    return {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+
+
+@st.cache_resource(show_spinner=False)
+def _samr_memo():
+    """Process-wide memo of the last (date, line) successfully saved."""
+    return {}
+
+
+def _samr_save_setups(date_str, tickers):
+    """Upsert 'date_str,T1,T2,...' into setupalpha_mr_setups.txt. -> True when the file holds that line."""
+    repo = st.secrets.get("GITHUB_PUBLIC_REPO")
+    branch = st.secrets.get("GITHUB_PUBLIC_BRANCH", "main")
+    if not repo or not (st.secrets.get("GITHUB_PUBLIC_TOKEN") or st.secrets.get("GITHUB_TOKEN")):
+        return False
+    value = ",".join(tickers)
+    memo = _samr_memo()
+    if memo.get("last") == (date_str, value):
+        return True
+    url = f"{GITHUB_API}/repos/{repo}/contents/{SAMR_PUBLIC_FILEPATH}"
+    resp = requests.get(url, headers=_samr_public_headers(), params={"ref": branch}, timeout=10)
+    sha, rows = None, {}
+    if resp.status_code == 200:
+        data = resp.json()
+        sha = data.get("sha")
+        for line in base64.b64decode(data["content"]).decode().splitlines():
+            m = _SAMR_LINE_RE.match(line.strip())
+            if m:
+                rows[m.group(1)] = m.group(2)
+    elif resp.status_code != 404:
+        return False
+    if rows.get(date_str) != value:
+        rows[date_str] = value
+        payload = {"message": f"Update SetupAlpha MR setups — {date_str} ({len(tickers)})",
+                   "content": base64.b64encode(("\n".join(f"{d},{rows[d]}" for d in sorted(rows)) + "\n").encode()).decode(),
+                   "branch": branch}
+        if sha:
+            payload["sha"] = sha
+        put = requests.put(url, headers=_samr_public_headers(), json=payload, timeout=10)
+        if put.status_code not in (200, 201):
+            return False
+    memo["last"] = (date_str, value)
+    return True
+
+
+def _samr_persist(bar_day, setups, n_scanned):
+    """Save the day's setup list when the session is finished and the data looks complete. Never raises."""
+    try:
+        now_et = datetime.datetime.now(ZoneInfo("America/New_York"))
+        day = pd.Timestamp(bar_day).date()
+        if day >= now_et.date() and now_et.time() < datetime.time(16, 30):
+            return None                                  # today's session is not finished
+        if n_scanned < _SAMR_MIN_SCANNED:
+            return None                                  # incomplete download: keep the file as it is
+        ok = _samr_save_setups(day.isoformat(), [x[0] for x in setups])
+        if not ok:
+            notify_github_push_failure(SAMR_PUBLIC_FILEPATH, "GitHub error or config missing")
+        return ok
+    except Exception as _exc:
+        notify_github_push_failure(SAMR_PUBLIC_FILEPATH, _exc)
+        return False
 
 
 def _samr_badges(items, border, bg, color):
@@ -27284,14 +27365,18 @@ def _samr_badges(items, border, bg, color):
 
 try:
     _samr_key = f"{_samr_naive(ticker_dfs_shared['SPY']).index[-1]}|{len(ticker_dfs_shared)}"
-    _samr_day, _samr_set, _samr_ex, _samr_st = _samr_scan(ticker_dfs_shared, _samr_key)
+    _samr_day, _samr_set, _samr_ex, _samr_st, _samr_n, _samr_spy = _samr_scan(ticker_dfs_shared, _samr_key)
+    _samr_ok = _samr_spy < 50
     st.markdown("---")
     st.markdown("<div style='font-size:14px;font-weight:bold;margin:12px 0 4px;'>SetupAlpha MR (RSI2 + Bollinger limit) "
                 "<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
                 f"{_samr_day.strftime('%d %b %Y')} · 10 slots × 10 % · during market hours this bar is not final</span></div>",
                 unsafe_allow_html=True)
     render_section_header_with_copy(
-        lambda: st.markdown(f"**Setup: buy limit tomorrow at the lower band ({len(_samr_set)})**"),
+        lambda: st.markdown(f"**Setup: buy limit tomorrow at the lower band ({len(_samr_set)})** "
+                            f"<span style='color:{'#00e676' if _samr_ok else '#FF6B6B'};font-size:12px;'>"
+                            f"SPY RSI(2) {_samr_spy:.1f} {'< 50: orders allowed' if _samr_ok else '≥ 50: the strategy places no orders today'}"
+                            f"</span>", unsafe_allow_html=True),
         [x[0] for x in _samr_set])
     if _samr_set:
         st.markdown(_samr_badges([(s, f"lim {lm:.2f} ({(lm / cl - 1) * 100:+.1f}%) · #{k + 1}")
@@ -27314,5 +27399,6 @@ try:
                "paper position (filled where the backtest would fill); if you hold it at a different price, use your own "
                "entry for the stop (a close more than 10 % below it). Prices here are dividend-adjusted, so levels can "
                "differ from TradingView by cents.")
+    timed("save_setupalpha_mr_setups_to_public_repo", _samr_persist, _samr_day, _samr_set, _samr_n)
 except Exception as _samr_e:
     st.warning(f"SetupAlpha MR badges unavailable right now: {_samr_e}")
