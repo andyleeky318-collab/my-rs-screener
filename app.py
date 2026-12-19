@@ -27086,3 +27086,47 @@ try:
                "more new lows than new highs with 1%+ at new lows. Computed on KNOWN_STOCKS, not the NYSE, so it is an approximation.")
 except Exception as _ti_e:
     st.warning(f"Titanic-style warning unavailable right now: {_ti_e}")
+
+# ==============================================================================
+# SPY RSI(2) — last 60 trading days, boundary at 50
+# Self-contained: own cached SPY download, own names (_spyrsi*), touches nothing else.
+# RSI = Wilder's RSI on daily closes, same formula as TradingView ta.rsi(close, 2).
+# ==============================================================================
+@st.cache_data(ttl=3600, show_spinner=False)
+def _spyrsi_close():
+    return yf.Ticker("SPY").history(period="6mo", interval="1d", auto_adjust=True)["Close"].dropna()
+
+
+def _spyrsi_rsi(close, period=2):
+    delta = close.diff()
+    up = delta.clip(lower=0).ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    down = (-delta.clip(upper=0)).ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    rsi = 100 - 100 / (1 + up / down.replace(0, np.nan))
+    rsi = rsi.where(up != 0, 0.0).where(down != 0, 100.0)   # ta.rsi edge cases (down == 0 wins)
+    return rsi.where(up.notna() & down.notna())
+
+
+try:
+    _spyrsi = _spyrsi_rsi(_spyrsi_close()).dropna().iloc[-60:]
+    if len(_spyrsi) < 60:
+        raise ValueError(f"only {len(_spyrsi)} days of SPY RSI")
+    _spyrsi_pct = float((_spyrsi < 50).mean() * 100)
+    _spyrsi_c = "#00e676" if _spyrsi_pct < 50 else "#FF6B6B"
+    st.markdown("---")
+    st.markdown("<div style='font-size:14px;font-weight:bold;margin:12px 0 4px;'>SPY RSI(2) "
+                f"<span style='color:{_spyrsi_c};'>({_spyrsi_pct:.0f}% below 50)</span> "
+                "<span style='color:#888;font-size:12px;font-weight:normal;'>last 60 trading days · "
+                f"latest {_spyrsi.iloc[-1]:.1f}</span></div>", unsafe_allow_html=True)
+    _spyrsi_fig = go.Figure(go.Scatter(x=_spyrsi.index, y=_spyrsi, name="RSI(2)",
+                                       line=dict(color="#378ADD", width=1.6)))
+    _spyrsi_fig.add_hline(y=50, line=dict(color="#FFD54F", width=1, dash="dash"))
+    _spyrsi_fig.update_layout(
+        height=240, margin=dict(l=20, r=20, t=10, b=20), showlegend=False,
+        plot_bgcolor="rgba(20,22,30,1)", paper_bgcolor="rgba(13,17,23,0)", font=dict(color="#cccccc"),
+        xaxis=dict(showgrid=False, tickfont=dict(size=9, color="#888888")),
+        yaxis=dict(range=[0, 100], showgrid=True, gridcolor="rgba(120,120,120,0.15)",
+                   tickfont=dict(color="#888888")),
+    )
+    st.plotly_chart(_spyrsi_fig, width="stretch", key="spyrsi_fig")
+except Exception as _spyrsi_e:
+    st.warning(f"SPY RSI(2) unavailable right now: {_spyrsi_e}")
