@@ -10,6 +10,8 @@ from google import genai
 import plotly.graph_objects as go
 import streamlit.components.v1 as components
 import requests
+import os
+import json
 from bs4 import BeautifulSoup
 import datetime
 import base64
@@ -22138,22 +22140,118 @@ def _mm_num(x):
         return 0.0
 
 
+MM_UNIVERSE_SNAPSHOT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    "mm_universe_snapshot.json")
+
+
 @st.cache_data(ttl=43200, show_spinner=False)
 def mm_fetch_universe():
     """US common stocks + ADRs from the Nasdaq screener (all US exchanges).
     Loose pre-filter (price >= $4, volume >= 100k today) only bounds the
     download; the exact per-day filters are applied later on each bar.
-    Raises on failure so a bad response is never cached."""
-    resp = requests.get(
-        MM_NASDAQ_URL,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                          "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-            "Accept": "application/json, text/plain, */*",
-        },
-        timeout=30,
-    )
-    resp.raise_for_status()
+    api.nasdaq.com sometimes hangs (bot protection / outages): on failure we
+    fall back to the last good list saved in MM_UNIVERSE_SNAPSHOT. Raises only
+    when there is no usable snapshot either, so a bad response is never cached."""
+    try:
+        out = _mm_fetch_universe_live()
+    except Exception as live_err:
+        for loader in (_mm_load_universe_local, _mm_load_universe_github):
+            try:
+                out = loader()
+            except Exception:
+                out = None
+            if out and len(out) >= 1000:
+                return out
+        raise live_err
+    snap = {"saved": datetime.datetime.now().isoformat(timespec="seconds"), "buckets": out}
+    try:
+        with open(MM_UNIVERSE_SNAPSHOT, "w", encoding="utf-8") as f:
+            json.dump(snap, f)
+    except OSError:
+        pass
+    _mm_save_universe_github(snap)
+    return out
+
+
+# Snapshot of the stock -> industry-bucket list in the GitHub data repo
+# (GITHUB_REPO), same pattern as the other *_history/ folders. One file,
+# overwritten at most once a day; read back when api.nasdaq.com fails.
+_MM_UNIVERSE_GITHUB_PATH = "market_monitor_history/universe.json"
+
+
+def _mm_load_universe_local():
+    with open(MM_UNIVERSE_SNAPSHOT, encoding="utf-8") as f:
+        return json.load(f)["buckets"]
+
+
+def _mm_github_universe_file():
+    """Returns (snapshot dict or None, sha or None) from the data repo."""
+    repo = st.secrets.get("GITHUB_REPO")
+    branch = st.secrets.get("GITHUB_BRANCH", "main")
+    if not repo or not st.secrets.get("GITHUB_TOKEN"):
+        return None, None
+    url = f"{GITHUB_API}/repos/{repo}/contents/{_MM_UNIVERSE_GITHUB_PATH}"
+    resp = requests.get(url, headers=_github_headers(), params={"ref": branch}, timeout=15)
+    if resp.status_code != 200:
+        return None, None
+    meta = resp.json()
+    content = meta.get("content")
+    if not content:
+        # Files over 1 MB come back without inline content; fetch the raw blob.
+        raw = requests.get(url, params={"ref": branch}, timeout=30,
+                           headers={**_github_headers(), "Accept": "application/vnd.github.raw"})
+        raw.raise_for_status()
+        return json.loads(raw.text), meta.get("sha")
+    return json.loads(base64.b64decode(content).decode()), meta.get("sha")
+
+
+def _mm_load_universe_github():
+    snap, _ = _mm_github_universe_file()
+    return snap["buckets"] if snap else None
+
+
+def _mm_save_universe_github(snap):
+    repo = st.secrets.get("GITHUB_REPO")
+    branch = st.secrets.get("GITHUB_BRANCH", "main")
+    if not repo or not st.secrets.get("GITHUB_TOKEN"):
+        return
+    try:
+        old, sha = _mm_github_universe_file()
+        if old and str(old.get("saved", ""))[:10] == snap["saved"][:10]:
+            return      # already saved today
+        payload = {
+            "message": f"Market Monitor universe snapshot {snap['saved'][:10]}",
+            "content": base64.b64encode(json.dumps(snap).encode()).decode(),
+            "branch": branch,
+        }
+        if sha:
+            payload["sha"] = sha
+        url = f"{GITHUB_API}/repos/{repo}/contents/{_MM_UNIVERSE_GITHUB_PATH}"
+        requests.put(url, headers=_github_headers(), json=payload, timeout=30)
+    except Exception:
+        pass
+
+
+def _mm_fetch_universe_live():
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Origin": "https://www.nasdaq.com",
+        "Referer": "https://www.nasdaq.com/",
+    }
+    last_err = None
+    for _ in range(2):
+        try:
+            resp = requests.get(MM_NASDAQ_URL, headers=headers, timeout=(10, 45))
+            resp.raise_for_status()
+            break
+        except requests.RequestException as e:
+            last_err = e
+            time.sleep(2)
+    else:
+        raise last_err
     rows = resp.json()["data"]["rows"]
     out = {}
     for r in rows:
