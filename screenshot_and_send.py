@@ -199,7 +199,7 @@ SECTION_KEYWORDS = [
     "KY v1 New Strategies",
     "Risk Mode",
     "Theme Analysis Terminal",
-    "Theme rotation",
+    "Theme to analyse",
 ]
 
 # The very last section to appear on the page. Its presence anywhere in the
