@@ -27238,7 +27238,7 @@ except Exception as _spyrsi_e:
 # Self-contained: own unadjusted price download (cached 1 hour, see _samr_download), own names (_samr*), touches nothing else.
 # Rules = backtest_fronttest engine bt/setupalpha_mr.py with saved run 20261218_234516_setupalpha_mr_star_min20_stop10close
 # (10 slots x 10 % of equity) and docs/pine/setupalpha_mr.pine:
-#   Setup  close > SMA200, SMA200 rising, SMA50 > SMA100, RSI(2) < 50, SPY RSI(2) < 50, close >= $20, ADR(20) 2-10 %,
+#   Setup  close > SMA200, SMA200 rising, SMA50 > SMA100, RSI(2) < 50, SPY RSI(2) < 50, close >= $20, ADR(20) 3-10 % (was 2-10 % in run #232; 3 % since 19 Dec 2026),
 #          extension from the 50 SMA < 4.1 ATR, not a day SPY and QQQ both closed -2 % or worse  -> buy limit tomorrow at the
 #          lower Bollinger band (20, 2.5, population SD)
 #   Exit   holding and RSI(2) > 70 at the close -> sell at tomorrow's open
@@ -27288,7 +27288,7 @@ def _samr_signals(o, h, l, c, spy_rsi, spy_chg, qqq_chg):
         sr = pd.DataFrame({k: sr for k in c.columns}, index=c.index)
         drop = pd.DataFrame({k: drop for k in c.columns}, index=c.index)
     stock = ((c > s200) & (s200 > s200.shift()) & (s50 > s100) & (rsi < 50) & (c >= 20)
-             & (adr >= 2) & (adr <= 10) & (ext < 4.1) & ~drop & bb.notna())
+             & (adr >= 3) & (adr <= 10) & (ext < 4.1) & ~drop & bb.notna())
     setup = stock & (sr < 50)                            # the strategy's entry also needs SPY RSI(2) < 50
     return setup.to_numpy(), stock.to_numpy(), np.round(bb.to_numpy(), 2), rsi.to_numpy()
 
