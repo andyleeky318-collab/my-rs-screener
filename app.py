@@ -11,6 +11,7 @@ import plotly.graph_objects as go
 import streamlit.components.v1 as components
 import requests
 import os
+import io
 import json
 from bs4 import BeautifulSoup
 import datetime
@@ -22149,9 +22150,17 @@ def mm_fetch_universe():
     """US common stocks + ADRs from the Nasdaq screener (all US exchanges).
     Loose pre-filter (price >= $4, volume >= 100k today) only bounds the
     download; the exact per-day filters are applied later on each bar.
-    api.nasdaq.com sometimes hangs (bot protection / outages): on failure we
-    fall back to the last good list saved in MM_UNIVERSE_SNAPSHOT. Raises only
-    when there is no usable snapshot either, so a bad response is never cached."""
+    api.nasdaq.com blocks scripted requests, so the first choice is the newest
+    screener CSV downloaded by hand and uploaded to the data repo
+    (market_monitor_history/nasdaq_screener*.csv). Without one it tries the
+    live API, then the last good list saved locally or in the data repo.
+    Raises only when all of them fail, so a bad response is never cached."""
+    try:
+        out = _mm_load_universe_github_csv()
+    except Exception:
+        out = None
+    if out and len(out) >= 1000:
+        return out
     try:
         out = _mm_fetch_universe_live()
     except Exception as live_err:
@@ -22210,6 +22219,36 @@ def _mm_load_universe_github():
     return snap["buckets"] if snap else None
 
 
+def _mm_load_universe_github_csv():
+    """Newest market_monitor_history/nasdaq_screener*.csv in the data repo
+    (the file from the 'Download CSV' button on nasdaq.com's stock screener;
+    Nasdaq names it nasdaq_screener_<timestamp>.csv, so the newest sorts last)."""
+    repo = st.secrets.get("GITHUB_REPO")
+    branch = st.secrets.get("GITHUB_BRANCH", "main")
+    if not repo or not st.secrets.get("GITHUB_TOKEN"):
+        return None
+    folder = os.path.dirname(_MM_UNIVERSE_GITHUB_PATH)
+    resp = requests.get(f"{GITHUB_API}/repos/{repo}/contents/{folder}",
+                        headers=_github_headers(), params={"ref": branch}, timeout=15)
+    if resp.status_code != 200:
+        return None
+    names = sorted(f["name"] for f in resp.json()
+                   if f.get("type") == "file"
+                   and f["name"].lower().startswith("nasdaq_screener")
+                   and f["name"].lower().endswith(".csv"))
+    if not names:
+        return None
+    raw = requests.get(f"{GITHUB_API}/repos/{repo}/contents/{folder}/{names[-1]}",
+                       params={"ref": branch}, timeout=30,
+                       headers={**_github_headers(), "Accept": "application/vnd.github.raw"})
+    raw.raise_for_status()
+    df = pd.read_csv(io.StringIO(raw.text), dtype=str).fillna("")
+    df.columns = [c.strip().lower().replace(" ", "") for c in df.columns]
+    # CSV headers: Symbol, Name, Last Sale, Net Change, % Change, Market Cap,
+    # Country, IPO Year, Volume, Sector, Industry
+    return _mm_rows_to_buckets(df.to_dict("records"))
+
+
 def _mm_save_universe_github(snap):
     repo = st.secrets.get("GITHUB_REPO")
     branch = st.secrets.get("GITHUB_BRANCH", "main")
@@ -22241,18 +22280,14 @@ def _mm_fetch_universe_live():
         "Origin": "https://www.nasdaq.com",
         "Referer": "https://www.nasdaq.com/",
     }
-    last_err = None
-    for _ in range(2):
-        try:
-            resp = requests.get(MM_NASDAQ_URL, headers=headers, timeout=(10, 45))
-            resp.raise_for_status()
-            break
-        except requests.RequestException as e:
-            last_err = e
-            time.sleep(2)
-    else:
-        raise last_err
-    rows = resp.json()["data"]["rows"]
+    resp = requests.get(MM_NASDAQ_URL, headers=headers, timeout=(10, 30))
+    resp.raise_for_status()
+    return _mm_rows_to_buckets(resp.json()["data"]["rows"])
+
+
+def _mm_rows_to_buckets(rows):
+    """Screener rows (dicts with symbol/name/lastsale/volume/sector/industry)
+    -> {ticker: industry bucket}, with the universe filters applied."""
     out = {}
     for r in rows:
         sym = str(r.get("symbol", "")).strip().upper()
