@@ -27278,9 +27278,11 @@ def _samr_scan(_ticker_dfs, data_key):
 
 
 # Setup list -> public repo (GITHUB_PUBLIC_REPO), same pattern as KQ_Breakout_Healthy.txt:
-#   setupalpha_mr_setups.txt   one line per trading day: "YYYY-MM-DD,TICK1,TICK2,..." = every stock meeting the stock's
-#   setup criteria at that day's close (SPY RSI(2) < 50 NOT required, as in TradingView's screener column), best rank
-#   (Close / Close[200]) first; "YYYY-MM-DD," = checked, no setups.  The strategy itself buys only when SPY RSI(2) < 50.
+#   setupalpha_mr_setups.txt   one line per trading day: "YYYY-MM-DD,TICK1:LIMIT1,TICK2:LIMIT2,..." = every stock meeting
+#   the stock's setup criteria at that day's close (SPY RSI(2) < 50 NOT required, as in TradingView's screener column),
+#   best rank (Close / Close[200]) first; LIMIT = next day's buy limit at the lower Bollinger band, 2 decimals, as on the
+#   badge; "YYYY-MM-DD," = checked, no setups.  Lines saved before 19 Dec 2026 hold tickers only, without ":LIMIT".
+#   The strategy itself buys only when SPY RSI(2) < 50.
 # - written only for a finished session: a bar dated New York today is saved after 16:30 ET (never a half day)
 # - not written when fewer than _SAMR_MIN_SCANNED stocks had that day's bar (a bad Yahoo download)
 # - a commit only when that day's line changed; one GET per process per day (memo); soft-fail with one Telegram
@@ -27301,7 +27303,8 @@ def _samr_memo():
 
 
 def _samr_save_setups(date_str, tickers):
-    """Upsert 'date_str,T1,T2,...' into setupalpha_mr_setups.txt. -> True when the file holds that line."""
+    """Upsert 'date_str,T1:LIM1,T2:LIM2,...' into setupalpha_mr_setups.txt (tickers = the 'T:LIM' entries).
+    -> True when the file holds that line."""
     repo = st.secrets.get("GITHUB_PUBLIC_REPO")
     branch = st.secrets.get("GITHUB_PUBLIC_BRANCH", "main")
     if not repo or not (st.secrets.get("GITHUB_PUBLIC_TOKEN") or st.secrets.get("GITHUB_TOKEN")):
@@ -27345,7 +27348,7 @@ def _samr_persist(bar_day, setups, n_scanned):
             return None                                  # today's session is not finished
         if n_scanned < _SAMR_MIN_SCANNED:
             return None                                  # incomplete download: keep the file as it is
-        ok = _samr_save_setups(day.isoformat(), [x[0] for x in setups])
+        ok = _samr_save_setups(day.isoformat(), [f"{s}:{lim:.2f}" for s, lim, *_ in setups])
         if not ok:
             notify_github_push_failure(SAMR_PUBLIC_FILEPATH, "GitHub error or config missing")
         return ok
