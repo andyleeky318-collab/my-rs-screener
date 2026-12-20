@@ -27337,7 +27337,8 @@ except Exception as _spyrsi_e:
 # Rules = backtest_fronttest engine bt/setupalpha_mr.py with saved run 20261218_234516_setupalpha_mr_star_min20_stop10close
 # (10 slots x 10 % of equity) and docs/pine/setupalpha_mr.pine:
 #   Setup  close > SMA200, SMA200 rising, SMA50 > SMA100, RSI(2) < 50, SPY RSI(2) < 50, close >= $20, ADR(20) 3-10 % (was 2-10 % in run #232; 3 % since 19 Dec 2026),
-#          extension from the 50 SMA < 4.1 ATR, not a day SPY and QQQ both closed -2 % or worse  -> buy limit tomorrow at the
+#          extension from the 50 SMA < 4.1 ATR, not a day SPY and QQQ both closed -2 % or worse,
+#          dollarVolM (50-day avg volume x close) >= $20M (added 20 Dec 2026, app only: not in the engine run above)  -> buy limit tomorrow at the
 #          lower Bollinger band (20, 2.5, population SD)
 #   Exit   holding and RSI(2) > 70 at the close -> sell at tomorrow's open
 #   Stop   holding and the close is more than 10 % below the entry -> sell at tomorrow's open
@@ -27369,9 +27370,9 @@ def _samr_rsi(c, n=2):
     return 100.0 - 100.0 / (1.0 + ag / al)
 
 
-def _samr_signals(o, h, l, c, spy_rsi, spy_chg, qqq_chg):
+def _samr_signals(o, h, l, c, spy_rsi, spy_chg, qqq_chg, v):
     """-> (setup with every rule, setup without the SPY RSI(2) < 50 rule, limits, RSI(2)) for one stock (Series) or many
-    (DataFrames, one column per stock, same dates)."""
+    (DataFrames, one column per stock, same dates). v = volume, for the dollarVolM >= 20 rule (added 20 Dec 2026)."""
     s50, s100, s200 = c.rolling(50).mean(), c.rolling(100).mean(), c.rolling(200).mean()
     rsi = _samr_rsi(c)
     bb = c.rolling(20).mean() - 2.5 * c.rolling(20).std(ddof=0)
@@ -27380,13 +27381,15 @@ def _samr_signals(o, h, l, c, spy_rsi, spy_chg, qqq_chg):
     tr = np.maximum(np.maximum(h - l, (h - pc).abs()), (l - pc).abs()).where(pc.notna(), h - l)
     atr_pct = tr.ewm(alpha=1 / 14, adjust=False).mean() / c * 100
     ext = np.trunc((((c - s50) / s50 * 100) / atr_pct) * 10) / 10      # KY atrMultiple, truncated to 0.1
+    dollar_vol_m = v.rolling(50).mean() * c / 1_000_000                # dollarVolM = 50-day avg volume x close, $ millions
     sr = spy_rsi.reindex(c.index).ffill()
     drop = (spy_chg.reindex(c.index) <= -2) & (qqq_chg.reindex(c.index) <= -2)
     if isinstance(c, pd.DataFrame):
         sr = pd.DataFrame({k: sr for k in c.columns}, index=c.index)
         drop = pd.DataFrame({k: drop for k in c.columns}, index=c.index)
     stock = ((c > s200) & (s200 > s200.shift()) & (s50 > s100) & (rsi < 50) & (c >= 20)
-             & (adr >= 3) & (adr <= 10) & (ext < 4.1) & ~drop & bb.notna())
+             & (adr >= 3) & (adr <= 10) & (ext < 4.1) & ~drop & bb.notna()
+             & (dollar_vol_m >= 20))                                   # dollarVolM not below $20M (added 20 Dec 2026)
     setup = stock & (sr < 50)                            # the strategy's entry also needs SPY RSI(2) < 50
     return setup.to_numpy(), stock.to_numpy(), np.round(bb.to_numpy(), 2), rsi.to_numpy()
 
@@ -27435,7 +27438,7 @@ def _samr_scan(_ticker_dfs, data_key):
         if sym in _SAMR_ETFS or sym.startswith("^") or raw is None or len(raw) < 260:
             continue
         try:
-            df = _samr_naive(raw)[["Open", "High", "Low", "Close"]].astype(float)
+            df = _samr_naive(raw)[["Open", "High", "Low", "Close", "Volume"]].astype(float)
         except Exception:
             continue
         if df.index[-1] != last_day:                         # stale or halted: no signal from an old bar
@@ -27447,8 +27450,8 @@ def _samr_scan(_ticker_dfs, data_key):
     syms, cols = [], []
     if tails:
         names = list(tails)
-        W = {k: pd.DataFrame({s: tails[s][k] for s in names}, index=master) for k in ("Open", "High", "Low", "Close")}
-        su, ss, lm, rs = _samr_signals(W["Open"], W["High"], W["Low"], W["Close"], spy_rsi, spy_chg, qqq_chg)
+        W = {k: pd.DataFrame({s: tails[s][k] for s in names}, index=master) for k in ("Open", "High", "Low", "Close", "Volume")}
+        su, ss, lm, rs = _samr_signals(W["Open"], W["High"], W["Low"], W["Close"], spy_rsi, spy_chg, qqq_chg, W["Volume"])
         first = np.array([len(master) - len(tails[s]) + 201 for s in names])
         O, L, C = W["Open"].to_numpy(), W["Low"].to_numpy(), W["Close"].to_numpy()
         en, sg, pd_ = _samr_walk(O, L, C, rs, su, lm, first)
@@ -27457,7 +27460,7 @@ def _samr_scan(_ticker_dfs, data_key):
             cols.append((en[k], sg[k], bool(ss[-1, k]), lm[-1, k], C[-1, k], rs[-1, k], C[-1, k] / C[-201, k]))
     for s, df in single.items():                            # a gap in its dates: on its own dates
         try:
-            su, ss, lm, rs = _samr_signals(df["Open"], df["High"], df["Low"], df["Close"], spy_rsi, spy_chg, qqq_chg)
+            su, ss, lm, rs = _samr_signals(df["Open"], df["High"], df["Low"], df["Close"], spy_rsi, spy_chg, qqq_chg, df["Volume"])
             O, L, C = (df[k].to_numpy()[:, None] for k in ("Open", "Low", "Close"))
             en, sg, pd_ = _samr_walk(O, L, C, rs[:, None], su[:, None], lm[:, None], np.array([201]))
             syms.append(s)
@@ -27569,6 +27572,7 @@ def _samr_download(symbols):
     for t in symbols:
         try:
             df = pd.DataFrame({k: raw[k][t] for k in ("Open", "High", "Low", "Close")}).dropna()
+            df["Volume"] = raw["Volume"][t].reindex(df.index)   # for the dollarVolM rule; NOT in the dropna, so price rows are unchanged
         except Exception:
             continue
         if not df.empty:
@@ -27628,3 +27632,197 @@ try:
     timed("save_setupalpha_mr_setups_to_public_repo", _samr_persist, _samr_day, _samr_set, _samr_n, _samr_spy)
 except Exception as _samr_e:
     st.warning(f"SetupAlpha MR badges unavailable right now: {_samr_e}")
+
+# ==============================================================================
+# 🧠 AI MARKET VERDICT — TODAY + WEEK-OVER-WEEK (added 20 Dec 2026)
+# One AI call that reads the readings this page has ALREADY computed (Lazy
+# Exposure verdict, Risk Mode checklist, regime score, Titanic warning,
+# dispersion, FTD, Breakout Health, breadth counts, SPY RSI(2), Finviz rotation)
+# and says where they agree or conflict. The week-over-week part compares each
+# reading with ~1 week (5 sessions) and ~1 month (20 sessions) ago, from the
+# in-page histories plus the GitHub history files (breakout_health_history,
+# lazy_exposure_history, risk_env.txt, finviz_history). The only new read is the
+# cached (1 h) lazy_exposure_history/history.json. Nothing is written anywhere.
+# Result cached in session_state per trading day + key readings; 🔄 forces a rerun.
+# Display-only and soft-fail; own names (_amv*), touches nothing above.
+# ==============================================================================
+def _amv_g(name):
+    return globals().get(name)
+
+
+def _amv_f(x, fmt="{:.0f}"):
+    try:
+        return fmt.format(float(x)) if x is not None and np.isfinite(float(x)) else "n/a"
+    except Exception:
+        return "n/a"
+
+
+def _amv_trio(values):
+    """values: numeric sequence oldest -> newest. -> (now, 5 sessions ago, 20 sessions ago), None where missing."""
+    s = pd.to_numeric(pd.Series(list(values)), errors="coerce").dropna()
+    if s.empty:
+        return None
+    return tuple(float(s.iloc[-1 - k]) if len(s) > k else None for k in (0, 5, 20))
+
+
+def _amv_line(label, trio, fmt="{:.0f}"):
+    if not trio:
+        return None
+    now, w, m = trio
+    txt = f"{label}: now {_amv_f(now, fmt)}"
+    if w is not None:
+        txt += f" · 1W ago {_amv_f(w, fmt)}"
+    if m is not None:
+        txt += f" · 1M ago {_amv_f(m, fmt)}"
+    return txt
+
+
+def _amv_prior_plus_today(df, date_col, val_col, today_val):
+    """Saved daily history (dates before today) + today's live value, oldest -> newest."""
+    d = df[[date_col, val_col]].dropna().copy()
+    d[date_col] = d[date_col].astype(str).str[:10]
+    d = d[d[date_col] < datetime.date.today().isoformat()].sort_values(date_col)
+    vals = d[val_col].tolist()
+    if today_val is not None:
+        vals.append(today_val)
+    return vals
+
+
+def _amv_snapshot():
+    """-> (today_lines, history_lines, signature parts). Every block is soft-fail."""
+    today, hist = [], []
+
+    def add(lst, fn):
+        try:
+            v = fn()
+            if v:
+                lst.append(v)
+        except Exception:
+            pass
+
+    # ---- today -----------------------------------------------------------------
+    add(today, lambda: f"Lazy Exposure verdict: {_amv_g('verdict')} ({_amv_f(_amv_g('composite_score'))}/100), "
+                       f"setup tilt: {_amv_g('tilt_label')}" if _amv_g("verdict") else None)
+    add(today, lambda: f"Risk Mode checklist: {_amv_g('_re_score')}/8 checks met -> risk mode "
+                       f"{'ON (0.5% risk)' if _amv_g('_re_on') else 'OFF (0.25% risk)'}"
+                       if _amv_g("_re_score") is not None else None)
+    for _r in (_amv_g("_re_rows") or []):
+        add(today, lambda _r=_r: f"  - {_r['Metric']}: {_r['Today']} (healthy = {_r['Healthy']}; "
+                                 f"{'MET' if _r['Met'] is True else ('NOT met' if _r['Met'] is False else 'no data')}"
+                                 f"{'' if _r['Counts'] else ', watch-only'})")
+    add(today, lambda: f"Market regime: {_amv_f(_amv_g('pct_above_ema200'), '{:.1f}')}% of stocks above 200 EMA"
+                       if _amv_g("pct_above_ema200") is not None else None)
+    add(today, lambda: (f"Regime score (0-100): {_amv_f(_amv_g('_s_now'))} = {_amv_g('_rg')}; "
+                        f"bullish-cycle day {_amv_g('_cycle')}; {_amv_g('_flips')} bull/caution flips in 40 sessions; "
+                        f"3-session change {_amv_f(-float(_amv_g('_drop3') or 0), '{:+.0f}')}")
+                       if _amv_g("_s_now") is not None else None)
+    add(today, lambda: f"Titanic/Hindenburg-style warnings in last 30 sessions: {_amv_g('_n30')}"
+                       if _amv_g("_n30") is not None else None)
+    add(today, lambda: (f"Dispersion vs correlation: avg correlation {_amv_f(_amv_g('_dc')['corr'].iloc[-1], '{:.2f}')} "
+                        f"(1-yr percentile {_amv_f(_amv_g('_pc_c'))}), dispersion/correlation ratio percentile "
+                        f"{_amv_f(_amv_g('_pc_r'))}") if isinstance(_amv_g("_dc"), pd.DataFrame) else None)
+    _ftd = _amv_g("_ftd_results") or {}
+    for _t, _res in _ftd.items():
+        add(today, lambda _t=_t, _res=_res: (
+            f"IBD follow-through ({_t}): state {_res.get('state')}"
+            + (f", last FTD {_res['ftd_dates'][-1]} ({_res.get('bars_since_ftd')} sessions ago)" if _res.get("ftd_dates") else ", no FTD found")
+            + (", FTD TODAY" if _res.get("today_ftd") else "")
+            + (f", rally attempt day {_res.get('rally_day')}" if _res.get("state") == "correction" and _res.get("rally_day") else "")
+        ) if isinstance(_res, dict) else None)
+    add(today, lambda: (f"Breakout Health: {_amv_f(_amv_g('_bh_agg_score'))}/100 ({_amv_g('_bh_verdict')}) "
+                        f"across {len(_amv_g('bh_df'))} recent 2nd-pivot breakouts")
+                       if _amv_g("_bh_agg_score") is not None and isinstance(_amv_g("bh_df"), pd.DataFrame) else None)
+    add(today, lambda: (f"Leadership counts: Minervini {_amv_g('know_total_count')}, all-time-high closes "
+                        f"{len(_amv_g('ath_list') or [])}, True Market Leaders {len(_amv_g('tml_list') or [])} "
+                        f"(avg move today {_amv_f(_amv_g('_tml_avg'), '{:+.2f}')}%), RS Leaders {len(_amv_g('leader_list') or [])}, "
+                        f"Blue Dots {len([s for s in (_amv_g('leader_rs_nh_matches') or []) if s != 'SPY'])}"))
+    add(today, lambda: (f"SPY RSI(2): latest {_amv_f(_amv_g('_spyrsi').iloc[-1], '{:.1f}')}, "
+                        f"{_amv_f(_amv_g('_spyrsi_pct'))}% of last 60 sessions below 50")
+                       if isinstance(_amv_g("_spyrsi"), pd.Series) and len(_amv_g("_spyrsi")) else None)
+    add(today, lambda: ("Finviz top 1-week industries: "
+                        + ", ".join(f"{r['Industry']} ({r['1W']:+.1f}%)" for _, r in _amv_g("top10_1w").head(5).iterrows()))
+                       if isinstance(_amv_g("top10_1w"), pd.DataFrame) and not _amv_g("top10_1w").empty else None)
+
+    # ---- week-over-week / month (in-page histories) --------------------------------
+    add(hist, lambda: _amv_line("Minervini count", _amv_trio(_amv_g("historical_df")["Minervini Count"])))
+    add(hist, lambda: _amv_line("All-time-high close count", _amv_trio(_amv_g("ath_count_hist")["ATH Count"])))
+    add(hist, lambda: _amv_line("True Market Leader count", _amv_trio(_amv_g("tml_hist")["TML Count"])))
+    add(hist, lambda: _amv_line("RS Leader count", _amv_trio(_amv_g("leader_hist")["Leader Count"])))
+    add(hist, lambda: (lambda r: (f"True Market Leader avg daily move: last 5 sessions avg {_amv_f(r.tail(5).mean(), '{:+.2f}')}% "
+                                  f"vs prior 5 sessions {_amv_f(r.iloc[-10:-5].mean(), '{:+.2f}')}%") if len(r) >= 10 else None)(
+        pd.to_numeric(_amv_g("tml_rise_hist")["TML Avg Daily Rise %"], errors="coerce").dropna()))
+    add(hist, lambda: _amv_line("Regime score", _amv_trio(_amv_g("_rsc"))))
+    # ---- GitHub history files ----------------------------------------------------
+    add(hist, lambda: _amv_line("Lazy Exposure score (lazy_exposure_history)", _amv_trio(_amv_prior_plus_today(
+        load_lazy_exposure_history_github(), "date", "score", _amv_g("composite_score")))))
+    add(hist, lambda: _amv_line("Breakout Health score (breakout_health_history)", _amv_trio(_amv_prior_plus_today(
+        _amv_g("_bh_hist_df"), "date", "avg_score", _amv_g("_bh_agg_score")))))
+    add(hist, lambda: (lambda rows: ("Risk Mode ON/OFF, last 10 sessions oldest->newest (risk_env.txt): "
+                                     + " ".join(rows[d] for d in sorted(rows)[-10:])) if rows else None)(
+        (_amv_g("_re_memo") or {}).get("rows") or {}))
+    add(hist, lambda: (f"Finviz rotation {_amv_g('comparison_label')} (finviz_history): new in top-10 1W industries: "
+                       f"{', '.join(_amv_g('new_this_week') or []) or 'none'}; dropped out: "
+                       f"{', '.join(_amv_g('dropped_this_week') or []) or 'none'}")
+                      if _amv_g("prior_finviz_df") is not None else None)
+
+    sig = [str(_amv_g("verdict")), str(_amv_g("_re_score")), str(_amv_g("_rg"))]
+    return today, hist, sig
+
+
+def generate_ai_market_verdict(today_txt, hist_txt):
+    prompt = f"""
+You are a disciplined IBD / Minervini-style market analyst advising a swing trader. Below is today's snapshot from the trader's own dashboard, then how key readings changed versus about 1 week (5 sessions) and 1 month (20 sessions) ago. Use ONLY these numbers; never invent data. Ignore any reading marked n/a or missing.
+
+TODAY:
+{today_txt}
+
+CHANGE OVER TIME:
+{hist_txt}
+
+Respond with EXACTLY these 6 lines, each starting with the bolded label below followed by a colon, then the content on the SAME line. No extra bullets, headers or commentary. Do not rename or reorder the labels.
+
+**Overall Verdict**: One of AGGRESSIVE / NORMAL / CAUTIOUS / DEFENSIVE, then one sentence citing the 2-3 readings that matter most.
+**Signals Agree**: Which readings line up with the verdict (name them with their numbers).
+**Conflicts**: The most important disagreement between readings (e.g. index trend vs breadth, Risk Mode vs regime score, counts rising vs leaders' daily moves falling) and which side the evidence favors; write "None material" if there is none.
+**Week-over-Week**: What improved and what deteriorated versus 1 week ago, and whether the 1-month trend confirms or contradicts it.
+**What Would Change the View**: The 1-2 specific readings and levels to watch next that would upgrade or downgrade the verdict.
+**Tactical Takeaway**: One line on exposure / position sizing consistent with the verdict and the Risk Mode result.
+
+Be direct, quote numbers, no fluff. Each line's content 1-2 sentences max.
+"""
+    return ai_generate(prompt, max_tokens=700)
+
+
+try:
+    st.markdown("---")
+    st.markdown("#### 🧠 AI Market Verdict — Today + Week-over-Week "
+                "<span style='color:#888;font-size:12px;'>(reads this page's signals and the GitHub history files; "
+                "where they agree, where they conflict, what changed)</span>", unsafe_allow_html=True)
+    _amv_today, _amv_hist, _amv_sig_parts = _amv_snapshot()
+    if not _amv_today:
+        raise ValueError("no signals available on this run")
+    _amv_today_txt = "\n".join(_amv_today)
+    _amv_hist_txt = "\n".join(_amv_hist) or "(no history available)"
+    try:
+        _amv_day = _risk_env_trading_date()
+    except Exception:
+        _amv_day = datetime.date.today().isoformat()
+    _amv_sig = "|".join([_amv_day] + _amv_sig_parts)
+
+    _amv_force = st.button("🔄 Refresh AI Market Verdict", key="retry_ai_market_verdict")
+    if _amv_force or st.session_state.get("ai_market_verdict_key") != _amv_sig:
+        with st.spinner("AI is weighing today's market signals..."):
+            _amv_result = timed_llm("generate_ai_market_verdict", generate_ai_market_verdict,
+                                    _amv_today_txt, _amv_hist_txt)
+        if _amv_result:
+            st.session_state["ai_market_verdict_result"] = _amv_result
+            st.session_state["ai_market_verdict_key"] = _amv_sig
+
+    if "ai_market_verdict_result" in st.session_state:
+        render_ai_points_table(st.session_state["ai_market_verdict_result"])
+    with st.expander("Data sent to the AI"):
+        st.text("TODAY:\n" + _amv_today_txt + "\n\nCHANGE OVER TIME:\n" + _amv_hist_txt)
+    st.caption("AI summary of the readings above, not a new signal: check it against the sections it quotes. "
+               "Re-runs once per trading day, or when the Lazy Exposure verdict, Risk Mode score or regime changes.")
+except Exception as _amv_e:
+    st.warning(f"AI Market Verdict unavailable right now: {_amv_e}")
