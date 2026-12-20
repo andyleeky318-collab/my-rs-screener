@@ -1333,7 +1333,7 @@ if lime_perf_rows:
         i_1w, ex_1w = idx_1w[sym]
         y1 = row_y(i_1d); y2 = row_y(i_1w)
         c  = color(rows_1d[i_1d]["pct"])
-        auto = is_auto(sym, top1_1d, last_1d, top1_1w, last_1w)
+        auto = is_auto(sym, top1_1d, last_1d, top1_1w, last_1w) or sym in two_month_high_syms  # striped bars also auto-connect
         auto_opacity = "0.9" if auto else "0"
         lines_html += (
             f'<line class="mesh mesh-{sym}{" mesh-auto" if auto else ""}" '
@@ -1348,7 +1348,7 @@ if lime_perf_rows:
         i_1m, ex_1m = idx_1m[sym]
         y1 = row_y(i_1w); y2 = row_y(i_1m)
         c  = color(rows_1w[i_1w]["pct_1w"])
-        auto = is_auto(sym, top1_1w, last_1w, top1_1m, last_1m)
+        auto = is_auto(sym, top1_1w, last_1w, top1_1m, last_1m) or sym in two_month_high_syms  # striped bars also auto-connect
         auto_opacity = "0.9" if auto else "0"
         lines_html += (
             f'<line class="mesh mesh-{sym}{" mesh-auto" if auto else ""}" '
