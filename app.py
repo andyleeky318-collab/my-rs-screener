@@ -27478,8 +27478,10 @@ def _samr_scan(_ticker_dfs, data_key):
 
 
 # Setup list -> public repo (GITHUB_PUBLIC_REPO), same pattern as KQ_Breakout_Healthy.txt:
-#   setupalpha_mr_setups.txt   one line per trading day: "YYYY-MM-DD,TICK1:LIMIT1,TICK2:LIMIT2,..." = every stock meeting
+#   setupalpha_mr_setups.txt   one line per trading day: "YYYY-MM-DD,SPYRSI2=41.30,TICK1:LIMIT1,TICK2:LIMIT2,..." = every stock meeting
 #   the stock's setup criteria at that day's close (SPY RSI(2) < 50 NOT required, as in TradingView's screener column),
+#   SPYRSI2= that day's SPY RSI(2), 2 decimals (since 20 Dec 2026; alpaca2 uses it only to cross-check its own Alpaca value;
+#   no ':' so older bot versions ignore it as an unknown token),
 #   best rank (Close / Close[200]) first; LIMIT = next day's buy limit at the lower Bollinger band, 2 decimals, as on the
 #   badge; "YYYY-MM-DD," = checked, no setups.  Lines saved before 19 Dec 2026 hold tickers only, without ":LIMIT".
 #   The strategy itself buys only when SPY RSI(2) < 50.
@@ -27502,14 +27504,14 @@ def _samr_memo():
     return {}
 
 
-def _samr_save_setups(date_str, tickers):
-    """Upsert 'date_str,T1:LIM1,T2:LIM2,...' into setupalpha_mr_setups.txt (tickers = the 'T:LIM' entries).
-    -> True when the file holds that line."""
+def _samr_save_setups(date_str, tickers, spy_rsi=None):
+    """Upsert 'date_str,SPYRSI2=xx.xx,T1:LIM1,T2:LIM2,...' into setupalpha_mr_setups.txt (tickers = the 'T:LIM' entries;
+    no SPYRSI2 token when spy_rsi is None / NaN). -> True when the file holds that line."""
     repo = st.secrets.get("GITHUB_PUBLIC_REPO")
     branch = st.secrets.get("GITHUB_PUBLIC_BRANCH", "main")
     if not repo or not (st.secrets.get("GITHUB_PUBLIC_TOKEN") or st.secrets.get("GITHUB_TOKEN")):
         return False
-    value = ",".join(tickers)
+    value = ",".join(([f"SPYRSI2={float(spy_rsi):.2f}"] if spy_rsi is not None and np.isfinite(spy_rsi) else []) + list(tickers))
     memo = _samr_memo()
     if memo.get("last") == (date_str, value):
         return True
@@ -27539,7 +27541,7 @@ def _samr_save_setups(date_str, tickers):
     return True
 
 
-def _samr_persist(bar_day, setups, n_scanned):
+def _samr_persist(bar_day, setups, n_scanned, spy_rsi=None):
     """Save the day's setup list when the session is finished and the data looks complete. Never raises."""
     try:
         now_et = datetime.datetime.now(ZoneInfo("America/New_York"))
@@ -27548,7 +27550,7 @@ def _samr_persist(bar_day, setups, n_scanned):
             return None                                  # today's session is not finished
         if n_scanned < _SAMR_MIN_SCANNED:
             return None                                  # incomplete download: keep the file as it is
-        ok = _samr_save_setups(day.isoformat(), [f"{s}:{lim:.2f}" for s, lim, *_ in setups])
+        ok = _samr_save_setups(day.isoformat(), [f"{s}:{lim:.2f}" for s, lim, *_ in setups], spy_rsi)
         if not ok:
             notify_github_push_failure(SAMR_PUBLIC_FILEPATH, "GitHub error or config missing")
         return ok
@@ -27623,6 +27625,6 @@ try:
                "paper position (filled where the backtest would fill); if you hold it at a different price, use your own "
                "entry for the stop (a close more than 10 % below it). Prices are not dividend-adjusted, as on TradingView "
                "and in the backtest.")
-    timed("save_setupalpha_mr_setups_to_public_repo", _samr_persist, _samr_day, _samr_set, _samr_n)
+    timed("save_setupalpha_mr_setups_to_public_repo", _samr_persist, _samr_day, _samr_set, _samr_n, _samr_spy)
 except Exception as _samr_e:
     st.warning(f"SetupAlpha MR badges unavailable right now: {_samr_e}")
