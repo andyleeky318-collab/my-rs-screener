@@ -17258,26 +17258,49 @@ def save_pct_below_sma50_snapshot_github(date_obj, pct):
         pass
 
 @st.cache_data(ttl=3600)
-def load_pct_below_sma50_history_github(max_days=60):
+def load_below50_streak_history_github(before_date_iso, threshold=30.0, max_files=500):
+    """Saved % values, newest first, of the weekday snapshots dated BEFORE
+    before_date_iso. Fetches files only until the first value below threshold
+    (that ends the streak), so the count is not capped at a fixed 60 files.
+    Fixed 20 Dec 2026: the old loader read the last 60 files INCLUDING today's
+    (just saved), which counted today twice and capped the streak at 61."""
     import json
     repo   = st.secrets.get("GITHUB_REPO")
     branch = st.secrets.get("GITHUB_BRANCH", "main")
     if not repo or not st.secrets.get("GITHUB_TOKEN"):
-        return pd.DataFrame()
+        return []
     url = f"{GITHUB_API}/repos/{repo}/contents/pct_below_sma50_history"
+    pcts = []
     try:
         resp = requests.get(url, headers=_github_headers(), params={"ref": branch}, timeout=10)
         if resp.status_code != 200:
-            return pd.DataFrame()
-        entries = sorted(resp.json(), key=lambda e: e["name"])[-max_days:]
-        rows = []
-        for entry in entries:
+            return []
+        dated = []
+        for entry in resp.json():
+            name = entry.get("name", "")
+            if not (name.startswith("below50_") and name.endswith(".json")):
+                continue
+            try:
+                d = datetime.date.fromisoformat(name[len("below50_"):-len(".json")])
+            except ValueError:
+                continue
+            if d.weekday() >= 5 or d.isoformat() >= before_date_iso:
+                continue   # weekend runs repeat Friday's close; today is counted live
+            dated.append((d, entry))
+        dated.sort(key=lambda x: x[0], reverse=True)
+        for _d, entry in dated[:max_files]:
             file_resp = requests.get(entry["url"], headers=_github_headers(), params={"ref": branch}, timeout=10)
-            if file_resp.status_code == 200:
-                rows.append(json.loads(base64.b64decode(file_resp.json()["content"]).decode()))
-        return pd.DataFrame(rows)
+            if file_resp.status_code != 200:
+                break      # unknown day: stop rather than guess
+            pct = json.loads(base64.b64decode(file_resp.json()["content"]).decode()).get("pct")
+            if pct is None:
+                break
+            pcts.append(float(pct))
+            if float(pct) < threshold:
+                break
+        return pcts
     except Exception:
-        return pd.DataFrame()
+        return pcts
 
 def _pct_below_sma50_box_html(label, pct, streak_days, triggered):
     if triggered:
@@ -17306,17 +17329,19 @@ pct_below_sma50 = timed("compute_pct_below_sma50", compute_pct_below_sma50, stoc
 
 _below50_today = datetime.date.today()
 timed("save_pct_below_sma50_snapshot_github", save_pct_below_sma50_snapshot_github, _below50_today, pct_below_sma50)
-_below50_hist_df = timed("load_pct_below_sma50_history_github", load_pct_below_sma50_history_github)
+# Today's live value counts once, as the latest weekday (a Sat/Sun run still
+# shows Friday's close), and only saved weekdays before that are read back.
+_below50_eff = _below50_today - datetime.timedelta(days=max(0, _below50_today.weekday() - 4))
 
 _below30_streak = 0
 if pct_below_sma50 is not None and pct_below_sma50 >= 30:
     _below30_streak = 1
-    if not _below50_hist_df.empty:
-        for _pct in reversed(_below50_hist_df["pct"].tolist()):
-            if _pct >= 30:
-                _below30_streak += 1
-            else:
-                break
+    _below50_prev = timed("load_below50_streak_history_github", load_below50_streak_history_github, _below50_eff.isoformat()) or []
+    for _pct in _below50_prev:
+        if _pct >= 30:
+            _below30_streak += 1
+        else:
+            break
 
 _below30_triggered = _below30_streak >= 10
 
