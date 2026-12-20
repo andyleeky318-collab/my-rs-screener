@@ -15560,17 +15560,22 @@ with st.spinner("Saving 7-day rolling earnings snapshot..."):
 # and this list is always a subset of it; one extra Finnhub call (cached 6 h) keeps only dates inside the 5-day window.
 # Separate from the 7-day file: own file, own functions, own error handling; it only reads earnings_7d_tickers.
 # - not written when the Finnhub 5-day call fails (the file keeps its last list); a failed call is not cached
+# - first line "# YYYY-MM-DD to YYYY-MM-DD (n)" = the window (20 Dec 2026): an empty list is then "checked, none", and a reader can
+#   reject a list that is too old.  alpaca2 accepts only a dated list from the setup day on.
+# - an empty 7-day list can also mean that the 7-day Finnhub call failed (it returns [] then), so with no 7-day tickers the
+#   5-day call checks all KNOWN_STOCKS itself instead of writing an empty list unchecked (20 Dec 2026)
 # - a commit only when the list changed; nothing is shown on the page; a GitHub failure sends one Telegram
 EARNINGS_5D_FILEPATH = "upcoming_earnings_5day.txt"
 _EARNINGS_5D_LAST_DAY_OFFSET = 4                         # today + 4 = 5 calendar days, today included
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
-def fetch_known_stocks_earnings_next_5_days(tickers_7d_tuple):
-    """Tickers of the 7-day list whose upcoming (not yet reported) Finnhub date is within today .. today + 4.
-    Raises when the Finnhub call fails, so the failure is not cached and the caller skips the save."""
-    if not tickers_7d_tuple:
-        return []
+def fetch_known_stocks_earnings_next_5_days(tickers_7d_tuple, known_tuple=()):
+    """-> (window start ISO, window end ISO, tickers): tickers of the 7-day list whose upcoming (not yet reported) Finnhub date is
+    within today .. today + 4.  An empty 7-day list (none, or its Finnhub call failed) -> all known_tuple tickers are checked here.
+    Raises when the Finnhub call fails or there is nothing to check, so the failure is not cached and the caller skips the save."""
+    if not tickers_7d_tuple and not known_tuple:
+        raise RuntimeError("no tickers to check")
     finnhub_key = st.secrets.get("FINNHUB_API_KEY")
     if not finnhub_key:
         raise RuntimeError("FINNHUB_API_KEY not configured")
@@ -15583,7 +15588,7 @@ def fetch_known_stocks_earnings_next_5_days(tickers_7d_tuple):
     )
     resp.raise_for_status()
     rows = resp.json().get("earningsCalendar", []) or []
-    candidates = set(tickers_7d_tuple)
+    candidates = set(tickers_7d_tuple) if tickers_7d_tuple else set(known_tuple)
     start_s, end_s = str(today), str(end_date)
     upcoming = set()
     for r in rows:
@@ -15596,7 +15601,7 @@ def fetch_known_stocks_earnings_next_5_days(tickers_7d_tuple):
         if r.get("epsActual") is not None or r.get("revenueActual") is not None:
             continue
         upcoming.add(sym)
-    return sorted(upcoming)
+    return start_s, end_s, sorted(upcoming)
 
 
 @st.cache_resource(show_spinner=False)
@@ -15605,14 +15610,16 @@ def _earnings_5d_memo():
     return {}
 
 
-def save_earnings_5day_snapshot_github(tickers):
-    """Writes upcoming_earnings_5day.txt in the public repo when its content differs. Never raises."""
+def save_earnings_5day_snapshot_github(result):
+    """Writes upcoming_earnings_5day.txt in the public repo when its content differs. Never raises.
+    result = (window start, window end, tickers) from fetch_known_stocks_earnings_next_5_days."""
     try:
         repo   = st.secrets.get("GITHUB_PUBLIC_REPO")
         branch = st.secrets.get("GITHUB_PUBLIC_BRANCH", "main")
         if not repo or not (st.secrets.get("GITHUB_PUBLIC_TOKEN") or st.secrets.get("GITHUB_TOKEN")):
             return                                       # the 7-day save already warns about the missing config
-        content_str = "\n".join(tickers)
+        start_s, end_s, tickers = result
+        content_str = "\n".join([f"# {start_s} to {end_s} ({len(tickers)})"] + list(tickers))
         memo = _earnings_5d_memo()
         if memo.get("last") == content_str:
             return
@@ -15645,12 +15652,13 @@ def save_earnings_5day_snapshot_github(tickers):
 
 
 try:
-    earnings_5d_tickers = timed(
+    earnings_5d_result = timed(
         "fetch_known_stocks_earnings_next_5_days",
         fetch_known_stocks_earnings_next_5_days,
-        tuple(earnings_7d_tickers or ())
+        tuple(earnings_7d_tickers or ()),
+        tuple(stocks_tuple or ())
     )
-    timed("save_earnings_5day_snapshot_github", save_earnings_5day_snapshot_github, earnings_5d_tickers)
+    timed("save_earnings_5day_snapshot_github", save_earnings_5day_snapshot_github, earnings_5d_result)
 except Exception:
     pass                                                 # Finnhub 5-day call failed: keep the file as it is
 
@@ -17318,6 +17326,176 @@ below50_col1, below50_col2, below50_col3, below50_col4 = st.columns(4)
 
 with below50_col1:
     st.markdown(_pct_below_sma50_box_html("Stocks < 50DMA", pct_below_sma50, _below30_streak, _below30_triggered), unsafe_allow_html=True)
+
+# ==============================================================================
+# CHOPPY MARKET (BOX) + OVERSOLD RALLY boxes (added 20 Dec 2026), on the "Stocks < 50DMA" row.
+# Rules tested in backtest_fronttest (docs/STUDY_20261220_BEAR_CHOP.md, docs/search/oversold_rally_study.py).
+# Chop: SPY over the last 40 closes: high-low range <= 10 %, Kaufman efficiency ratio |C - C[40]| / sum |dC|
+#   <= 0.25, and the close visited both the top 20 % and the bottom 20 % of the range. Breakout strategies are
+#   off while it is lit; buy RSI(2) dips instead (list at the bottom of the page). A close more than 0.5 ATR(14)
+#   outside the box ends it.
+# Oversold rally (washout): all 4 of: SPY or QQQ ATR Multiple <= -3 (the ATR Multiple boxes' formula), >= 80 %
+#   of stocks below their 50 SMA, the median stock >= 8 % below its 50 SMA, >= 80 % of stocks below their
+#   20 SMA. 2015-2026: SPY +4.7 % over the next 20 sessions on those days (79 % up) vs +0.9 % (66 %) on all
+#   days, 14 separate washouts. Waiting for a "curl up" (close above the prior day's high, or the 5 SMA turning
+#   up) did NOT help: the 5-day return after the curl was negative. VIX >= 30 is shown as a tell (+5.2 %, 85 %).
+# Stocks only (the ETFs in KNOWN_STOCKS are left out). Display-only and soft-fail.
+# ==============================================================================
+_MKT_BOX_N, _MKT_BOX_W, _MKT_BOX_ER = 40, 0.10, 0.25
+# Stocks only: the ETFs in KNOWN_STOCKS (moved up from the SetupAlpha MR section, which uses it too).
+_SAMR_ETFS = frozenset((
+    "ARKF ARKG ARKK ARKQ ARKW ARKX BETZ BITO BOTZ BUG CIBR CLOU COPX DRAM EEM ETHA EUV EWJ EWY FOTO GDX GLD GRID GXC HACK "
+    "HBMX HYDR IAI IAT IBB IBIT ICLN IGV IHF IHI IPAY IPO ITA ITB IWM IYT IYZ JETS KBE KBWB KRE KWEB LIT LYTE MAGS MJ NASA "
+    "NCLD NLR PALL PBW PEJ PICK PLTM QQQ QTUM REMX RSP SHLD SIL SLV SLX SMH SOLT SOXX SPHB SPMO SPY TAN TLT TQQQ UFO URA "
+    "USO VTV VUG WGMI XAR XBI XHB XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY XMAG XME XOP XRT XTL XTN XXRP").split())
+
+
+def _mkt_chop_state(spy_df):
+    """-> dict for the box, or None. Closes only, as in the study."""
+    if spy_df is None or len(spy_df) < _MKT_BOX_N + 20:
+        return None
+    c = spy_df["Close"].astype(float).dropna()
+    n = _MKT_BOX_N
+    hi, lo = c.rolling(n).max(), c.rolling(n).min()
+    er = (c - c.shift(n)).abs() / c.diff().abs().rolling(n).sum()
+    pos = (c - lo) / (hi - lo)
+    top = (pos >= 0.8).astype(int).rolling(n).max() > 0
+    bot = (pos <= 0.2).astype(int).rolling(n).max() > 0
+    rng = hi / lo - 1
+    on = ((rng <= _MKT_BOX_W) & (er <= _MKT_BOX_ER) & top & bot).fillna(False)
+    days = 0
+    for v in reversed(on.tolist()):
+        if not v:
+            break
+        days += 1
+    h, l = spy_df["High"].astype(float), spy_df["Low"].astype(float)
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1 / 14, adjust=False).mean()
+    last_on = on[on].index[-1] if on.any() else None
+    return {"on": bool(on.iloc[-1]), "days": days, "range": float(rng.iloc[-1] * 100), "er": float(er.iloc[-1]),
+            "top": bool(top.iloc[-1]), "bot": bool(bot.iloc[-1]), "hi": float(hi.iloc[-1]), "lo": float(lo.iloc[-1]),
+            "up": float(hi.iloc[-1] + 0.5 * atr.iloc[-1]), "dn": float(lo.iloc[-1] - 0.5 * atr.iloc[-1]),
+            "last_on": last_on}
+
+
+def _mkt_atr_mult_series(df):
+    c, h, l = df["Close"].astype(float), df["High"].astype(float), df["Low"].astype(float)
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
+    atr_pct = tr.rolling(14).mean() / c * 100
+    s50 = c.rolling(50).mean()
+    return ((c - s50) / s50 * 100) / atr_pct.replace(0, np.nan)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _mkt_vix_last():
+    try:
+        raw = yf.download("^VIX", period="1mo", interval="1d", progress=False, auto_adjust=True)
+        s = raw["Close"]
+        s = s.iloc[:, 0] if isinstance(s, pd.DataFrame) else s
+        s = s.dropna()
+        return float(s.iloc[-1]) if len(s) else None
+    except Exception:
+        return None
+
+
+def _mkt_oversold_state(_ticker_dfs, etfs):
+    spy, qqq = _ticker_dfs.get("SPY"), _ticker_dfs.get("QQQ")
+    if spy is None or qqq is None:
+        return None
+    closes = {t: df["Close"] for t, df in _ticker_dfs.items()
+              if t in KNOWN_STOCKS and t not in etfs and df is not None and len(df) >= 60}
+    if len(closes) < 100:
+        return None
+    C = pd.DataFrame(closes).sort_index()
+    C = C[C.index >= spy.index[0]]
+    m20, m50 = C.rolling(20).mean(), C.rolling(50).mean()
+    ok20, ok50 = m20.notna() & C.notna(), m50.notna() & C.notna()
+    b20 = ((C < m20) & ok20).sum(axis=1) / ok20.sum(axis=1).replace(0, np.nan) * 100
+    b50 = ((C < m50) & ok50).sum(axis=1) / ok50.sum(axis=1).replace(0, np.nan) * 100
+    med50 = ((C / m50 - 1) * 100).where(ok50).median(axis=1)
+    sa = _mkt_atr_mult_series(spy).reindex(C.index)
+    qa = _mkt_atr_mult_series(qqq).reindex(C.index)
+    a = (sa <= -3) | (qa <= -3)
+    b, cc, d = b50 >= 80, med50 <= -8, b20 >= 80
+    score = a.astype(int) + b.astype(int) + cc.astype(int) + d.astype(int)
+    valid = b20.notna() & b50.notna() & sa.notna()
+    full = (score == 4) & valid
+    last_on = full[full].index[-1] if full.any() else None
+    return {"score": int(score.iloc[-1]), "on": bool(full.iloc[-1]), "spy_atrm": float(sa.iloc[-1]), "qqq_atrm": float(qa.iloc[-1]),
+            "a": bool(a.iloc[-1]), "b50": float(b50.iloc[-1]), "b": bool(b.iloc[-1]), "med50": float(med50.iloc[-1]),
+            "c": bool(cc.iloc[-1]), "b20": float(b20.iloc[-1]), "d": bool(d.iloc[-1]), "last_on": last_on}
+
+
+def _mkt_lit_box_html(label, big, lines, lit, lit_colors):
+    """Bright when lit, dim grey when not; same size as the boxes on this row."""
+    if lit:
+        bg, border, text_color = lit_colors
+        sub = "#eeeeee"
+    else:
+        bg, border, text_color, sub = "#141414", "#2a2a2a", "#6b6b6b", "#7a7a7a"
+    body = "<br>".join(lines)
+    return f"""
+    <div style="background:{bg}; border:2px solid {border}; border-radius:8px;
+                padding:12px; min-height:102px;">
+        <div style="font-size:14px; font-weight:bold; color:{text_color}; margin-bottom:6px;">
+            {label}
+        </div>
+        <div style="font-size:22px; font-weight:900; color:{text_color}; margin-bottom:6px;">
+            {big}
+        </div>
+        <div style="font-size:11px; color:{sub}; line-height:1.4; word-wrap:break-word;">
+            {body}
+        </div>
+    </div>
+    """
+
+
+def _mkt_ck(flag):
+    return "✓" if flag else "✗"
+
+
+try:
+    _mkt_chop = _mkt_chop_state(ticker_dfs_shared.get("SPY"))
+    if _mkt_chop is None:
+        raise ValueError("SPY prices not available")
+    _mkt_chop_last = (f"last lit {pd.Timestamp(_mkt_chop['last_on']).strftime('%d %b %Y')}"
+                      if _mkt_chop["last_on"] is not None and not _mkt_chop["on"] else "")
+    with below50_col2:
+        st.markdown(_mkt_lit_box_html(
+            "SPY Choppy (40-day box)",
+            f"CHOP · {_mkt_chop['days']} days" if _mkt_chop["on"] else "Not choppy",
+            [f"range {_mkt_chop['range']:.1f}% (≤ 10) {_mkt_ck(_mkt_chop['range'] <= 10)} · "
+             f"ER {_mkt_chop['er']:.2f} (≤ 0.25) {_mkt_ck(_mkt_chop['er'] <= 0.25)} · "
+             f"top {_mkt_ck(_mkt_chop['top'])} bottom {_mkt_ck(_mkt_chop['bot'])}",
+             (f"<b>Breakouts off</b> · buy RSI(2) dips (list at the bottom). Box ends on a close "
+              f"&gt; {_mkt_chop['up']:.2f} or &lt; {_mkt_chop['dn']:.2f}") if _mkt_chop["on"]
+             else ("Breakouts off while lit · " + _mkt_chop_last).rstrip(" ·")],
+            _mkt_chop["on"], ("#3a3200", "#ffd600", "#ffea00")), unsafe_allow_html=True)
+except Exception as _mkt_e:
+    with below50_col2:
+        st.caption(f"Choppy box unavailable: {_mkt_e}")
+
+try:
+    _mkt_os = _mkt_oversold_state(ticker_dfs_shared, _SAMR_ETFS)
+    if _mkt_os is None:
+        raise ValueError("not enough prices")
+    _mkt_vix = _mkt_vix_last()
+    _mkt_os_last = (f"last lit {pd.Timestamp(_mkt_os['last_on']).strftime('%d %b %Y')}"
+                    if _mkt_os["last_on"] is not None and not _mkt_os["on"] else "")
+    with below50_col3:
+        st.markdown(_mkt_lit_box_html(
+            "Oversold rally (washout)",
+            f"{'WASHOUT' if _mkt_os['on'] else 'Not oversold'} · {_mkt_os['score']}/4",
+            [f"SPY/QQQ ATR mult {_mkt_os['spy_atrm']:.1f} / {_mkt_os['qqq_atrm']:.1f} (≤ -3) {_mkt_ck(_mkt_os['a'])} · "
+             f"&lt; 50 SMA {_mkt_os['b50']:.0f}% (≥ 80) {_mkt_ck(_mkt_os['b'])}",
+             f"median vs 50 SMA {_mkt_os['med50']:+.1f}% (≤ -8) {_mkt_ck(_mkt_os['c'])} · "
+             f"&lt; 20 SMA {_mkt_os['b20']:.0f}% (≥ 80) {_mkt_ck(_mkt_os['d'])}",
+             (f"VIX {_mkt_vix:.1f} ({'≥ 30 ✓' if _mkt_vix >= 30 else 'tell ≥ 30'}) · " if _mkt_vix is not None else "")
+             + ("buy the washout, don't wait for a curl" if _mkt_os["on"] else _mkt_os_last)],
+            _mkt_os["on"], ("#00303a", "#00e5ff", "#18ffff")), unsafe_allow_html=True)
+except Exception as _mkt_e:
+    with below50_col3:
+        st.caption(f"Oversold box unavailable: {_mkt_e}")
 
 # ==============================================================================
 # MASTER SETUP CONSOLIDATION TABLE
@@ -27346,11 +27524,7 @@ except Exception as _spyrsi_e:
 # else the low trades 0.1 % of the setup close below it -> the limit), so the exit / stop badges show stocks the rules would hold.
 # Stocks only: the ETFs in KNOWN_STOCKS are left out, as in the engine run (416 stocks).
 # ==============================================================================
-_SAMR_ETFS = frozenset((
-    "ARKF ARKG ARKK ARKQ ARKW ARKX BETZ BITO BOTZ BUG CIBR CLOU COPX DRAM EEM ETHA EUV EWJ EWY FOTO GDX GLD GRID GXC HACK "
-    "HBMX HYDR IAI IAT IBB IBIT ICLN IGV IHF IHI IPAY IPO ITA ITB IWM IYT IYZ JETS KBE KBWB KRE KWEB LIT LYTE MAGS MJ NASA "
-    "NCLD NLR PALL PBW PEJ PICK PLTM QQQ QTUM REMX RSP SHLD SIL SLV SLX SMH SOLT SOXX SPHB SPMO SPY TAN TLT TQQQ UFO URA "
-    "USO VTV VUG WGMI XAR XBI XHB XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY XMAG XME XOP XRT XTL XTN XXRP").split())
+# _SAMR_ETFS is defined further up (before the Choppy / Oversold boxes, which use it too).
 
 
 def _samr_naive(df):
@@ -27826,3 +28000,170 @@ try:
                "Re-runs once per trading day, or when the Lazy Exposure verdict, Risk Mode score or regime changes.")
 except Exception as _amv_e:
     st.warning(f"AI Market Verdict unavailable right now: {_amv_e}")
+
+# ==============================================================================
+# CHOPPY-MARKET RSI(2) DIP LIST + KQ CONDITION ODDS (added 20 Dec 2026)
+# Dip list: stocks in KNOWN_STOCKS (ETFs left out), close > $20, 50-day average volume x close >= $20M,
+#   close > 200 SMA and Wilder RSI(2) < 10 -> buy at the next open; sell at the next open after a close above
+#   the 5 SMA (the backtest engine's chop_rsi2 rule, at stock level). Same unadjusted prices as SetupAlpha MR.
+#   Positions are this list's own paper trades (last 60 sessions), not your account.
+# KQ odds: QQQ's KQ condition today (10 / 20 SMA rounded to 2 decimals, as above) and how long it has lasted;
+#   the chance it lasts 10 / 20 / 40 days comes from every cond1 / cond3 run of the Nasdaq-100 1985-2026
+#   (docs/STUDY_20261220_BEAR_CHOP.md in backtest_fronttest). Display-only and soft-fail.
+# ==============================================================================
+_KQ_ODDS_RUNS = {   # run length (days) -> number of runs, ^NDX 1985-10 .. 2026-12
+    "cond1": {1: 136, 2: 61, 3: 37, 4: 30, 5: 24, 6: 15, 7: 16, 8: 8, 9: 13, 10: 21, 11: 18, 12: 18, 13: 15, 14: 9,
+              15: 8, 16: 5, 17: 11, 18: 4, 19: 12, 20: 3, 21: 8, 22: 4, 23: 6, 24: 4, 25: 4, 26: 2, 27: 5, 28: 2, 29: 2,
+              30: 4, 31: 2, 32: 2, 33: 1, 35: 2, 36: 3, 37: 2, 38: 2, 40: 1, 42: 3, 44: 1, 45: 1, 48: 1, 52: 2, 57: 1},
+    "cond3": {1: 70, 2: 33, 3: 16, 4: 15, 5: 9, 6: 8, 7: 9, 8: 8, 9: 9, 10: 12, 11: 15, 12: 9, 13: 10, 14: 4, 15: 13,
+              16: 11, 17: 10, 18: 15, 19: 10, 20: 11, 21: 7, 22: 3, 23: 3, 24: 3, 25: 5, 26: 2, 27: 6, 28: 3, 29: 4,
+              30: 1, 31: 4, 33: 1, 34: 2, 35: 1, 36: 2, 37: 1, 38: 1, 39: 1, 40: 1, 42: 2, 43: 2, 44: 2, 45: 1, 47: 1,
+              49: 1, 50: 2, 52: 1, 56: 1, 62: 1},
+}
+
+
+def _kq_odds(cond, days):
+    """-> ((P(lasts >= 10), P(>= 20), P(>= 40)), (P(5 / 10 / 20 more days)), median total length, runs behind it), in %,
+    given it has lasted `days`."""
+    h = _KQ_ODDS_RUNS.get(cond)
+    if not h:
+        return None
+    base = {L: n for L, n in h.items() if L >= days}
+    tot = sum(base.values())
+    if tot == 0:
+        return None
+    probs = tuple(100.0 * sum(n for L, n in base.items() if L >= t) / tot for t in (10, 20, 40))
+    more = tuple(100.0 * sum(n for L, n in base.items() if L >= days + m) / tot for m in (5, 10, 20))
+    cum, med = 0, None
+    for L in sorted(base):
+        cum += base[L]
+        if cum >= tot / 2:
+            med = L
+            break
+    return probs, more, med, tot
+
+
+def _kq_series_full(close):
+    m10, m20 = close.rolling(10).mean().round(2), close.rolling(20).mean().round(2)
+    p10, p20 = m10.shift(1), m20.shift(1)
+    c3 = (m10 <= m20) | ((m10 < p10) & (m20 < p20))
+    c1 = (m10 > p10) & (m20 > p20)
+    out = pd.Series(np.where(c3, "cond3", np.where(c1, "cond1", "cond2")), index=close.index)
+    return out[m20.notna() & p20.notna()]
+
+
+def _dip_scan(dfs, etfs):
+    """-> (last date, buys [(sym, close, rsi2, dvol $M)], holds [(sym, entry date, entry, close)], sells [(sym, entry, close, days)])."""
+    buys, holds, sells, last = [], [], [], None
+    for t, df0 in dfs.items():
+        if t in etfs or t not in KNOWN_STOCKS or df0 is None or len(df0) < 210:
+            continue
+        df = _samr_naive(df0)
+        c, o = df["Close"].astype(float), df["Open"].astype(float)
+        v = df["Volume"].astype(float) if "Volume" in df else pd.Series(np.nan, index=df.index)
+        s200, s5, rsi = c.rolling(200).mean(), c.rolling(5).mean(), _samr_rsi(c, 2)
+        dv = v.rolling(50).mean() * c
+        setup = ((c > s200) & (rsi < 10) & (c > 20) & (dv >= 20e6)).to_numpy()
+        above5 = (c > s5).to_numpy()
+        n = len(c)
+        last = df.index[-1] if last is None or df.index[-1] > last else last
+        in_tr, ent_i = False, None
+        for i in range(max(n - 60, 200), n - 1):     # a close at bar i acts at the open of bar i + 1
+            if in_tr:
+                if i >= ent_i and above5[i]:
+                    in_tr = False
+            elif setup[i]:
+                in_tr, ent_i = True, i + 1
+        # last bar decisions
+        if in_tr:
+            ent_px = float(o.iloc[ent_i])
+            if above5[-1]:
+                sells.append((t, ent_px, float(c.iloc[-1]), n - ent_i))   # days held incl. today
+            else:
+                holds.append((t, df.index[ent_i], ent_px, float(c.iloc[-1])))
+        elif setup[-1]:
+            buys.append((t, float(c.iloc[-1]), float(rsi.iloc[-1]), float(dv.iloc[-1]) / 1e6))
+    buys.sort(key=lambda x: x[2])
+    return last, buys, holds, sells
+
+
+try:
+    _dip_dfs = globals().get("_samr_dfs")
+    if not _dip_dfs:
+        _dip_dfs = _samr_download(tuple(sorted({t for t in KNOWN_STOCKS if t not in _SAMR_ETFS} | {"SPY", "QQQ"})))
+    _dip_last, _dip_buys, _dip_holds, _dip_sells = _dip_scan(_dip_dfs, _SAMR_ETFS)
+    _dip_chop = globals().get("_mkt_chop")
+    _dip_chop_txt = ("" if not _dip_chop else
+                     ("<span style='color:#ffd600;'>SPY is choppy (box lit): this is the strategy to use</span>"
+                      if _dip_chop["on"] else
+                      "<span style='color:#888;'>SPY is not in a box: breakout strategies are fine, this list is optional</span>"))
+    st.markdown("---")
+    st.markdown("<div style='font-size:14px;font-weight:bold;margin:12px 0 4px;'>Choppy market: RSI(2) dip buys "
+                "<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
+                f"{pd.Timestamp(_dip_last).strftime('%d %b %Y')} · close &gt; $20, $vol ≥ $20M, close &gt; 200 SMA, "
+                f"RSI(2) &lt; 10; sell on a close &gt; 5 SMA</span><br>{_dip_chop_txt}</div>", unsafe_allow_html=True)
+    render_section_header_with_copy(
+        lambda: st.markdown(f"**Buy at tomorrow's open ({len(_dip_buys)})**"), [x[0] for x in _dip_buys])
+    if _dip_buys:
+        st.markdown(_samr_badges([(s, f"RSI2 {r:.0f} · {cl:.2f} · ${dv:,.0f}M") for s, cl, r, dv in _dip_buys],
+                                 "#FFD600", "#3a3200", "#FFEA00"), unsafe_allow_html=True)
+    render_section_header_with_copy(
+        lambda: st.markdown(f"**Sell at tomorrow's open: closed above the 5 SMA ({len(_dip_sells)})**"),
+        [x[0] for x in _dip_sells])
+    if _dip_sells:
+        st.markdown(_samr_badges([(s, f"{(cl / en - 1) * 100:+.1f}% · {d}d") for s, en, cl, d in _dip_sells],
+                                 "#00C853", "#0f2d1a", "#69F0AE"), unsafe_allow_html=True)
+    render_section_header_with_copy(
+        lambda: st.markdown(f"**Holding: not above the 5 SMA yet ({len(_dip_holds)})**"), [x[0] for x in _dip_holds])
+    if _dip_holds:
+        st.markdown(_samr_badges([(s, f"since {pd.Timestamp(d).strftime('%d %b')} · {(cl / en - 1) * 100:+.1f}%")
+                                  for s, d, en, cl in _dip_holds],
+                                 "#90A4AE", "#1e2a30", "#CFD8DC"), unsafe_allow_html=True)
+    st.caption("Index-level test (SPY 2018-2026): 68 % winners, about +0.5 % per trade, in the market about 1 day in 8. "
+               "Positions here are this list's own paper trades (bought at the open after the setup), not your account. "
+               "Prices are not dividend-adjusted, as on TradingView.")
+except Exception as _dip_e:
+    st.warning(f"RSI(2) dip list unavailable right now: {_dip_e}")
+
+try:
+    _kqo_dfs = globals().get("_samr_dfs") or {}
+    _kqo_q = _kqo_dfs.get("QQQ")
+    if _kqo_q is None:
+        _kqo_q = ticker_dfs_shared.get("QQQ")
+    _kqo_s = _kq_series_full(_samr_naive(_kqo_q)["Close"].astype(float))
+    _kqo_cond = _kqo_s.iloc[-1]
+    _kqo_days = 0
+    for _v in reversed(_kqo_s.tolist()):
+        if _v != _kqo_cond:
+            break
+        _kqo_days += 1
+    st.markdown("---")
+    st.markdown("<div style='font-size:14px;font-weight:bold;margin:12px 0 4px;'>KQ condition odds (QQQ) "
+                f"<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
+                f"{pd.Timestamp(_kqo_s.index[-1]).strftime('%d %b %Y')} · from every run of the Nasdaq-100, 1985-2026</span></div>",
+                unsafe_allow_html=True)
+    _kqo_col = {"cond1": "#00e676", "cond2": "#FFB74D", "cond3": "#FF5252"}[_kqo_cond]
+    if _kqo_cond == "cond2":
+        st.markdown(f"<span style='color:{_kqo_col};font-weight:bold;'>cond2 · day {_kqo_days}</span> — a transition, "
+                    "not a regime: it lasts 1-4 days (8 at most), then turns into cond1 or cond3.", unsafe_allow_html=True)
+    else:
+        _kqo = _kq_odds(_kqo_cond, _kqo_days)
+        if _kqo is None:
+            raise ValueError(f"{_kqo_cond} has lasted {_kqo_days} days, longer than any run since 1985")
+        (_p10, _p20, _p40), (_m5, _m10, _m20), _kqo_med, _kqo_n = _kqo
+        _cell = lambda p, t: "reached ✓" if _kqo_days >= t else f"{p:.0f}%"
+        st.markdown(
+            f"<span style='color:{_kqo_col};font-weight:bold;'>{_kqo_cond} · day {_kqo_days}</span>"
+            f"<span style='color:#888;font-size:12px;'> · {_kqo_n} past runs lasted this long; half of them ended by day {_kqo_med}</span>",
+            unsafe_allow_html=True)
+        st.markdown(
+            "| Chance it lasts | 10+ days | 20+ days | 40+ days |\n|---|---|---|---|\n"
+            f"| {_kqo_cond}, now on day {_kqo_days} | {_cell(_p10, 10)} | {_cell(_p20, 20)} | {_cell(_p40, 40)} |\n\n"
+            "| Chance it lasts | 5 more days | 10 more days | 20 more days |\n|---|---|---|---|\n"
+            f"| from day {_kqo_days} | {_m5:.0f}% | {_m10:.0f}% | {_m20:.0f}% |")
+        st.caption("Rules of thumb: cond3 is confirmed (81 % reaches 10 days) after 5 days, cond1 after 7 (84 %). "
+                   "After about 15 days a 20-day-plus run is more likely than not (cond1 63 %, cond3 56 %). "
+                   "Only cond3 runs 40+ days often (52 % after 30 days); cond1 rarely does (33 %). "
+                   "The conditions trail price by 1-2 weeks.")
+except Exception as _kqo_e:
+    st.warning(f"KQ condition odds unavailable right now: {_kqo_e}")
