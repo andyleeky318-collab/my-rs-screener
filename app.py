@@ -7560,6 +7560,7 @@ def compute_true_market_leaders(stocks_list, ticker_dfs, benchmark_df_input,
     healthy_pct_map = {}
     all_flag_series = []
     all_rise_series = []
+    all_prev_rise_series = []
 
     weights = np.arange(1, lookback_period + 1)
     weight_sum = weights.sum()
@@ -7665,12 +7666,17 @@ def compute_true_market_leaders(stocks_list, ticker_dfs, benchmark_df_input,
 
             # Daily-rise history: same membership test as today_matches, per bar
             try:
-                member_s = (
+                member_full = (
                     (healthy_pct_series >= threshold) & (close > sma50) & (close > sma200)
                     & base_cond2_s.astype(bool)
-                ).fillna(False).astype(bool).tail(60)
+                ).fillna(False).astype(bool)
+                member_s = member_full.tail(60)
                 day_chg = ((close - close.shift(1)) / close.shift(1) * 100).tail(60)
                 all_rise_series.append(day_chg.where(member_s).rename(ticker))
+                # Leader-vs-market gate (20 Dec 2026): % change of the stocks that were
+                # leaders at the PREVIOUS close (no same-day selection bias).
+                prev_member = member_full.shift(1).fillna(False).astype(bool).tail(60)
+                all_prev_rise_series.append(day_chg.where(prev_member).rename(ticker))
             except Exception:
                 pass
 
@@ -7695,6 +7701,15 @@ def compute_true_market_leaders(stocks_list, ticker_dfs, benchmark_df_input,
             rise_df["Date"] = pd.to_datetime(rise_df["Date"]).dt.strftime("%Y-%m-%d")
         except Exception:
             rise_df = pd.DataFrame()
+    # Extra column for the leader-vs-market gate (charts pick their own y column,
+    # so the existing TML rise chart is unchanged).
+    if not rise_df.empty and all_prev_rise_series:
+        try:
+            prev_mean = pd.concat(all_prev_rise_series, axis=1).mean(axis=1, skipna=True).round(2)
+            prev_mean.index = pd.to_datetime(prev_mean.index).strftime("%Y-%m-%d")
+            rise_df["TML Prior Leaders Rise %"] = rise_df["Date"].map(prev_mean)
+        except Exception:
+            pass
 
     return sorted(today_matches), sorted(yest_matches), healthy_pct_map, history_df, rise_df
 
@@ -28192,3 +28207,257 @@ try:
                    "The conditions trail price by 1-2 weeks.")
 except Exception as _kqo_e:
     st.warning(f"KQ condition odds unavailable right now: {_kqo_e}")
+
+# ==============================================================================
+# BREADTH GATES (added 21 Dec 2026): data for 2 trading-bot entry gates + charts.
+# 1. NH/NL ratio = New Highs / (New Highs + New Lows) x 100, the same rules as the
+#    "New Highs vs New Lows" bar at the top (close >= prior 52-week high / <= prior
+#    52-week low, liquid stocks only), rebuilt for every day from data already
+#    downloaded. A day with no new high and no new low is written as 50.0.
+# 2. Leaders vs market = average % change of the stocks that were True Market
+#    Leaders at the PREVIOUS close, minus the average % change of SPY and QQQ
+#    (percentage points). Days with no leaders the day before are not written.
+# Files, one "YYYY-MM-DD,value" line per trading day (date = the bar's date):
+#   PUBLIC repo (GITHUB_PUBLIC_REPO, read by the bots without a token, same folder
+#   as extended_21.txt): nh_nl_history.txt, leader_vs_market_history.txt
+#   trading-data (GITHUB_REPO): nh_nl_history/nh_nl_history.txt,
+#                               leader_vs_market_history/leader_vs_market_history.txt
+# Lazy write: dates missing from a file are added (first run backfills the chart
+# history), the newest 2 dates are refreshed (an intraday value becomes the close
+# on a later run), older saved lines are never rewritten; a commit only when the
+# file changes; repeat reruns skip the network. Soft-fail: never affects the page.
+# The gate thresholds below are only for the status line here; each bot has its
+# own copy (NHNL_* / LVM_* in *_papertrade.py) and ignores lines dated today.
+# ==============================================================================
+BG_NHNL_FILE, BG_NHNL_FOLDER = "nh_nl_history.txt", "nh_nl_history"
+BG_LVM_FILE, BG_LVM_FOLDER = "leader_vs_market_history.txt", "leader_vs_market_history"
+BG_NHNL_WINDOW, BG_NHNL_CLOSE_BELOW, BG_NHNL_REOPEN_AT = 5, 40.0, 50.0     # mean of 5 daily NH %
+BG_LVM_WINDOW, BG_LVM_CLOSE_BELOW, BG_LVM_REOPEN_AT = 10, -2.0, 0.0        # sum of 10 daily spreads (pp)
+
+
+@st.cache_data(ttl=3600)
+def compute_nh_nl_ratio_history(stocks_list, _ticker_dfs, days=90):
+    """Date (YYYY-MM-DD), NH, NL, NH % for each of the last `days` bars. Per stock
+    the same test as compute_breadth_and_stage: high = max of the prior 259 bars,
+    low = min of the prior 260 bars (all prior bars when fewer), liquid only."""
+    nh_list, nl_list = [], []
+    for ticker in stocks_list:
+        try:
+            df = _ticker_dfs.get(ticker)
+            if df is None or len(df) < 5:
+                continue
+            close = df['Close'].astype(float)
+            hi52 = df['High'].astype(float).shift(1).rolling(259, min_periods=1).max()
+            lo52 = df['Low'].astype(float).shift(1).rolling(260, min_periods=1).min()
+            liq = liq_series(close, df['Volume'])
+            nh_list.append(((close >= hi52) & liq).astype(int).rename(ticker))
+            nl_list.append(((close <= lo52) & liq).astype(int).rename(ticker))
+        except Exception:
+            continue
+    if not nh_list:
+        return pd.DataFrame()
+    nh = pd.concat(nh_list, axis=1).fillna(0).sum(axis=1)
+    nl = pd.concat(nl_list, axis=1).fillna(0).sum(axis=1)
+    out = pd.DataFrame({"NH": nh.astype(int), "NL": nl.astype(int)}).tail(days)
+    tot = out["NH"] + out["NL"]
+    out["NH %"] = (out["NH"] / tot.where(tot > 0) * 100).round(1).fillna(50.0)
+    out.index = pd.to_datetime(out.index).strftime("%Y-%m-%d")
+    return out.rename_axis("Date").reset_index()
+
+
+def compute_leader_vs_market_history(rise_df, _ticker_dfs):
+    """Date, prior-day leaders' avg % change, SPY/QQQ avg % change, Spread (pp)."""
+    if not isinstance(rise_df, pd.DataFrame) or rise_df.empty or "TML Prior Leaders Rise %" not in rise_df:
+        return pd.DataFrame()
+    chg = []
+    for sym in ("SPY", "QQQ"):
+        d = _ticker_dfs.get(sym)
+        if d is None or d.empty:
+            return pd.DataFrame()
+        c = d['Close'].astype(float)
+        s = (c / c.shift(1) - 1) * 100
+        s.index = pd.to_datetime(s.index).strftime("%Y-%m-%d")
+        chg.append(s.rename(sym))
+    idx_chg = pd.concat(chg, axis=1).mean(axis=1, skipna=False)
+    out = rise_df[["Date", "TML Prior Leaders Rise %"]].copy()
+    out["SPY/QQQ Avg %"] = out["Date"].map(idx_chg).round(2)
+    out["Spread"] = (out["TML Prior Leaders Rise %"] - out["SPY/QQQ Avg %"]).round(2)
+    return out.dropna(subset=["Spread"]).reset_index(drop=True)
+
+
+def _bg_gate_state(values, window, agg, close_below, reopen_at):
+    """Walk oldest -> newest: the gate CLOSES when the rolling value (mean or sum
+    of `window` days) drops below close_below and REOPENS only once it is back
+    at/above reopen_at. Returns (closed, last rolling value); (None, None) when
+    there are fewer than `window` values. Same logic as the bots' _breadth_gate_state."""
+    vals = [float(v) for v in values]
+    if len(vals) < window:
+        return None, None
+    closed, last = False, None
+    for i in range(window - 1, len(vals)):
+        w = vals[i - window + 1:i + 1]
+        last = sum(w) / window if agg == "mean" else sum(w)
+        if not closed and last < close_below:
+            closed = True
+        elif closed and last >= reopen_at:
+            closed = False
+    return closed, last
+
+
+@st.cache_resource(show_spinner=False)
+def _bg_saved_memo():
+    """Process-wide memo: {file name: rows last saved to both repos}."""
+    return {}
+
+
+def _bg_upsert_txt(repo, branch, headers, path, new_rows, refresh_last=2):
+    """Merge new_rows {date: value text} into the "date,value" file at path.
+    Missing dates are added, the newest `refresh_last` dates are overwritten,
+    other saved lines are kept. Returns True on success (also when unchanged)."""
+    url = f"{GITHUB_API}/repos/{repo}/contents/{path}"
+    resp = requests.get(url, headers=headers, params={"ref": branch}, timeout=10)
+    sha, rows = None, {}
+    if resp.status_code == 200:
+        data = resp.json()
+        sha = data.get("sha")
+        for line in base64.b64decode(data["content"]).decode().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 2 and parts[0] and parts[1]:
+                rows[parts[0]] = parts[1]
+    elif resp.status_code != 404:
+        return False
+    before = dict(rows)
+    recent = set(sorted(new_rows)[-refresh_last:])
+    for d, v in new_rows.items():
+        if d not in rows or d in recent:
+            rows[d] = v
+    if rows == before:
+        return True                      # lazy: nothing changed, no commit
+    content_str = "\n".join(f"{d},{rows[d]}" for d in sorted(rows))
+    payload = {
+        "message": f"Update {path.split('/')[-1]} - {max(new_rows)},{new_rows[max(new_rows)]}",
+        "content": base64.b64encode(content_str.encode()).decode(),
+        "branch": branch,
+    }
+    if sha:
+        payload["sha"] = sha
+    put_resp = requests.put(url, headers=headers, json=payload, timeout=10)
+    return put_resp.status_code in (200, 201)
+
+
+def _bg_persist(fname, folder, new_rows):
+    """Save new_rows to the public repo (for the bots) and to trading-data."""
+    if not new_rows:
+        return
+    memo = _bg_saved_memo()
+    if memo.get(fname) == new_rows:
+        return                           # same rows already saved by this process
+    ok_all = True
+    pub_repo = st.secrets.get("GITHUB_PUBLIC_REPO")
+    if pub_repo and (st.secrets.get("GITHUB_PUBLIC_TOKEN") or st.secrets.get("GITHUB_TOKEN")):
+        try:
+            ok = _bg_upsert_txt(pub_repo, st.secrets.get("GITHUB_PUBLIC_BRANCH", "main"),
+                                _github_public_headers(), fname, new_rows)
+        except Exception as _exc:
+            ok = False
+            notify_github_push_failure(fname, _exc)
+        else:
+            if not ok:
+                notify_github_push_failure(fname, "GitHub error")
+        ok_all &= ok
+    priv_repo = st.secrets.get("GITHUB_REPO")
+    if priv_repo and st.secrets.get("GITHUB_TOKEN"):
+        try:
+            ok_all &= _bg_upsert_txt(priv_repo, st.secrets.get("GITHUB_BRANCH", "main"),
+                                     _github_headers(), f"{folder}/{fname}", new_rows)
+        except Exception:
+            ok_all = False
+    if ok_all:
+        memo[fname] = dict(new_rows)
+
+
+def _bg_status_html(label, closed, last, unit, rule):
+    if closed is None:
+        txt, col = "not enough data yet", "#888"
+    elif closed:
+        txt, col = "CLOSED (would block new entries)", "#ff5252"
+    else:
+        txt, col = "OPEN", "#00e676"
+    val = f" · now {last:+.2f}{unit}" if (last is not None and unit == " pp") else (f" · now {last:.1f}{unit}" if last is not None else "")
+    return (f"<div style='font-size:13px;margin:2px 0 6px;'>{label}: "
+            f"<span style='color:{col};font-weight:bold;'>{txt}</span>"
+            f"<span style='color:#888;'>{val} · {rule}</span></div>")
+
+
+st.markdown("---")
+st.markdown("#### 🚦 Breadth Gates for the Trading Bots")
+
+# 1. NH/NL ratio
+try:
+    _bg_nhnl = timed("compute_nh_nl_ratio_history", compute_nh_nl_ratio_history, stocks_tuple, ticker_dfs_shared)
+    if isinstance(_bg_nhnl, pd.DataFrame) and not _bg_nhnl.empty:
+        try:
+            timed("save_nh_nl_history", _bg_persist, BG_NHNL_FILE, BG_NHNL_FOLDER,
+                  {d: f"{v:.1f}" for d, v in zip(_bg_nhnl["Date"], _bg_nhnl["NH %"])})
+        except Exception:
+            pass                         # soft-fail: never affect the page
+        _bg_last = _bg_nhnl.iloc[-1]
+        st.markdown(f"###### 📊 New High / New Low Ratio: NH % = NH / (NH + NL) "
+                    f"<span style='color:#888;font-weight:normal;'>({pd.Timestamp(_bg_last['Date']).strftime('%d %b %Y')}: "
+                    f"{int(_bg_last['NH'])} NH, {int(_bg_last['NL'])} NL = {_bg_last['NH %']:.1f}%)</span>",
+                    unsafe_allow_html=True)
+        _bg_c, _bg_v = _bg_gate_state(_bg_nhnl["NH %"].tolist(), BG_NHNL_WINDOW, "mean", BG_NHNL_CLOSE_BELOW, BG_NHNL_REOPEN_AT)
+        st.markdown(_bg_status_html("NH/NL gate", _bg_c, _bg_v, "%",
+                                    f"closes when the {BG_NHNL_WINDOW}-day average < {BG_NHNL_CLOSE_BELOW:g}%, "
+                                    f"reopens at >= {BG_NHNL_REOPEN_AT:g}%"), unsafe_allow_html=True)
+        _bg_chart = pd.DataFrame({
+            "Date": _bg_nhnl["Date"],
+            "NH %": _bg_nhnl["NH %"],
+            f"{BG_NHNL_WINDOW}-day avg": _bg_nhnl["NH %"].rolling(BG_NHNL_WINDOW).mean().round(1),
+            "Close line": BG_NHNL_CLOSE_BELOW,
+            "Reopen line": BG_NHNL_REOPEN_AT,
+        })
+        # y names listed in alphabetical order so the colors land on the right line
+        st.line_chart(_bg_chart, x="Date", y=[f"{BG_NHNL_WINDOW}-day avg", "Close line", "NH %", "Reopen line"],
+                      color=["#FFD700", "#ff5252", "#5c7cfa", "#00e676"], use_container_width=True)
+    else:
+        st.caption("NH/NL ratio unavailable right now.")
+except Exception as _bg_e:
+    st.warning(f"NH/NL ratio unavailable right now: {_bg_e}")
+
+# 2. True Market Leaders vs SPY / QQQ
+try:
+    _bg_lvm = compute_leader_vs_market_history(globals().get("tml_rise_hist"), ticker_dfs_shared)
+    if isinstance(_bg_lvm, pd.DataFrame) and not _bg_lvm.empty:
+        try:
+            timed("save_leader_vs_market_history", _bg_persist, BG_LVM_FILE, BG_LVM_FOLDER,
+                  {d: f"{v:.2f}" for d, v in zip(_bg_lvm["Date"], _bg_lvm["Spread"])})
+        except Exception:
+            pass
+        _bg_l = _bg_lvm.iloc[-1]
+        st.markdown(f"###### 👑 True Market Leaders vs SPY / QQQ: daily spread "
+                    f"<span style='color:#888;font-weight:normal;'>({pd.Timestamp(_bg_l['Date']).strftime('%d %b %Y')}: "
+                    f"leaders {_bg_l['TML Prior Leaders Rise %']:+.2f}% vs SPY/QQQ {_bg_l['SPY/QQQ Avg %']:+.2f}% "
+                    f"= {_bg_l['Spread']:+.2f} pp)</span>", unsafe_allow_html=True)
+        _bg_c2, _bg_v2 = _bg_gate_state(_bg_lvm["Spread"].tolist(), BG_LVM_WINDOW, "sum", BG_LVM_CLOSE_BELOW, BG_LVM_REOPEN_AT)
+        st.markdown(_bg_status_html("Leaders-vs-market gate", _bg_c2, _bg_v2, " pp",
+                                    f"closes when the {BG_LVM_WINDOW}-day sum < {BG_LVM_CLOSE_BELOW:+g} pp, "
+                                    f"reopens at >= {BG_LVM_REOPEN_AT:+g} pp"), unsafe_allow_html=True)
+        _bg_chart2 = pd.DataFrame({
+            "Date": _bg_lvm["Date"],
+            "Daily spread (pp)": _bg_lvm["Spread"],
+            f"{BG_LVM_WINDOW}-day sum (pp)": _bg_lvm["Spread"].rolling(BG_LVM_WINDOW).sum().round(2),
+            "Close line": BG_LVM_CLOSE_BELOW,
+            "Zero / reopen": BG_LVM_REOPEN_AT,
+        })
+        st.line_chart(_bg_chart2, x="Date",
+                      y=[f"{BG_LVM_WINDOW}-day sum (pp)", "Close line", "Daily spread (pp)", "Zero / reopen"],
+                      color=["#00FF00", "#ff5252", "#5c7cfa", "#888888"], use_container_width=True)
+    else:
+        st.caption("Leaders vs SPY / QQQ unavailable right now (no leader data).")
+except Exception as _bg_e2:
+    st.warning(f"Leaders vs SPY / QQQ unavailable right now: {_bg_e2}")
+
+st.caption("Saved daily as 'date,value' lines to nh_nl_history.txt and leader_vs_market_history.txt "
+           "(public repo for the bots, plus the same files in trading-data). The status lines use every bar "
+           "here, including today's unfinished one; the bots use completed days only (lines dated before today).")
