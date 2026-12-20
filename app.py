@@ -15355,7 +15355,7 @@ def load_earnings_7day_snapshot_github():
 def render_weekly_earnings_grid(df, monday, friday, gold_tickers=None):
     """Render a 5-column (Mon-Fri) x 2-subcolumn (Before Open / After Close) ticker grid."""
     if df is None or df.empty or monday is None:
-        st.info("No known-stock earnings this week.")
+        st.info("None")
         return
 
     if gold_tickers is None:
@@ -15628,7 +15628,7 @@ if not econ_df.empty and "event" in econ_df.columns:
     filtered = econ_df[mask].sort_values("date").reset_index(drop=True)
 
     if filtered.empty:
-        st.info("No high-impact US economic events scheduled for this week.")
+        st.info("None")
     else:
         show_cols = [c for c in ["date", "event", "previous", "estimate", "actual", "impact"] if c in filtered.columns]
         display_df = filtered[show_cols]
