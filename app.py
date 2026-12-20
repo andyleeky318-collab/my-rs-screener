@@ -5704,6 +5704,46 @@ def compute_historical_know_counts(stocks_list, _ticker_dfs):
         return pd.DataFrame()
 
 @st.cache_data(ttl=3600)
+def compute_ath_count_history(stocks_list, _ticker_dfs):
+    """
+    Daily count of All Time High Close tickers — mirrors the ATH block inside
+    process_pattern_scanners (close > prior expanding max close, close > 20,
+    liq_series gate), evaluated across the full series. Read-only on data
+    already downloaded; no new fetch.
+    """
+    try:
+        all_series = []
+        for ticker in stocks_list:
+            try:
+                df = _ticker_dfs.get(ticker)
+                if df is None or df.empty or len(df) < 50:
+                    continue
+                close_series = df['Close']
+                prev_ath = close_series.shift(1).expanding().max()
+                ath_s = (
+                    ~prev_ath.isna() &
+                    (close_series > prev_ath) &
+                    (close_series > 20)
+                )
+                liq_s = liq_series(close_series, df['Volume'])
+                all_series.append((ath_s & liq_s).astype(int).rename(ticker))
+            except Exception:
+                continue
+
+        if not all_series:
+            return pd.DataFrame()
+
+        combined = pd.concat(all_series, axis=1).fillna(0)
+        daily_counts = combined.sum(axis=1).astype(int)
+
+        result = daily_counts.tail(90).reset_index()
+        result.columns = ["Date", "ATH Count"]
+        result["Date"] = pd.to_datetime(result["Date"]).dt.strftime("%Y-%m-%d")
+        return result
+    except Exception:
+        return pd.DataFrame()
+
+@st.cache_data(ttl=3600)
 def compute_global_setup_count_history(stocks_list, _ticker_dfs):
     """
     Vectorized daily count of tickers meeting ANY of the three setup
@@ -7053,7 +7093,26 @@ if not historical_df.empty:
         color=["#1f77b4", ma_line_color],
         use_container_width=True
     )
-    
+
+    # ATH Count line chart — same x-axis dates as the Minervini Count chart above
+    ath_count_hist = timed("compute_ath_count_history", compute_ath_count_history, stocks_tuple, ticker_dfs_shared)
+    if isinstance(ath_count_hist, pd.DataFrame) and not ath_count_hist.empty:
+        chart_df_ath = (
+            chart_df_minervini[["Date"]]
+            .merge(ath_count_hist, on="Date", how="left")
+            .dropna(subset=["ATH Count"])
+        )
+        if not chart_df_ath.empty:
+            chart_df_ath["ATH Count"] = chart_df_ath["ATH Count"].astype(int)
+            st.markdown(f"###### ✨ All Time High Close Count ({len(ath_list)})")
+            st.line_chart(
+                data=chart_df_ath,
+                x="Date",
+                y="ATH Count",
+                color="#FFD700",
+                use_container_width=True
+            )
+
     #st.markdown("---")
     
     # 2. THE NEW STANDALONE CHART: Displays the Positive Percentage metric over 90 days
@@ -7500,6 +7559,7 @@ def compute_true_market_leaders(stocks_list, ticker_dfs, benchmark_df_input,
     yest_matches = []
     healthy_pct_map = {}
     all_flag_series = []
+    all_rise_series = []
 
     weights = np.arange(1, lookback_period + 1)
     weight_sum = weights.sum()
@@ -7603,6 +7663,17 @@ def compute_true_market_leaders(stocks_list, ticker_dfs, benchmark_df_input,
                 ((healthy_pct_series >= threshold) & base_cond2_s).astype(int).tail(60).rename(ticker)
             )
 
+            # Daily-rise history: same membership test as today_matches, per bar
+            try:
+                member_s = (
+                    (healthy_pct_series >= threshold) & (close > sma50) & (close > sma200)
+                    & base_cond2_s.astype(bool)
+                ).fillna(False).astype(bool).tail(60)
+                day_chg = ((close - close.shift(1)) / close.shift(1) * 100).tail(60)
+                all_rise_series.append(day_chg.where(member_s).rename(ticker))
+            except Exception:
+                pass
+
         except Exception:
             continue
 
@@ -7614,14 +7685,25 @@ def compute_true_market_leaders(stocks_list, ticker_dfs, benchmark_df_input,
         history_df.columns = ["Date", "TML Count"]
         history_df["Date"] = pd.to_datetime(history_df["Date"]).dt.strftime("%Y-%m-%d")
 
-    return sorted(today_matches), sorted(yest_matches), healthy_pct_map, history_df
+    # Average daily % change of that day's TML members (NaN when no members)
+    rise_df = pd.DataFrame()
+    if all_rise_series:
+        try:
+            rise_combined = pd.concat(all_rise_series, axis=1)
+            rise_df = rise_combined.mean(axis=1, skipna=True).round(2).reset_index()
+            rise_df.columns = ["Date", "TML Avg Daily Rise %"]
+            rise_df["Date"] = pd.to_datetime(rise_df["Date"]).dt.strftime("%Y-%m-%d")
+        except Exception:
+            rise_df = pd.DataFrame()
+
+    return sorted(today_matches), sorted(yest_matches), healthy_pct_map, history_df, rise_df
 
 
 # ── Render section — append at the very bottom of the dashboard ────────────
 st.markdown("---")
 
 with st.spinner("Scanning for True Market Leaders (healthyPct >= 69.5%)..."):
-    tml_list, tml_yest, tml_pct_map, tml_hist = timed(
+    tml_list, tml_yest, tml_pct_map, tml_hist, tml_rise_hist = timed(
         "compute_true_market_leaders",
         compute_true_market_leaders,
         stocks_tuple, ticker_dfs_shared, benchmark_df_shared
@@ -7707,6 +7789,22 @@ if not tml_hist.empty:
         color="Bar_Color",
         use_container_width=True
     )
+
+    # TML average daily rise line chart — same x-axis dates as the TML Count chart above
+    if isinstance(tml_rise_hist, pd.DataFrame) and not tml_rise_hist.empty:
+        chart_df_tml_rise = (
+            chart_df_tml[["Date"]]
+            .merge(tml_rise_hist, on="Date", how="left")
+        )
+        if chart_df_tml_rise["TML Avg Daily Rise %"].notna().any():
+            st.markdown("###### 👑 True Market Leader Avg Daily Rise %")
+            st.line_chart(
+                data=chart_df_tml_rise,
+                x="Date",
+                y="TML Avg Daily Rise %",
+                color="#00FF00",
+                use_container_width=True
+            )
 
 # ── Tickers struck through in 2+ of {Minervini, RS Leader, TML} ───────────
 _strike_minervini = set(globals().get("email_content_removed", []))
