@@ -16671,7 +16671,7 @@ def _dist_box_html(label, count, dates, triggered):
 
     return f"""
     <div style="background:{bg}; border:2px solid {border}; border-radius:8px;
-                padding:12px; min-height:99px;">
+                padding:10.5px 12px; min-height:99px;">
         <div style="font-size:14px; font-weight:bold; color:{text_color}; margin-bottom:6px;">
             {label}
         </div>
@@ -16968,7 +16968,7 @@ def _atr_multiple_box_html(label, value, threshold, triggered):
 
     return f"""
     <div style="background:{bg}; border:2px solid {border}; border-radius:8px;
-                padding:12px; min-height:99px;">
+                padding:10.5px 12px; min-height:99px;">
         <div style="font-size:14px; font-weight:bold; color:{text_color}; margin-bottom:6px;">
             {label}
         </div>
@@ -17327,7 +17327,7 @@ def _pct_below_sma50_box_html(label, pct, streak_days, triggered):
 
     return f"""
     <div style="background:{bg}; border:2px solid {border}; border-radius:8px;
-                padding:12px; min-height:99px;">
+                padding:10.5px 12px; min-height:99px;">
         <div style="font-size:14px; font-weight:bold; color:{text_color}; margin-bottom:6px;">
             {label}
         </div>
@@ -17476,7 +17476,7 @@ def _mkt_lit_box_html(label, big, lines, lit, lit_colors):
     body = "<br>".join(lines)
     return f"""
     <div style="background:{bg}; border:2px solid {border}; border-radius:8px;
-                padding:12px; min-height:99px;">
+                padding:10.5px 12px; min-height:99px;">
         <div style="font-size:14px; font-weight:bold; color:{text_color}; margin-bottom:6px;">
             {label}
         </div>
