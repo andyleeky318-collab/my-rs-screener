@@ -204,6 +204,7 @@ SECTION_KEYWORDS = [
     "Regime Score, Dispersion & Titanic Warning",
     "SPY RSI(2)",
     "AI Market Verdict",
+    "Holding: not above the 5 SMA yet",
 ]
 
 # The very last section to appear on the page. Its presence anywhere in the
