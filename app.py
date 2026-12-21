@@ -28461,3 +28461,922 @@ except Exception as _bg_e2:
 st.caption("Saved daily as 'date,value' lines to nh_nl_history.txt and leader_vs_market_history.txt "
            "(public repo for the bots, plus the same files in trading-data). The status lines use every bar "
            "here, including today's unfinished one; the bots use completed days only (lines dated before today).")
+
+
+# ==============================================================================
+# EXTREME-IV OPTION-SELLING SCREENER (added 21 Dec 2026). Display-only, soft-fail.
+# Stocks only (KNOWN_STOCKS minus the ETFs in _SAMR_ETFS), same liquidity rule as the other stock sections (liq_ok).
+# Formulas (moomoo "IV, HV, IV Rank, IV Percentile" learn pages):
+#   IV Rank       = (current IV - 52-week low IV) / (52-week high IV - 52-week low IV) x 100
+#   IV Percentile = % of the past year's trading days whose IV was strictly BELOW the current IV
+#   HV            = annualized standard deviation of daily log returns (x sqrt(252)); HV20 and HV30 shown, IV/HV uses HV30
+#   IV            = 30-day constant-maturity ATM IV: Black-Scholes IV from the bid/ask mid of the call and put at the two
+#                   strikes around spot, for the expiries either side of 30 days, interpolated in total variance (r = 4 %,
+#                   no dividends). Without a two-sided quote (outside market hours) the last trade price is used, marked *.
+# IV history: free sources have no year of IV history, so a daily ATM-IV snapshot of every eligible stock is saved as
+#   iv_history/iv_YYYY-MM.csv ("date,ticker,iv" lines) to GITHUB_REPO (private; falls back to GITHUB_PUBLIC_REPO).
+#   It runs in a background thread (never blocks the page), once per trading day per process during 10:00-16:00 ET
+#   (again after 15:00 ET so the saved value is near the close), and only when today's bar exists (no holiday snapshot).
+#   Until a ticker has IVX_HIST_MIN_DAYS saved days, IV Rank / Percentile use a PROXY: the current IV against the past
+#   year of daily HV30, scaled by that ticker's median IV/HV30 over the saved days (when it has >= 20), else unscaled.
+#   The Method column says which one each row used.
+# Runtime: cheap prefilter on prices already in ticker_dfs_shared (HV20 at its 1y high percentile, or a recent
+#   >= 3-sigma daily shock, or the last saved IV already high in its own history), max IVX_SHORTLIST_MAX tickers; option
+#   chains are fetched only for that shortlist (cached 30 min), contract picks / cross-checks only for the extreme hits.
+# Cross-check: Nasdaq option-chain API (bid/ask -> its own BS IV) and the CBOE delayed-quotes JSON (IV), both free.
+#   A row is recommended only when at least one second source was reached and every reached source agrees.
+# Earnings: Finnhub calendar (one call) + Yahoo calendar + the page's 7-day list. Earnings before the contract's expiry
+#   (or within 30 days) = the IV is event-driven -> flagged and not recommended.
+# ==============================================================================
+import html as _ivx_html
+import threading as _ivx_threading
+from concurrent.futures import ThreadPoolExecutor as _IvxPool
+
+IVX_RATE = 0.04                      # flat risk-free rate for Black-Scholes
+IVX_IV_DAYS = 30                     # constant-maturity ATM IV horizon (moomoo's IV is a 30-day IV)
+IVX_MIN_IVR = 90.0                   # strict "extreme" filter: all four must hold
+IVX_MIN_IVP = 90.0
+IVX_MIN_IV_HV = 1.25                 # IV30 / HV30
+IVX_MIN_IV = 30.0                    # absolute IV floor (%), so a sleepy stock's "high" IV of 18 % is not "extreme"
+IVX_HIST_MIN_DAYS = 200              # saved IV days needed before the real IV Rank / Percentile replace the proxy
+IVX_PRE_HVPCT = 85.0                 # prefilter: HV20 percentile within its own past year
+IVX_PRE_SHOCK = 3.0                  # prefilter: a |daily log return| in the last 10 sessions >= 3 x the prior HV60 daily sigma
+IVX_PRE_HIST_IVR = 80.0              # prefilter: last saved IV's rank within its saved history
+IVX_SHORTLIST_MAX = 25
+IVX_DTE_MIN, IVX_DTE_MAX = 21, 45
+IVX_DELTA_MIN, IVX_DELTA_MAX, IVX_DELTA_TARGET = 0.15, 0.30, 0.20
+IVX_MIN_OI, IVX_MIN_VOL = 100, 10
+IVX_MAX_SPREAD_PCT, IVX_MAX_SPREAD_ABS = 10.0, 0.50
+IVX_XCHK_IV_PTS = 5.0                # sources must agree within 5 vol points
+IVX_XCHK_MID_PCT = 10.0              # ... and the option mid within 10 % (or $0.05)
+IVX_XCHK_SPOT_PCT = 1.5              # ... and the stock price within 1.5 %
+IVX_HIST_FOLDER = "iv_history"
+_IVX_ET = ZoneInfo("America/New_York")
+_IVX_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Accept": "application/json",
+           "Accept-Language": "en-US,en;q=0.9"}
+
+
+# ── Black-Scholes (numpy only; no scipy dependency) ────────────────────────────
+def _ivx_ncdf(x):
+    x = np.asarray(x, dtype=float)
+    z = np.abs(x) / np.sqrt(2.0)
+    t = 1.0 / (1.0 + 0.3275911 * z)      # Abramowitz-Stegun 7.1.26 erf, |error| < 1.5e-7
+    y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * np.exp(-z * z)
+    return 0.5 * (1.0 + np.sign(x) * y)
+
+
+def _ivx_bs_price(S, K, T, sig, is_call, r=IVX_RATE):
+    S, K, T, sig = (np.asarray(v, dtype=float) for v in (S, K, T, sig))
+    sq = sig * np.sqrt(T)
+    d1 = (np.log(S / K) + (r + 0.5 * sig * sig) * T) / sq
+    d2 = d1 - sq
+    disc = K * np.exp(-r * T)
+    call = S * _ivx_ncdf(d1) - disc * _ivx_ncdf(d2)
+    put = disc * _ivx_ncdf(-d2) - S * _ivx_ncdf(-d1)
+    return np.where(is_call, call, put)
+
+
+def _ivx_implied_vol(price, S, K, T, is_call, r=IVX_RATE):
+    """Vectorized bisection. NaN where the price is outside no-arbitrage bounds."""
+    price, K, is_call = (np.asarray(v) for v in (price, K, is_call))
+    price = price.astype(float)
+    K = K.astype(float)
+    S = float(S)
+    T = float(T)
+    if T <= 0 or S <= 0 or price.size == 0:
+        return np.full(price.shape, np.nan)
+    disc = K * np.exp(-r * T)
+    intrinsic = np.where(is_call, np.maximum(S - disc, 0.0), np.maximum(disc - S, 0.0))
+    upper = np.where(is_call, S, disc)
+    valid = np.isfinite(price) & (price > intrinsic + 1e-4) & (price < upper)
+    lo = np.full(price.shape, 0.005)
+    hi = np.full(price.shape, 5.0)
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        p = _ivx_bs_price(S, K, T, mid, is_call, r)
+        over = p > price
+        hi = np.where(over, mid, hi)
+        lo = np.where(over, lo, mid)
+    iv = 0.5 * (lo + hi)
+    return np.where(valid & (iv < 4.99), iv, np.nan)
+
+
+def _ivx_delta(S, K, T, sig, is_call, r=IVX_RATE):
+    S, K, sig = float(S), np.asarray(K, dtype=float), np.asarray(sig, dtype=float)
+    d1 = (np.log(S / K) + (r + 0.5 * sig * sig) * T) / (sig * np.sqrt(T))
+    return np.where(is_call, _ivx_ncdf(d1), _ivx_ncdf(d1) - 1.0)
+
+
+def _ivx_prob_above(S, B, T, sig, r=IVX_RATE):
+    """Risk-neutral lognormal P(S_T > B)."""
+    if B <= 0:
+        return 1.0
+    return float(_ivx_ncdf((np.log(S / B) + (r - 0.5 * sig * sig) * T) / (sig * np.sqrt(T))))
+
+
+def _ivx_years_to(expiry_iso, now_et):
+    exp = datetime.datetime.combine(datetime.date.fromisoformat(expiry_iso), datetime.time(16, 0), tzinfo=_IVX_ET)
+    return max((exp - now_et).total_seconds(), 0.0) / (365.0 * 86400.0)
+
+
+# ── Price-only stats (no fetch) ────────────────────────────────────────────────
+def _ivx_price_stats(df):
+    c = df["Close"].astype(float).dropna()
+    if len(c) < 300 or c.iloc[-1] <= 0:
+        return None
+    lr = np.log(c).diff()
+    hv20 = lr.rolling(20).std() * np.sqrt(252) * 100
+    hv30 = lr.rolling(30).std() * np.sqrt(252) * 100
+    sd60 = lr.rolling(60).std().shift(1)
+    h20 = hv20.iloc[-252:]
+    shock = (lr.iloc[-10:].abs() / sd60.iloc[-10:]).max()
+    return {
+        "close": float(c.iloc[-1]),
+        "chg5": float((c.iloc[-1] / c.iloc[-6] - 1) * 100),
+        "hv20": float(hv20.iloc[-1]),
+        "hv30": float(hv30.iloc[-1]),
+        "hv20_pct": float((h20.iloc[:-1] < h20.iloc[-1]).mean() * 100),
+        "shock": float(shock) if np.isfinite(shock) else 0.0,
+        "hv30_hist": hv30.iloc[-253:-1].dropna(),       # past year, today excluded
+        "last_date": pd.Timestamp(c.index[-1]).date().isoformat(),
+    }
+
+
+# ── Option chains (plain functions: also used by the background snapshot thread) ─
+def _ivx_norm_chain(calls, puts):
+    frames = []
+    for d, is_call in ((calls, True), (puts, False)):
+        if d is None or d.empty:
+            continue
+        frames.append(pd.DataFrame({
+            "strike": pd.to_numeric(d["strike"], errors="coerce"),
+            "bid": pd.to_numeric(d.get("bid"), errors="coerce").fillna(0.0),
+            "ask": pd.to_numeric(d.get("ask"), errors="coerce").fillna(0.0),
+            "oi": pd.to_numeric(d.get("openInterest"), errors="coerce").fillna(0).astype(int),
+            "vol": pd.to_numeric(d.get("volume"), errors="coerce").fillna(0).astype(int),
+            "last": pd.to_numeric(d.get("lastPrice"), errors="coerce").fillna(0.0),
+            "sym": d.get("contractSymbol", pd.Series([""] * len(d))).astype(str).values,
+            "is_call": is_call,
+        }))
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def _ivx_std_only(ch, ticker):
+    """Standard OCC contracts of this ticker only: drops adjusted contracts (after splits / mergers) whose
+    symbol root differs (e.g. SKYT... listed in IONQ's chain), which would distort the IV and the pick."""
+    if ch.empty:
+        return ch
+    root = re.escape(ticker.replace("-", ""))
+    return ch[ch["sym"].str.match(rf"^{root}\d{{6}}[CP]\d{{8}}$")].reset_index(drop=True)
+
+
+def _ivx_add_iv(ch, S, T):
+    """Adds mid, spread, spread %, iv: BS IV from the bid/ask mid; where there is no two-sided quote (outside market
+    hours) BS IV from the last trade, flagged iv_own=False. Yahoo's own impliedVolatility is NOT used: with no bids it
+    returns junk (e.g. 3 % for a stock with 99 % HV)."""
+    ch = ch.copy()
+    ch["mid"] = (ch["bid"] + ch["ask"]) / 2.0
+    ch["spread"] = ch["ask"] - ch["bid"]
+    two_sided = (ch["bid"] > 0) & (ch["ask"] >= ch["bid"])
+    ch["spread_pct"] = np.where(two_sided & (ch["mid"] > 0), ch["spread"] / ch["mid"] * 100, np.nan)
+    k, c = ch["strike"].values, ch["is_call"].values
+    iv = _ivx_implied_vol(np.where(two_sided, ch["mid"], np.nan), S, k, T, c)
+    iv_last = _ivx_implied_vol(np.where(ch["last"] > 0, ch["last"], np.nan), S, k, T, c)
+    ch["iv"] = np.where(np.isfinite(iv), iv, iv_last)
+    ch["iv_own"] = np.isfinite(iv)
+    return ch
+
+
+def _ivx_atm_iv(ch, S):
+    """ATM IV of one expiry (decimal): call+put IV averaged per strike, linear in strike between the two strikes
+    around spot. ch must already have the iv column."""
+    g = ch.dropna(subset=["iv"]).groupby("strike")["iv"].mean()
+    if g.empty:
+        return np.nan
+    below, above = g[g.index <= S], g[g.index >= S]
+    if below.empty or above.empty:
+        return np.nan
+    k1, k2 = below.index[-1], above.index[0]
+    if k2 == k1:
+        return float(g[k1])
+    w = (S - k1) / (k2 - k1)
+    return float(g[k1] * (1 - w) + g[k2] * w)
+
+
+def _ivx_constant_maturity(points, days=IVX_IV_DAYS):
+    """points: [(T years, iv decimal)] -> IV at `days`, interpolated in total variance."""
+    pts = sorted((T, v) for T, v in points if T > 0 and np.isfinite(v))
+    if not pts:
+        return np.nan
+    Tt = days / 365.0
+    near = [p for p in pts if p[0] <= Tt]
+    far = [p for p in pts if p[0] >= Tt]
+    if near and far:
+        (T1, v1), (T2, v2) = near[-1], far[0]
+        if T2 == T1:
+            return v1
+        var = v1 * v1 * T1 + (v2 * v2 * T2 - v1 * v1 * T1) * (Tt - T1) / (T2 - T1)
+        return float(np.sqrt(var / Tt)) if var > 0 else np.nan
+    return (near or far)[-1 if near else 0][1]
+
+
+def _ivx_compute_iv30(ticker, spot_fallback, now_et=None):
+    """-> {"iv30": %, "spot", "expiries": [...], "src": "own"/"mixed"} or None. Network: Yahoo (1 + up to 2 chains)."""
+    now_et = now_et or datetime.datetime.now(_IVX_ET)
+    tk = yf.Ticker(ticker)
+    exps = list(tk.options or [])
+    dated = [(e, _ivx_years_to(e, now_et)) for e in exps]
+    dated = [(e, T) for e, T in dated if T * 365 >= 7]           # skip the last week: gamma / pin noise
+    if not dated:
+        return None
+    Tt = IVX_IV_DAYS / 365.0
+    near = [d for d in dated if d[1] <= Tt]
+    far = [d for d in dated if d[1] >= Tt]
+    use = ([near[-1]] if near else []) + ([far[0]] if far else [])
+    pts, own, spot = [], True, None
+    for e, T in use:
+        oc = tk.option_chain(e)
+        if spot is None:                                  # live price from the chain's underlying quote
+            try:
+                spot = float((getattr(oc, "underlying", None) or {}).get("regularMarketPrice") or 0)
+            except (TypeError, ValueError):
+                spot = 0.0
+            if not np.isfinite(spot) or spot <= 0 or abs(spot / float(spot_fallback) - 1) > 0.5:
+                spot = float(spot_fallback)
+        ch = _ivx_add_iv(_ivx_std_only(_ivx_norm_chain(oc.calls, oc.puts), ticker), spot, T)
+        v = _ivx_atm_iv(ch, spot)
+        if np.isfinite(v):
+            pts.append((T, v))
+            dist = (ch["strike"] - spot).abs()
+            own = own and bool(ch.loc[dist <= dist.min() + 1e-9, "iv_own"].all())   # nearest strike: own IVs?
+    iv30 = _ivx_constant_maturity(pts)
+    if not np.isfinite(iv30):
+        return None
+    return {"iv30": round(iv30 * 100, 2), "spot": spot, "expiries": [e for e, _ in use], "src": "own" if own else "mixed"}
+
+
+def _ivx_pick_contract(ticker, spot, iv30_pct, now_et=None):
+    """Best short put / short strangle in IVX_DTE_MIN..IVX_DTE_MAX that passes the liquidity rules.
+    Strangle when both legs pass in the same expiry, else the one leg that passes.
+    -> {"legs": [leg dicts], "expiry", "dte", "T", "pop" %, "credit" (mid, per share), "trade", "spot"} or {"none": reason}."""
+    now_et = now_et or datetime.datetime.now(_IVX_ET)
+    tk = yf.Ticker(ticker)
+    today = now_et.date()
+    exps = [(e, (datetime.date.fromisoformat(e) - today).days) for e in (tk.options or [])]
+    exps = sorted([x for x in exps if IVX_DTE_MIN <= x[1] <= IVX_DTE_MAX], key=lambda x: abs(x[1] - 30))[:3]
+    if not exps:
+        return {"none": f"no expiry {IVX_DTE_MIN}-{IVX_DTE_MAX} DTE"}
+    best, n_seen, n_pass = None, 0, 0
+    for e, dte in exps:
+        T = _ivx_years_to(e, now_et)
+        oc = tk.option_chain(e)
+        ch = _ivx_add_iv(_ivx_std_only(_ivx_norm_chain(oc.calls, oc.puts), ticker), spot, T)
+        ch = ch[(ch["is_call"] & (ch["strike"] > spot)) | (~ch["is_call"] & (ch["strike"] < spot))].dropna(subset=["iv"])
+        if ch.empty:
+            continue
+        ch = ch.assign(delta=_ivx_delta(spot, ch["strike"].values, T, ch["iv"].values, ch["is_call"].values))
+        ch["adelta"] = ch["delta"].abs()
+        in_band = ch[(ch["adelta"] >= IVX_DELTA_MIN) & (ch["adelta"] <= IVX_DELTA_MAX)]
+        n_seen += len(in_band)
+        ok = in_band[(in_band["bid"] > 0) & (in_band["oi"] >= IVX_MIN_OI) & (in_band["vol"] >= IVX_MIN_VOL)
+                     & (in_band["spread_pct"] <= IVX_MAX_SPREAD_PCT) & (in_band["spread"] <= IVX_MAX_SPREAD_ABS)]
+        n_pass += len(ok)
+        if ok.empty:
+            continue
+        ok = ok.assign(score=(ok["adelta"] - IVX_DELTA_TARGET).abs() / 0.05 + ok["spread_pct"] / 5.0)
+        legs = []
+        for side in (False, True):                      # put first, then call
+            s = ok[ok["is_call"] == side].sort_values("score")
+            if not s.empty:
+                legs.append(s.iloc[0])
+        # prefer a full strangle, then the better score, then DTE nearest 30
+        key = (-len(legs), sum(l["score"] for l in legs) / len(legs) + abs(dte - 30) / 15.0)
+        if best is None or key < best[0]:
+            best = (key, e, dte, T, legs)
+    if best is None:
+        return {"none": f"no {IVX_DELTA_MIN:.2f}-{IVX_DELTA_MAX:.2f} delta contract passed bid/OI/volume/spread "
+                        f"({n_seen} in the delta band, {n_pass} passed)"}
+    _, e, dte, T, legs = best
+    credit = float(sum(l["mid"] for l in legs))
+    sig = float(np.mean([l["iv"] for l in legs]))
+    put = next((l for l in legs if not l["is_call"]), None)
+    call = next((l for l in legs if l["is_call"]), None)
+    lo_be = float(put["strike"]) - credit if put is not None else 0.0
+    hi_be = float(call["strike"]) + credit if call is not None else None
+    pop = _ivx_prob_above(spot, lo_be, T, sig) - (_ivx_prob_above(spot, hi_be, T, sig) if hi_be else 0.0)
+    out_legs = [{
+        "type": "Call" if l["is_call"] else "Put", "strike": float(l["strike"]), "sym": l["sym"],
+        "bid": float(l["bid"]), "ask": float(l["ask"]), "mid": float(l["mid"]), "spread_pct": float(l["spread_pct"]),
+        "oi": int(l["oi"]), "vol": int(l["vol"]), "delta": float(l["delta"]), "iv": float(l["iv"]) * 100,
+        "iv_own": bool(l["iv_own"]),
+    } for l in legs]
+    trade = "Short strangle" if len(out_legs) == 2 else ("Short put" if put is not None else "Short call")
+    return {"legs": out_legs, "expiry": e, "dte": int(dte), "T": T, "pop": pop * 100, "credit": credit,
+            "trade": trade, "spot": spot}
+
+
+def _ivx_earnings_yahoo(ticker):
+    """Next earnings date (date) from Yahoo's calendar, or None."""
+    try:
+        cal = yf.Ticker(ticker).calendar
+        ds = cal.get("Earnings Date") if isinstance(cal, dict) else None
+        today = datetime.datetime.now(_IVX_ET).date()
+        ds = [pd.Timestamp(d).date() for d in (ds or [])]
+        ds = [d for d in ds if d >= today]
+        return min(ds) if ds else None
+    except Exception:
+        return None
+
+
+# ── Cached page-side wrappers (threads run inside, on the plain functions) ──────
+@st.cache_data(ttl=1800, show_spinner=False)
+def _ivx_live_iv30(items):
+    """items: tuple of (ticker, spot_fallback) -> {ticker: result or None}."""
+    now_et = datetime.datetime.now(_IVX_ET)
+
+    def _one(it):
+        try:
+            return it[0], _ivx_compute_iv30(it[0], it[1], now_et)
+        except Exception:
+            return it[0], None
+    with _IvxPool(max_workers=6) as ex:
+        return dict(ex.map(_one, items))
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def _ivx_live_contracts(items):
+    """items: tuple of (ticker, spot, iv30) -> {ticker: (pick dict, yahoo earnings date)}."""
+    now_et = datetime.datetime.now(_IVX_ET)
+
+    def _one(it):
+        try:
+            pick = _ivx_pick_contract(it[0], it[1], it[2], now_et)
+        except Exception as e:
+            pick = {"none": f"chain error: {str(e)[:60]}"}
+        return it[0], (pick, _ivx_earnings_yahoo(it[0]))
+    with _IvxPool(max_workers=6) as ex:
+        return dict(ex.map(_one, items))
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def _ivx_earnings_finnhub(tickers_tuple, days=50):
+    """{ticker: next not-yet-reported earnings date} within today..today+days, one Finnhub call. {} on failure."""
+    key = st.secrets.get("FINNHUB_API_KEY")
+    if not key or not tickers_tuple:
+        return {}
+    today = datetime.datetime.now(_IVX_ET).date()
+    resp = requests.get("https://finnhub.io/api/v1/calendar/earnings",
+                        params={"from": str(today), "to": str(today + datetime.timedelta(days=days)), "token": key},
+                        timeout=15)
+    resp.raise_for_status()
+    want, out = set(tickers_tuple), {}
+    for r in resp.json().get("earningsCalendar", []) or []:
+        sym, d = r.get("symbol"), r.get("date")
+        if sym in want and d and r.get("epsActual") is None:
+            try:
+                d = datetime.date.fromisoformat(d)
+            except ValueError:
+                continue
+            if sym not in out or d < out[sym]:
+                out[sym] = d
+    return out
+
+
+def _ivx_nasdaq_symbol(t):
+    return t.replace("-", ".")
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _ivx_nasdaq_chain(ticker, expiry_iso):
+    """Nasdaq option-chain API for one expiry -> {"spot": float|None, "rows": {(strike, "C"/"P"): (bid, ask)}} or None."""
+    try:
+        resp = requests.get(
+            f"https://api.nasdaq.com/api/quote/{_ivx_nasdaq_symbol(ticker)}/option-chain",
+            params={"assetclass": "stocks", "limit": 1000, "fromdate": expiry_iso, "todate": expiry_iso,
+                    "excode": "oprac", "callput": "callput", "money": "all", "type": "all"},
+            headers=_IVX_UA, timeout=10)
+        if resp.status_code != 200:
+            return None
+        data = (resp.json() or {}).get("data") or {}
+        rows = ((data.get("table") or {}).get("rows")) or []
+
+        def _f(v):
+            try:
+                return float(str(v).replace(",", ""))
+            except (TypeError, ValueError):
+                return 0.0
+        out = {}
+        for r in rows:
+            if not r.get("strike"):
+                continue
+            k = _f(r["strike"])
+            out[(k, "C")] = (_f(r.get("c_Bid")), _f(r.get("c_Ask")))
+            out[(k, "P")] = (_f(r.get("p_Bid")), _f(r.get("p_Ask")))
+        m = re.search(r"\$([\d,]+\.?\d*)", str(data.get("lastTrade") or ""))
+        return {"spot": _f(m.group(1)) if m else None, "rows": out} if out else None
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _ivx_cboe_chain(ticker):
+    """CBOE delayed-quotes JSON -> {"spot": float, "opts": {occ_symbol: (bid, ask, iv%)}} or None (it is often
+    behind a Cloudflare check for scripts; then this source is just 'not reached')."""
+    try:
+        resp = requests.get(f"https://cdn.cboe.com/api/global/delayed_quotes/options/{ticker.replace('-', '.')}.json",
+                            headers=_IVX_UA, timeout=8)
+        if resp.status_code != 200 or "json" not in resp.headers.get("Content-Type", ""):
+            return None
+        d = resp.json().get("data") or {}
+        opts = {}
+        for o in d.get("options") or []:
+            try:
+                opts[o["option"]] = (float(o.get("bid") or 0), float(o.get("ask") or 0), float(o.get("iv") or 0) * 100)
+            except (KeyError, TypeError, ValueError):
+                continue
+        return {"spot": float(d.get("current_price") or 0) or None, "opts": opts} if opts else None
+    except Exception:
+        return None
+
+
+def _ivx_crosscheck(ticker, pick, spot_yf, now_et):
+    """-> (status "agree"/"disagree"/"unverified", detail text). Compares each leg's mid / IV and the stock price."""
+    notes, reached, bad, compared = [], [], [], set()
+    T = _ivx_years_to(pick["expiry"], now_et)
+    nq = _ivx_nasdaq_chain(ticker, pick["expiry"])
+    if nq:
+        reached.append("Nasdaq")
+        if nq.get("spot") and abs(nq["spot"] / spot_yf - 1) * 100 > IVX_XCHK_SPOT_PCT:
+            bad.append(f"Nasdaq price {nq['spot']:.2f} vs {spot_yf:.2f}")
+        for leg in pick["legs"]:
+            q = nq["rows"].get((round(leg["strike"], 2), "C" if leg["type"] == "Call" else "P"))
+            if not q or q[0] <= 0 or q[1] < q[0]:
+                notes.append(f"Nasdaq: no 2-sided quote for {leg['type']} {leg['strike']:g}")
+                continue
+            compared.add("Nasdaq")
+            mid_n = (q[0] + q[1]) / 2
+            iv_n = float(_ivx_implied_vol([mid_n], nq.get("spot") or spot_yf, [leg["strike"]], T,
+                                          [leg["type"] == "Call"])[0]) * 100
+            if abs(mid_n - leg["mid"]) > max(leg["mid"] * IVX_XCHK_MID_PCT / 100, 0.05):
+                bad.append(f"{leg['type']} mid {leg['mid']:.2f} vs Nasdaq {mid_n:.2f}")
+            if np.isfinite(iv_n) and abs(iv_n - leg["iv"]) > IVX_XCHK_IV_PTS:
+                bad.append(f"{leg['type']} IV {leg['iv']:.1f} vs Nasdaq {iv_n:.1f}")
+            notes.append(f"Nasdaq {leg['type'][0]} {q[0]:.2f}/{q[1]:.2f}" + (f" IV {iv_n:.1f}" if np.isfinite(iv_n) else ""))
+    cb = _ivx_cboe_chain(ticker)
+    if cb:
+        reached.append("CBOE")
+        for leg in pick["legs"]:
+            q = cb["opts"].get(leg["sym"])
+            if not q:
+                continue
+            compared.add("CBOE")
+            if q[2] > 0 and abs(q[2] - leg["iv"]) > IVX_XCHK_IV_PTS:
+                bad.append(f"{leg['type']} IV {leg['iv']:.1f} vs CBOE {q[2]:.1f}")
+            notes.append(f"CBOE {leg['type'][0]} IV {q[2]:.1f}")
+    if bad:
+        return "disagree", "; ".join(bad + notes)
+    if not compared:
+        return "unverified", ("; ".join(notes) or "no second source reached") + f" (reached: {', '.join(reached) or 'none'})"
+    return "agree", f"{' + '.join(['Yahoo'] + sorted(compared))}: " + "; ".join(notes)
+
+
+# ── IV history on GitHub ────────────────────────────────────────────────────────
+def _ivx_repo_cfg():
+    """(repo, branch, headers) for the IV history, or None. Private GITHUB_REPO first, else the public repo."""
+    if st.secrets.get("GITHUB_REPO") and st.secrets.get("GITHUB_TOKEN"):
+        return st.secrets.get("GITHUB_REPO"), st.secrets.get("GITHUB_BRANCH", "main"), _github_headers()
+    if st.secrets.get("GITHUB_PUBLIC_REPO") and (st.secrets.get("GITHUB_PUBLIC_TOKEN") or st.secrets.get("GITHUB_TOKEN")):
+        return st.secrets.get("GITHUB_PUBLIC_REPO"), st.secrets.get("GITHUB_PUBLIC_BRANCH", "main"), _github_public_headers()
+    return None
+
+
+def _ivx_parse_csv(text):
+    rows = {}
+    for line in text.splitlines():
+        p = line.strip().split(",")
+        if len(p) == 3 and len(p[0]) == 10 and p[0][4] == "-":
+            try:
+                rows[(p[0], p[1])] = float(p[2])
+            except ValueError:
+                continue
+    return rows
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def _ivx_load_history(today_iso):
+    """{ticker: pd.Series(iv %, index=date ISO)} for the 365 days before today_iso (today excluded). {} on failure."""
+    cfg = _ivx_repo_cfg()
+    if not cfg:
+        return {}
+    repo, branch, headers = cfg
+    today = datetime.date.fromisoformat(today_iso)
+    months = sorted({(today - datetime.timedelta(days=d)).strftime("%Y-%m") for d in range(0, 370, 10)})
+
+    def _get(m):
+        try:
+            r = requests.get(f"{GITHUB_API}/repos/{repo}/contents/{IVX_HIST_FOLDER}/iv_{m}.csv",
+                             headers=headers, params={"ref": branch}, timeout=10)
+            if r.status_code != 200:
+                return {}
+            return _ivx_parse_csv(base64.b64decode(r.json()["content"]).decode())
+        except Exception:
+            return {}
+    rows = {}
+    with _IvxPool(max_workers=6) as ex:
+        for part in ex.map(_get, months):
+            rows.update(part)
+    start = (today - datetime.timedelta(days=365)).isoformat()
+    by_t = {}
+    for (d, t), v in rows.items():
+        if start <= d < today_iso:
+            by_t.setdefault(t, {})[d] = v
+    return {t: pd.Series(v).sort_index() for t, v in by_t.items()}
+
+
+def _ivx_save_rows(repo, branch, headers, date_iso, iv_by_ticker):
+    """Upsert date_iso rows into iv_history/iv_YYYY-MM.csv. True on success (or unchanged). Retries once on a sha race."""
+    path = f"{IVX_HIST_FOLDER}/iv_{date_iso[:7]}.csv"
+    url = f"{GITHUB_API}/repos/{repo}/contents/{path}"
+    for _attempt in range(2):
+        resp = requests.get(url, headers=headers, params={"ref": branch}, timeout=15)
+        sha, rows = None, {}
+        if resp.status_code == 200:
+            sha = resp.json().get("sha")
+            rows = _ivx_parse_csv(base64.b64decode(resp.json()["content"]).decode())
+        elif resp.status_code != 404:
+            return False
+        before = dict(rows)
+        for t, v in iv_by_ticker.items():
+            rows[(date_iso, t)] = round(float(v), 2)
+        if rows == before:
+            return True
+        body = "\n".join(f"{d},{t},{rows[(d, t)]:.2f}" for d, t in sorted(rows))
+        payload = {"message": f"Update IV history - {date_iso} ({len(iv_by_ticker)} tickers)",
+                   "content": base64.b64encode(body.encode()).decode(), "branch": branch}
+        if sha:
+            payload["sha"] = sha
+        put = requests.put(url, headers=headers, json=payload, timeout=20)
+        if put.status_code in (200, 201):
+            return True
+        if put.status_code not in (409, 422):
+            return False
+    return False
+
+
+@st.cache_resource(show_spinner=False)
+def _ivx_snapshot_state():
+    """Process-wide state of the background IV snapshot."""
+    return {"lock": _ivx_threading.Lock(), "running": False, "done": {}, "msg": "", "error": None}
+
+
+def _ivx_snapshot_worker(items, date_iso, cfg, state):
+    try:
+        repo, branch, headers = cfg
+        now_et = datetime.datetime.now(_IVX_ET)
+
+        def _one(it):
+            try:
+                r = _ivx_compute_iv30(it[0], it[1], now_et)
+                time.sleep(0.2)                         # be gentle with Yahoo; runs off the page anyway
+                return it[0], ((r or {}).get("iv30") if (r or {}).get("src") == "own" else None)   # quotes only
+            except Exception:
+                return it[0], None
+        with _IvxPool(max_workers=3) as ex:
+            got = {t: v for t, v in ex.map(_one, items) if v and np.isfinite(v)}
+        if len(got) < max(5, len(items) // 3):
+            state["error"] = f"only {len(got)}/{len(items)} IVs fetched; not saved"
+            return
+        if _ivx_save_rows(repo, branch, headers, date_iso, got):
+            state["done"][date_iso] = datetime.datetime.now(_IVX_ET)
+            state["msg"] = f"{len(got)}/{len(items)} IVs saved for {date_iso} at {state['done'][date_iso]:%H:%M} ET"
+            state["error"] = None
+        else:
+            state["error"] = "GitHub save failed"
+    except Exception as e:
+        state["error"] = f"{type(e).__name__}: {str(e)[:120]}"
+    finally:
+        state["running"] = False
+
+
+def _ivx_maybe_start_snapshot(stats, now_et):
+    """Starts the background snapshot when due. Never blocks; returns a short status text."""
+    state = _ivx_snapshot_state()
+    if state.get("error"):
+        notify_github_push_failure(f"{IVX_HIST_FOLDER}/iv_*.csv", state["error"])   # max once a day
+    cfg = _ivx_repo_cfg()
+    if not cfg:
+        return "IV snapshot off: GitHub repo / token not configured"
+    today_iso = now_et.date().isoformat()
+    spy = ticker_dfs_shared.get("SPY") if isinstance(ticker_dfs_shared, dict) else None
+    bar_today = spy is not None and len(spy) and pd.Timestamp(spy.index[-1]).date().isoformat() == today_iso
+    in_hours = now_et.weekday() < 5 and datetime.time(10, 0) <= now_et.time() < datetime.time(16, 0)
+    last = state["done"].get(today_iso)
+    due = in_hours and bar_today and (last is None or (last.time() < datetime.time(15, 0) <= now_et.time()))
+    with state["lock"]:
+        if due and not state["running"]:
+            state["running"] = True
+            items = tuple((t, s["close"]) for t, s in stats.items())
+            _ivx_threading.Thread(target=_ivx_snapshot_worker, args=(items, today_iso, cfg, state),
+                                  daemon=True, name="ivx-snapshot").start()
+            return f"IV snapshot of {len(items)} stocks started in the background"
+    if state["running"]:
+        return "IV snapshot running in the background"
+    if state.get("msg"):
+        return "Last IV snapshot: " + state["msg"]
+    return "IV snapshot waits for market hours (10:00-16:00 ET on a trading day)"
+
+
+# ── Metrics ─────────────────────────────────────────────────────────────────────
+def _ivx_rank_pct(cur, past):
+    """moomoo formulas. past = 1y of values before today; today's value counts toward the 52-week high/low."""
+    past = np.asarray(past, dtype=float)
+    past = past[np.isfinite(past)]
+    if past.size == 0:
+        return np.nan, np.nan
+    lo, hi = min(past.min(), cur), max(past.max(), cur)
+    ivr = (cur - lo) / (hi - lo) * 100 if hi > lo else np.nan
+    ivp = float((past < cur).mean() * 100)
+    return ivr, ivp
+
+
+def _ivx_metrics(t, s, live, hist):
+    iv = live["iv30"]
+    h = hist.get(t)
+    n_hist = 0 if h is None else len(h)
+    if n_hist >= IVX_HIST_MIN_DAYS:
+        ivr, ivp = _ivx_rank_pct(iv, h.values)
+        method = f"IV history ({n_hist}d)"
+    else:
+        scale, scale_txt = 1.0, "unscaled"
+        if n_hist >= 20:
+            hv = s["hv30_hist"]
+            joined = pd.concat([h.rename("iv"), hv.rename("hv").set_axis(
+                [pd.Timestamp(i).date().isoformat() for i in hv.index])], axis=1, join="inner").dropna()
+            if len(joined) >= 20:
+                scale = float((joined["iv"] / joined["hv"]).median())
+                scale_txt = f"x{scale:.2f} from {len(joined)}d"
+        ivr, ivp = _ivx_rank_pct(iv, s["hv30_hist"].values * scale)
+        method = f"HV30 proxy ({scale_txt}; {n_hist}d IV saved)"
+    iv_hv = iv / s["hv30"] if s["hv30"] > 0 else np.nan
+    fails = []
+    if not (ivr >= IVX_MIN_IVR):
+        fails.append(f"IVR {ivr:.0f}")
+    if not (ivp >= IVX_MIN_IVP):
+        fails.append(f"IVP {ivp:.0f}")
+    if not (iv_hv >= IVX_MIN_IV_HV):
+        fails.append(f"IV/HV {iv_hv:.2f}")
+    if not (iv >= IVX_MIN_IV):
+        fails.append(f"IV {iv:.0f}")
+    return {"ticker": t, "spot": live["spot"], "chg5": s["chg5"], "iv": iv, "hv20": s["hv20"], "hv30": s["hv30"],
+            "iv_hv": iv_hv, "ivr": ivr, "ivp": ivp, "method": method, "extreme": not fails, "fails": fails,
+            "iv_src": live.get("src", "own")}
+
+
+# ── HTML ────────────────────────────────────────────────────────────────────────
+_IVX_TH = ("position:sticky;top:0;background:#111;color:#eee;padding:6px 8px;text-align:center;"
+           "font-size:12px;border:1px solid #333;white-space:nowrap;z-index:2;")
+_IVX_TD = "padding:5px 8px;text-align:center;font-size:12px;border:1px solid #333;color:#eee;white-space:nowrap;"
+
+
+def _ivx_table_html(headers, rows, max_height=520):
+    head = "".join(f"<th style='{_IVX_TH}'>{h}</th>" for h in headers)
+    body = ""
+    for cells, row_bg in rows:
+        body += "<tr>" + "".join(f"<td style='{_IVX_TD}background:{row_bg};{extra}'>{v}</td>" for v, extra in cells) + "</tr>"
+    return (f"<div style='max-height:{max_height}px;overflow:auto;border-radius:6px;'>"
+            f"<table style='border-collapse:collapse;width:100%;'><thead><tr>{head}</tr></thead>"
+            f"<tbody>{body}</tbody></table></div>")
+
+
+def _ivx_box_html(label, value, sub, on):
+    bg, border, color = ("#2a1212", "#4a1f1f", "#ff5252") if on else ("#0d2818", "#1a4a2e", "#00e676")
+    return f"""
+    <div style="background:{bg}; border:2px solid {border}; border-radius:8px; padding:10.5px 12px; min-height:99px;">
+        <div style="font-size:14px; font-weight:bold; color:{color}; margin-bottom:6px;">{label}</div>
+        <div style="font-size:22px; font-weight:900; color:{color}; margin-bottom:6px;">{value}</div>
+        <div style="font-size:11px; color:#ccc; line-height:1.4; word-wrap:break-word;">{sub}</div>
+    </div>"""
+
+
+def _ivx_fmt(v, f="{:.1f}"):
+    return "--" if v is None or (isinstance(v, float) and not np.isfinite(v)) else f.format(v)
+
+
+def _ivx_render():
+    now_et = datetime.datetime.now(_IVX_ET)
+    today_iso = now_et.date().isoformat()
+
+    # 1. universe + price-only stats (no fetch)
+    universe = sorted(t for t in set(KNOWN_STOCKS) if t not in _SAMR_ETFS)
+    stats = {}
+    for t in universe:
+        df = ticker_dfs_shared.get(t)
+        if df is None or not liq_ok(df):
+            continue
+        try:
+            s = _ivx_price_stats(df)
+        except Exception:
+            s = None
+        if s:
+            stats[t] = s
+
+    hist = timed("ivx_load_iv_history", _ivx_load_history, today_iso) or {}
+    try:
+        snap_txt = _ivx_maybe_start_snapshot(stats, now_et)
+    except Exception as e:
+        snap_txt = f"IV snapshot skipped: {e}"
+
+    # 2. cheap prefilter -> shortlist
+    pre = []
+    for t, s in stats.items():
+        why = []
+        if s["hv20_pct"] >= IVX_PRE_HVPCT:
+            why.append(f"HV20 {s['hv20_pct']:.0f} pct")
+        if s["shock"] >= IVX_PRE_SHOCK:
+            why.append(f"{s['shock']:.1f}σ move")
+        h = hist.get(t)
+        if h is not None and len(h) >= 20:
+            r, _p = _ivx_rank_pct(h.iloc[-1], h.iloc[:-1].values)
+            if r >= IVX_PRE_HIST_IVR:
+                why.append(f"saved IVR {r:.0f}")
+        if why:
+            pre.append((s["hv20_pct"] + 10 * s["shock"] + (50 if any("saved" in w for w in why) else 0), t, why))
+    pre.sort(reverse=True)
+    shortlist = pre[:IVX_SHORTLIST_MAX]
+    why_map = {t: w for _sc, t, w in shortlist}
+
+    # 3. live ATM IV for the shortlist only
+    live = {}
+    if shortlist:
+        with st.spinner(f"Extreme-IV screener: option chains for {len(shortlist)} shortlisted stocks..."):
+            live = timed("ivx_fetch_atm_iv30", _ivx_live_iv30,
+                         tuple((t, round(stats[t]["close"], 2)) for _sc, t, _w in shortlist)) or {}
+    metrics = [_ivx_metrics(t, stats[t], live[t], hist) for _sc, t, _w in shortlist if live.get(t)]
+    metrics.sort(key=lambda m: (not m["extreme"], -(m["ivr"] if np.isfinite(m["ivr"]) else -1)))
+    hits = [m for m in metrics if m["extreme"]]
+
+    # 4. earnings (Finnhub, one call) + contracts / Yahoo earnings / cross-check for the hits only
+    try:
+        earn_fh = timed("ivx_earnings_finnhub", _ivx_earnings_finnhub, tuple(sorted(m["ticker"] for m in metrics))) or {}
+    except Exception:
+        earn_fh = {}
+    earn_7d = set(globals().get("earnings_7d_tickers") or [])
+    picks = {}
+    if hits:
+        with st.spinner(f"Extreme-IV screener: picking contracts for {len(hits)} hits..."):
+            picks = timed("ivx_pick_contracts", _ivx_live_contracts,
+                          tuple((m["ticker"], round(m["spot"], 2), m["iv"]) for m in hits)) or {}
+    rows_hit, n_cand = [], 0
+    for m in hits:
+        t = m["ticker"]
+        pick, earn_yf = picks.get(t, ({"none": "not fetched"}, None))
+        horizon = (datetime.date.fromisoformat(pick["expiry"]) if "expiry" in pick
+                   else now_et.date() + datetime.timedelta(days=IVX_DTE_MAX))
+        horizon = max(horizon, now_et.date() + datetime.timedelta(days=IVX_IV_DAYS))
+        e_dates = [d for d in (earn_fh.get(t), earn_yf) if d]
+        e_in = sorted(d for d in e_dates if d <= horizon)
+        earn_txt = ("📅 " + e_in[0].strftime("%d %b")) if e_in else ("📅 ≤7d" if t in earn_7d else "none")
+        if t in earn_7d and not e_in:
+            e_in = [now_et.date()]
+        if "none" in pick:
+            xs, xd = "unverified", pick["none"]
+        else:
+            try:
+                xs, xd = _ivx_crosscheck(t, pick, pick["spot"], now_et)
+            except Exception as e:
+                xs, xd = "unverified", f"cross-check error: {str(e)[:60]}"
+        reasons = []
+        if e_in:
+            reasons.append("earnings inside the window (event IV)")
+        if "none" in pick:
+            reasons.append("no liquid contract")
+        if xs != "agree":
+            reasons.append(f"sources {xs}")
+        ok = not reasons
+        n_cand += ok
+        rows_hit.append((m, pick, earn_txt, xs, xd, ok, reasons))
+
+    # 5. display
+    c1, c2, c3, c4 = st.columns(4)
+    n_hist_ok = sum(1 for t in stats if hist.get(t) is not None and len(hist[t]) >= IVX_HIST_MIN_DAYS)
+    max_days = max((len(v) for v in hist.values()), default=0)
+    with c1:
+        st.markdown(_ivx_box_html("Shortlist", f"{len(metrics)}/{len(stats)}",
+                                  "stocks passing the cheap HV prefilter, with a live ATM IV", False), unsafe_allow_html=True)
+    with c2:
+        st.markdown(_ivx_box_html("Extreme IV", len(hits),
+                                  f"IVR ≥ {IVX_MIN_IVR:g}, IVP ≥ {IVX_MIN_IVP:g}, IV/HV30 ≥ {IVX_MIN_IV_HV:g}, IV ≥ {IVX_MIN_IV:g}%",
+                                  len(hits) > 0), unsafe_allow_html=True)
+    with c3:
+        st.markdown(_ivx_box_html("Candidates", n_cand,
+                                  "extreme IV + no earnings in window + liquid contract + 2nd source agrees",
+                                  n_cand > 0), unsafe_allow_html=True)
+    with c4:
+        st.markdown(_ivx_box_html("IV history", f"{max_days}d",
+                                  f"most saved days for a stock; {n_hist_ok} stocks have ≥ {IVX_HIST_MIN_DAYS}d "
+                                  f"(real IV Rank/Pct), the rest use the HV30 proxy", False), unsafe_allow_html=True)
+    st.write("")
+
+    if rows_hit:
+        hdr = ["Ticker", "Status", "Price", "5d %", "IV30", "HV20", "HV30", "IV/HV", "IV Rank", "IV Pct", "Method",
+               "Earnings", "Trade", "Expiry (DTE)", "Leg", "Strike", "Bid / Ask / Mid", "Spread %", "OI", "Vol", "Δ",
+               "Leg IV", "Credit", "POP", "Cross-check"]
+        rows = []
+        for m, pick, earn_txt, xs, xd, ok, reasons in rows_hit:
+            bg = "#0d2818" if ok else "#1a1a1a"
+            status = ("<span style='color:#00e676;font-weight:bold;'>✅ Candidate</span>" if ok else
+                      f"<span style='color:#ffb74d;' title='{_ivx_html.escape('; '.join(reasons), quote=True)}'>"
+                      f"⚠️ {_ivx_html.escape(reasons[0])}</span>")
+            xs_html = {"agree": "<span style='color:#00e676;'>✔ agree</span>",
+                       "disagree": "<span style='color:#ff5252;'>✖ disagree</span>"}.get(xs, "<span style='color:#888;'>? unverified</span>")
+            xs_html = f"<span title='{_ivx_html.escape(xd, quote=True)}'>{xs_html}</span>"
+            legs = pick.get("legs") or [None]
+            for i, leg in enumerate(legs):
+                first = i == 0
+                base = [
+                    (f"<b>{m['ticker']}</b>" if first else "", ""), (status if first else "", ""),
+                    (_ivx_fmt(m["spot"], "{:.2f}") if first else "", ""),
+                    (_ivx_fmt(m["chg5"], "{:+.1f}") if first else "", f"color:{'#ff5252' if m['chg5'] < 0 else '#00e676'};"),
+                    (_ivx_fmt(m["iv"]) if first else "", "font-weight:bold;"),
+                    (_ivx_fmt(m["hv20"]) if first else "", ""), (_ivx_fmt(m["hv30"]) if first else "", ""),
+                    (_ivx_fmt(m["iv_hv"], "{:.2f}") if first else "", ""),
+                    (_ivx_fmt(m["ivr"], "{:.0f}") if first else "", ""), (_ivx_fmt(m["ivp"], "{:.0f}") if first else "", ""),
+                    (m["method"] if first else "", "font-size:10px;color:#aaa;"),
+                    (earn_txt if first else "", "color:#ffb74d;" if "📅" in earn_txt else ""),
+                ]
+                if leg is None:
+                    base += [(pick.get("none", "--"), "color:#888;")] + [("", "")] * 12
+                else:
+                    base += [
+                        (pick["trade"] if first else "", ""),
+                        (f"{pick['expiry']} ({pick['dte']})" if first else "", ""),
+                        (f"Short {leg['type'].lower()}", ""),
+                        (f"{leg['strike']:g}", "font-weight:bold;"),
+                        (f"{leg['bid']:.2f} / {leg['ask']:.2f} / {leg['mid']:.2f}", ""),
+                        (f"{leg['spread_pct']:.1f}", ""),
+                        (f"{leg['oi']:,}", ""), (f"{leg['vol']:,}", ""), (f"{leg['delta']:+.2f}", ""),
+                        (f"{leg['iv']:.1f}", ""),
+                        (f"${pick['credit'] * 100:,.0f}" if first else "", ""),
+                        (f"{pick['pop']:.0f}%" if first else "", ""),
+                        (xs_html if first else "", ""),
+                    ]
+                rows.append((base, bg))
+        st.markdown(_ivx_table_html(hdr, rows), unsafe_allow_html=True)
+        for m, pick, earn_txt, xs, xd, ok, reasons in rows_hit:
+            if xs != "agree" or not ok:
+                st.caption(f"{m['ticker']}: {'; '.join(reasons) or 'ok'} · cross-check: {xd}")
+    elif metrics:
+        st.info("No stock is at an extreme IV right now (all four rules must hold). Nearest ones are in the shortlist below.")
+    else:
+        st.info("No stock passed the cheap prefilter, or no option chain was reachable right now.")
+
+    if metrics:
+        with st.expander(f"Shortlist: IV metrics for all {len(metrics)} prefiltered stocks", expanded=not rows_hit):
+            hdr = ["Ticker", "Price", "5d %", "IV30", "HV20", "HV30", "IV/HV", "IV Rank", "IV Pct", "Method",
+                   "Prefilter", "Fails"]
+            rows = []
+            for m in metrics:
+                rows.append(([
+                    (f"<b>{m['ticker']}</b>", ""), (_ivx_fmt(m["spot"], "{:.2f}"), ""),
+                    (_ivx_fmt(m["chg5"], "{:+.1f}"), f"color:{'#ff5252' if m['chg5'] < 0 else '#00e676'};"),
+                    (_ivx_fmt(m["iv"]) + ("" if m["iv_src"] == "own" else "*"), "font-weight:bold;"),
+                    (_ivx_fmt(m["hv20"]), ""), (_ivx_fmt(m["hv30"]), ""), (_ivx_fmt(m["iv_hv"], "{:.2f}"), ""),
+                    (_ivx_fmt(m["ivr"], "{:.0f}"), ""), (_ivx_fmt(m["ivp"], "{:.0f}"), ""),
+                    (m["method"], "font-size:10px;color:#aaa;"),
+                    (", ".join(why_map.get(m["ticker"], [])), "font-size:11px;color:#aaa;"),
+                    ("extreme ✔" if m["extreme"] else ", ".join(m["fails"]),
+                     "color:#00e676;" if m["extreme"] else "color:#888;"),
+                ], "#1a1a1a"))
+            st.markdown(_ivx_table_html(hdr, rows, max_height=420), unsafe_allow_html=True)
+            st.caption("* IV partly from last trade prices (no two-sided quote at the nearest strike, e.g. "
+                       "outside market hours), so less reliable.")
+
+    st.caption(
+        f"IV30 = 30-day constant-maturity ATM implied volatility (Black-Scholes on the bid/ask mid, r = {IVX_RATE:.0%}). "
+        f"IV Rank = (IV − 52w low) / (52w high − 52w low) × 100; IV Percentile = % of the past year's days with IV below "
+        f"today's (moomoo). HV = annualized stdev of daily log returns. Until a stock has {IVX_HIST_MIN_DAYS} saved days "
+        f"of IV, its rank/percentile compare today's IV with the past year of HV30 (Method column). Contracts: "
+        f"{IVX_DTE_MIN}-{IVX_DTE_MAX} DTE, |Δ| {IVX_DELTA_MIN:.2f}-{IVX_DELTA_MAX:.2f}, bid > 0, OI ≥ {IVX_MIN_OI}, "
+        f"volume ≥ {IVX_MIN_VOL}, spread ≤ {IVX_MAX_SPREAD_PCT:g}% of mid and ≤ ${IVX_MAX_SPREAD_ABS:.2f}. Credit is "
+        f"per 1 contract at mid; POP = risk-neutral probability (at the legs' IV) that the stock ends between the "
+        f"break-evens at expiry, a model estimate, not a promise. Cross-check: Nasdaq option chain (quotes → own IV) and "
+        f"CBOE delayed quotes, tolerance {IVX_XCHK_IV_PTS:g} vol pts / {IVX_XCHK_MID_PCT:g}% of mid / "
+        f"{IVX_XCHK_SPOT_PCT:g}% on price. Quotes are ~15 min delayed and are blank or stale outside market hours. "
+        f"{snap_txt}.")
+
+
+st.markdown("---")
+st.markdown('#### 🌋 Extreme-IV Option-Selling Screener <span style="color:#888; font-size:12px;">'
+            '(stocks only · IV Rank / IV Percentile / HV, moomoo formulas)</span>', unsafe_allow_html=True)
+st.markdown(
+    "<div style='background:#2a1212;border:2px solid #4a1f1f;border-radius:8px;padding:8px 12px;font-size:12px;"
+    "color:#ccc;line-height:1.5;margin-bottom:8px;'><b style='color:#ff5252;'>Screener only, not financial advice.</b> "
+    "Selling options collects a small, capped premium against a large loss: a naked short put can lose almost the "
+    "whole strike value if the stock collapses, and a naked short call (or strangle) has <b>unlimited</b> risk. "
+    "Extreme IV often comes with real news (guidance, lawsuits, M&amp;A, FDA, a crash still under way); IV can stay "
+    "high or go higher, and stocks gap through strikes. Brokers require margin approval for naked options, and "
+    "early assignment is possible. Size small or use defined-risk spreads.</div>", unsafe_allow_html=True)
+try:
+    timed("ivx_extreme_iv_screener", _ivx_render)
+except Exception as _ivx_e:
+    st.caption(f"Extreme-IV screener unavailable right now: {type(_ivx_e).__name__}: {str(_ivx_e)[:150]}")
