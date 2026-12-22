@@ -7774,7 +7774,7 @@ if tml_list or tml_yest:
 else:
     st.info("No active True Market Leaders discovered.")
 
-st.write("")
+#st.write("")
 if not tml_hist.empty:
     chart_df_tml = tml_hist.copy()
     today_tml = chart_df_tml["TML Count"].iloc[-1]
@@ -7811,15 +7811,37 @@ if not tml_hist.empty:
             chart_df_tml[["Date"]]
             .merge(tml_rise_hist, on="Date", how="left")
         )
-        if chart_df_tml_rise["TML Avg Daily Rise %"].notna().any():
-            st.markdown("###### 👑 True Market Leader Avg Daily Rise %")
-            st.line_chart(
-                data=chart_df_tml_rise,
-                x="Date",
-                y="TML Avg Daily Rise %",
-                color="#00FF00",
-                use_container_width=True
+        # Compound the daily % changes so the line moves like a stock price (start = 100).
+        # Uses the PREVIOUS close's leaders: same-day members exclude stocks that fell
+        # out that day, and compounding would exaggerate that upward bias.
+        _tml_px_col = (
+            "TML Prior Leaders Rise %"
+            if "TML Prior Leaders Rise %" in chart_df_tml_rise.columns
+            else "TML Avg Daily Rise %"
+        )
+        _tml_day = pd.to_numeric(chart_df_tml_rise[_tml_px_col], errors="coerce")
+        if _tml_day.notna().any():
+            # Days with no leaders count as 0% (the line stays flat)
+            _tml_px = (1 + _tml_day.fillna(0) / 100).cumprod() * 100
+            _tml_total = _tml_px.iloc[-1] - 100
+            st.markdown(
+                f"###### 👑 True Market Leader Price Index "
+                f"({_tml_total:+.2f}% over {len(_tml_px)} sessions, start = 100)"
             )
+            _tml_fig = go.Figure(go.Scatter(
+                x=chart_df_tml_rise["Date"], y=_tml_px, mode="lines",
+                line=dict(color="#00FF00", width=2),
+                customdata=_tml_day,
+                hovertemplate="%{x}<br>Index %{y:.2f}<br>Day %{customdata:+.2f}%<extra></extra>",
+            ))
+            _tml_fig.update_layout(
+                height=350, margin=dict(l=4, r=4, t=8, b=18),
+                plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
+                xaxis=dict(type="category", showgrid=False, nticks=10),
+                yaxis=dict(showgrid=True, gridcolor="rgba(120,120,120,0.2)"),
+            )
+            st.plotly_chart(_tml_fig, use_container_width=True,
+                            config={"displayModeBar": False}, key="tml_price_index")
 
 # ── Tickers struck through in 2+ of {Minervini, RS Leader, TML} ───────────
 _strike_minervini = set(globals().get("email_content_removed", []))
