@@ -2034,13 +2034,14 @@ def download_industry_ohlc(tickers_tuple):
     return yf_download_batched(list(tickers_tuple), period="2y", interval="1d", progress=False, auto_adjust=True)
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def get_price_gap_report(tickers_tuple):
+def get_price_gap_report(tickers_tuple, session_days):
     """(tickers with no bar on the newest day, tickers still missing one of the 5 sessions before it).
-    Returned, not collected through a global, so the counts survive cache hits."""
+    Returned, not collected through a global, so the counts survive cache hits.
+    session_days: "YYYY-MM-DD" strings; empty when the session list could not be loaded
+    (the newest-day check still works then)."""
     close = download_industry_ohlc(tickers_tuple)["Close"]
-    sessions = _recent_us_sessions()
     last_day = close.index[-1]
-    recent = [d for d in sessions if d < last_day][-5:]
+    recent = [d for d in map(pd.Timestamp, session_days) if d < last_day][-5:]
     nan_last = [t for t in close.columns if pd.isna(close[t].iloc[-1])]
     gaps = [t for t in close.columns if _recent_gap_days(close.index[close[t].notna()], last_day, recent)]
     return nan_last, gaps
@@ -3590,28 +3591,37 @@ progress_bar.empty()
 # Rebuild both counts from the data itself: get_rs_and_cloud_data_cached only fills
 # _latest_nan_tickers when it really runs, so on a cache hit the count fell to 0.
 _recent_gap_tickers = set()
+_gap_check_ok = False   # stays False when the check could not run -> shown as "n/a", not 0
+try:
+    _gap_all_sessions = _recent_us_sessions()
+except Exception:
+    _gap_all_sessions = []
+_gap_session_days = tuple(d.strftime("%Y-%m-%d") for d in _gap_all_sessions)
 for _grp_tickers in INDUSTRIES.values():
     try:
-        _grp_nan, _grp_gap = get_price_gap_report(tuple(_grp_tickers))
+        _grp_nan, _grp_gap = get_price_gap_report(tuple(_grp_tickers), _gap_session_days)
         _latest_nan_tickers.update(_grp_nan)
         _recent_gap_tickers.update(_grp_gap)
     except Exception:
         continue
 try:
     _gap_last_day = max(d.index[-1] for d in ticker_dfs_shared.values() if len(d))
-    _gap_sessions = [d for d in _recent_us_sessions() if d < _gap_last_day][-5:]
+    _gap_sessions = [d for d in _gap_all_sessions if d < _gap_last_day][-5:]
     _recent_gap_tickers.update(
         t for t, d in ticker_dfs_shared.items()
         if _recent_gap_days(d.index[d["Close"].notna()], _gap_last_day, _gap_sessions)
     )
+    _gap_check_ok = bool(_gap_sessions)
 except Exception:
     pass
+_gap_count_str = str(len(_recent_gap_tickers)) if _gap_check_ok else "n/a"
+_gap_count_known_str = str(len(_recent_gap_tickers & set(KNOWN_STOCKS))) if _gap_check_ok else "n/a"
 
 with st.sidebar.expander(f"⚠️ NaN-today report ({len(_latest_nan_tickers)} tickers)", expanded=False):
     st.write("benchmark_last_is_nan:", _benchmark_nan_seen)
     st.write(f"Tickers missing today's data: {len(_latest_nan_tickers)}")
     st.write(sorted(_latest_nan_tickers))
-    st.write(f"Tickers missing one of the 5 sessions before today: {len(_recent_gap_tickers)}")
+    st.write(f"Tickers missing one of the 5 sessions before today: {_gap_count_str}")
     st.write(sorted(_recent_gap_tickers))
 
 global_setup_tickers = set()
@@ -5213,8 +5223,8 @@ if all_data:
         f' / <span style="color: #FF4B4B; font-weight: bold;">{len(_latest_nan_tickers & set(KNOWN_STOCKS))}</span></span>'
         f'<br>'
         f'<span style="color: #888888; font-size: 16px; margin-left: 14px;">⚠️ Missing past day (last 5): '
-        f'<span style="color: #FF4B4B; font-weight: bold;">{len(_recent_gap_tickers)}</span>'
-        f' / <span style="color: #FF4B4B; font-weight: bold;">{len(_recent_gap_tickers & set(KNOWN_STOCKS))}</span></span>'
+        f'<span style="color: #FF4B4B; font-weight: bold;">{_gap_count_str}</span>'
+        f' / <span style="color: #FF4B4B; font-weight: bold;">{_gap_count_known_str}</span></span>'
         f'</div>',
         unsafe_allow_html=True
     )
@@ -8055,7 +8065,7 @@ def build_setup_summary_text(global_setup_tickers, global_setup_ticker_groups,
                                industry_rank_map, all_data,
                                cloud21ema_all, cloudwick_all, ma50bounce_all,
                                ticker_dfs_shared, leader_list=None, tml_list=None, nan_ticker_count=0,
-                               gap_ticker_count=0):
+                               gap_ticker_count="n/a"):
     if not global_setup_tickers:
         return None
 
@@ -8153,7 +8163,7 @@ if in_send_window and st.session_state.get("telegram_setup_summary_sig") != setu
         leader_list=leader_list,
         tml_list=tml_list,
         nan_ticker_count=len(_latest_nan_tickers),   # NEW
-        gap_ticker_count=len(_recent_gap_tickers),
+        gap_ticker_count=_gap_count_str,
     )
     tg_token = st.secrets.get("TELEGRAM_BOT_TOKEN")
     tg_chat  = st.secrets.get("TELEGRAM_CHAT_ID")
