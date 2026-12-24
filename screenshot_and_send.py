@@ -237,6 +237,11 @@ class Deadline:
 
 deadline = Deadline(MAX_RUNTIME_SECONDS)
 ALL_SCREENSHOT_BYTES = []
+FAILED_SENDS = []   # captions / filenames captured fine but never accepted by Telegram
+
+TELEGRAM_SEND_ATTEMPTS         = 3
+TELEGRAM_RETRY_WAIT_SECONDS    = 3    # 3s after the 1st failure, 6s after the 2nd
+TELEGRAM_MAX_RETRY_WAIT_SECONDS = 60
 
 def _tv_login_done(page):
     """Login is done when we've left /accounts/signin OR the password field is gone."""
@@ -261,44 +266,67 @@ def _tv_wait_login_done(page, seconds):
         time.sleep(0.5)
     return False
 
+def telegram_post(method, label, timeout, **kwargs):
+    """
+    POST to the Telegram bot API, trying up to TELEGRAM_SEND_ATTEMPTS times.
+    Retries dropped connections / timeouts, 429 (waits as long as Telegram
+    asks, capped) and 5xx. Any other error (e.g. 400 bad image) would fail
+    the same way again, so it is not retried. Returns True if it was sent.
+    """
+    for attempt in range(1, TELEGRAM_SEND_ATTEMPTS + 1):
+        wait = TELEGRAM_RETRY_WAIT_SECONDS * attempt
+        try:
+            resp = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
+                                 timeout=timeout, **kwargs)
+            if resp.status_code == 200:
+                return True
+            error = f"{resp.status_code} {resp.text}"
+            retryable = resp.status_code == 429 or resp.status_code >= 500
+            if resp.status_code == 429:
+                try:
+                    wait = int(resp.json()["parameters"]["retry_after"]) + 1
+                except Exception:
+                    pass
+        except Exception as e:
+            error = str(e).replace(BOT_TOKEN, "***")  # request errors can contain the URL
+            retryable = isinstance(e, requests.exceptions.RequestException)
+
+        print(f"Telegram send failed for '{label}' "
+              f"(attempt {attempt}/{TELEGRAM_SEND_ATTEMPTS}): {error}")
+        if not retryable or attempt == TELEGRAM_SEND_ATTEMPTS:
+            return False
+        time.sleep(min(wait, TELEGRAM_MAX_RETRY_WAIT_SECONDS))
+    return False
+
+
 def send_photo(image_bytes, caption):
     """Send exactly ONE screenshot to Telegram. Never combine/stitch."""
     if not image_bytes:
         print(f"Skipping empty image for '{caption}'")
         return
     ALL_SCREENSHOT_BYTES.append(image_bytes)
-    try:
-        resp = requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-            data={"chat_id": CHAT_ID, "caption": caption[:1024]},
-            files={"photo": ("screenshot.png", image_bytes, "image/png")},
-            timeout=60,
-        )
-        if resp.status_code != 200:
-            print(f"Telegram send FAILED for '{caption}': {resp.status_code} {resp.text}")
-        else:
-            print(f"Sent: {caption}")
-    except Exception as e:
-        print(f"Telegram send raised an exception for '{caption}': {e}")
+    if telegram_post(
+        "sendPhoto", caption, 60,
+        data={"chat_id": CHAT_ID, "caption": caption[:1024]},
+        files={"photo": ("screenshot.png", image_bytes, "image/png")},
+    ):
+        print(f"Sent: {caption}")
+    else:
+        FAILED_SENDS.append(caption)
 
 def send_document(file_bytes, filename, caption):
     """Send a file (e.g. the consolidated PDF) to Telegram as a document."""
     if not file_bytes:
         print(f"Skipping empty document for '{caption}'")
         return
-    try:
-        resp = requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument",
-            data={"chat_id": CHAT_ID, "caption": caption[:1024]},
-            files={"document": (filename, file_bytes, "application/pdf")},
-            timeout=120,
-        )
-        if resp.status_code != 200:
-            print(f"Telegram document send FAILED for '{filename}': {resp.status_code} {resp.text}")
-        else:
-            print(f"Sent document: {filename}")
-    except Exception as e:
-        print(f"Telegram document send raised an exception for '{filename}': {e}")
+    if telegram_post(
+        "sendDocument", filename, 120,
+        data={"chat_id": CHAT_ID, "caption": caption[:1024]},
+        files={"document": (filename, file_bytes, "application/pdf")},
+    ):
+        print(f"Sent document: {filename}")
+    else:
+        FAILED_SENDS.append(filename)
 
 
 def build_and_send_consolidated_pdf():
@@ -1040,13 +1068,16 @@ def run():
 
     build_and_send_consolidated_pdf()
 
+    status_lines = []
     if failed:
-        status = f"⚠️ {len(failed)} screenshot(s) failed: {', '.join(failed)}"
-        try:
-            requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-                          data={"chat_id": CHAT_ID, "text": status[:4096]}, timeout=30)
-        except Exception as e:
-            print(f"Failed to send status message: {e}")
+        status_lines.append(f"⚠️ {len(failed)} screenshot(s) failed: {', '.join(failed)}")
+    if FAILED_SENDS:
+        status_lines.append(f"⚠️ {len(FAILED_SENDS)} captured but not sent to Telegram: "
+                            f"{', '.join(FAILED_SENDS)}")
+    if status_lines:
+        status = "\n".join(status_lines)
+        telegram_post("sendMessage", "status message", 30,
+                      data={"chat_id": CHAT_ID, "text": status[:4096]})
         print(status)
 
     print("Done.")
