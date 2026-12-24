@@ -15491,25 +15491,23 @@ def _github_public_headers():
 
 @st.cache_data(ttl=21600)
 def fetch_known_stocks_earnings_next_7_days(stocks_tuple):
+    """-> sorted tickers. Raises when the Finnhub call fails, so a failure is not cached for 6 h
+    and is never saved as "no earnings" (24 Dec 2026)."""
     finnhub_key = st.secrets.get("FINNHUB_API_KEY")
     if not finnhub_key:
-        return []
+        raise RuntimeError("FINNHUB_API_KEY not configured")
 
     today = datetime.date.today()
     end_date = today + datetime.timedelta(days=6)
     known_set = set(stocks_tuple)
 
-    try:
-        resp = requests.get(
-            "https://finnhub.io/api/v1/calendar/earnings",
-            params={"from": str(today), "to": str(end_date), "token": finnhub_key},
-            timeout=15,
-        )
-        resp.raise_for_status()
-        rows = resp.json().get("earningsCalendar", []) or []
-    except Exception as e:
-        st.warning(f"Finnhub 7-day earnings fetch error: {e}")
-        return []
+    resp = requests.get(
+        "https://finnhub.io/api/v1/calendar/earnings",
+        params={"from": str(today), "to": str(end_date), "token": finnhub_key},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    rows = resp.json().get("earningsCalendar", []) or []
 
     # Finnhub can keep a stale *projected* date (e.g. based on last year's
     # schedule) after a company has already reported on a different, earlier
@@ -15568,9 +15566,19 @@ def fetch_known_stocks_earnings_next_7_days(stocks_tuple):
     return sorted(upcoming)
 
 
+@st.cache_resource(show_spinner=False)
+def _earnings_7d_memo():
+    """Process-wide memo of the last (UTC day, ticker list) saved (or found already saved)."""
+    return {}
+
+
 def save_earnings_7day_snapshot_github(tickers):
-    """Overwrites upcoming_earnings_7day.txt in the PUBLIC repo (GITHUB_PUBLIC_REPO),
-    using GITHUB_PUBLIC_TOKEN (falls back to GITHUB_TOKEN if not set)."""
+    """Writes upcoming_earnings_7day.txt in the PUBLIC repo (GITHUB_PUBLIC_REPO), using
+    GITHUB_PUBLIC_TOKEN (falls back to GITHUB_TOKEN if not set). Tickers only, one per line; no text
+    at all when there are none (24 Dec 2026).
+    Commits when the list changed, and otherwise once per UTC day so the commit time stays fresh.
+    GitHub keeps the old date when the content is identical, so that daily refresh adds or removes
+    one blank line at the end of the file."""
     repo   = st.secrets.get("GITHUB_PUBLIC_REPO")
     branch = st.secrets.get("GITHUB_PUBLIC_BRANCH", "main")
     if not repo or not (st.secrets.get("GITHUB_PUBLIC_TOKEN") or st.secrets.get("GITHUB_TOKEN")):
@@ -15580,18 +15588,39 @@ def save_earnings_7day_snapshot_github(tickers):
 
     url = f"{GITHUB_API}/repos/{repo}/contents/{EARNINGS_7D_FILEPATH}"
     content_str = "\n".join(tickers)
-    content_b64 = base64.b64encode(content_str.encode()).decode()
+    utc_today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+    memo = _earnings_7d_memo()
+    memo_key = (utc_today, content_str)
+    if memo.get("last") == memo_key:
+        return
 
     sha = None
     try:
         resp = requests.get(url, headers=_github_public_headers(), params={"ref": branch}, timeout=10)
         if resp.status_code == 200:
-            sha = resp.json().get("sha")
+            data = resp.json()
+            sha = data.get("sha")
+            current = base64.b64decode(data.get("content", "")).decode()
+            if current.rstrip("\n") == content_str:      # same list: only the commit time may be old
+                if not current.endswith("\n"):
+                    content_str += "\n"
+                commits_resp = requests.get(
+                    f"{GITHUB_API}/repos/{repo}/commits",
+                    headers=_github_public_headers(),
+                    params={"path": EARNINGS_7D_FILEPATH, "sha": branch, "per_page": 1},
+                    timeout=10,
+                )
+                if commits_resp.status_code == 200:
+                    commits = commits_resp.json()
+                    if commits and commits[0]["commit"]["committer"]["date"][:10] == utc_today:
+                        memo["last"] = memo_key          # already refreshed today: no commit
+                        return
     except Exception:
         pass
+    content_b64 = base64.b64encode(content_str.encode()).decode()
 
     payload = {
-        "message": f"Update upcoming 7-day earnings — {datetime.date.today().isoformat()}",
+        "message": f"Update upcoming 7-day earnings — {datetime.date.today().isoformat()} ({len(tickers)})",
         "content": content_b64,
         "branch": branch,
     }
@@ -15603,6 +15632,8 @@ def save_earnings_7day_snapshot_github(tickers):
         if put_resp.status_code not in (200, 201):
             st.warning(f"GitHub save failed (public repo earnings): {put_resp.status_code} {put_resp.text[:150]}")
             notify_github_push_failure("upcoming_earnings_7day.txt", f"HTTP {put_resp.status_code}")
+        else:
+            memo["last"] = memo_key
     except Exception as e:
         st.warning(f"GitHub save error (public repo earnings): {e}")
         notify_github_push_failure("upcoming_earnings_7day.txt", e)
@@ -15620,10 +15651,11 @@ def load_earnings_7day_snapshot_github():
         if resp.status_code != 200:
             return None
         decoded = base64.b64decode(resp.json()["content"]).decode()
-        return [line.strip() for line in decoded.splitlines() if line.strip()]
+        return [line.strip() for line in decoded.splitlines()
+                if line.strip() and not line.startswith("#")]
     except Exception:
         return None
-    
+
 def render_weekly_earnings_grid(df, monday, friday, gold_tickers=None):
     """Render a 5-column (Mon-Fri) x 2-subcolumn (Before Open / After Close) ticker grid."""
     if df is None or df.empty or monday is None:
@@ -15715,28 +15747,36 @@ with st.spinner("Fetching upcoming earnings..."):
     )
 
 with st.spinner("Saving 7-day rolling earnings snapshot..."):
-    earnings_7d_tickers = timed(
-        "fetch_known_stocks_earnings_next_7_days",
-        fetch_known_stocks_earnings_next_7_days,
-        stocks_tuple
-    )
-    timed(
-        "save_earnings_7day_snapshot_github",
-        save_earnings_7day_snapshot_github,
-        earnings_7d_tickers
-    )
+    earnings_7d_tickers = []
+    try:
+        earnings_7d_tickers = timed(
+            "fetch_known_stocks_earnings_next_7_days",
+            fetch_known_stocks_earnings_next_7_days,
+            stocks_tuple
+        )
+    except Exception as e:                               # keep the file as it is
+        # The error text can contain the request URL with the API key: show its type only.
+        st.warning(f"Finnhub 7-day earnings fetch failed ({type(e).__name__}) — file not updated.")
+        notify_github_push_failure(EARNINGS_7D_FILEPATH, f"Finnhub fetch failed ({type(e).__name__})")
+    else:
+        timed(
+            "save_earnings_7day_snapshot_github",
+            save_earnings_7day_snapshot_github,
+            earnings_7d_tickers
+        )
 
 
 # ── 5-day earnings snapshot -> public repo (GITHUB_PUBLIC_REPO) ──────────────
 # upcoming_earnings_5day.txt = KNOWN_STOCKS reporting from today through today + 4 days (5 calendar days; the 7-day
-# file covers today + 6). Same format as upcoming_earnings_7day.txt: one ticker per line, sorted, no trailing newline.
+# file covers today + 6). Date line, then one ticker per line, sorted, no trailing newline (upcoming_earnings_7day.txt
+# has tickers only, no date line).
 # Built on the 7-day list, so its stale-date / already-reported filters (Finnhub look-back + Yahoo check) apply here too
 # and this list is always a subset of it; one extra Finnhub call (cached 6 h) keeps only dates inside the 5-day window.
 # Separate from the 7-day file: own file, own functions, own error handling; it only reads earnings_7d_tickers.
 # - not written when the Finnhub 5-day call fails (the file keeps its last list); a failed call is not cached
 # - first line "# YYYY-MM-DD to YYYY-MM-DD (n)" = the window (20 Dec 2026): an empty list is then "checked, none", and a reader can
 #   reject a list that is too old.  alpaca2 accepts only a dated list from the setup day on.
-# - an empty 7-day list can also mean that the 7-day Finnhub call failed (it returns [] then), so with no 7-day tickers the
+# - an empty 7-day list can also mean that the 7-day Finnhub call failed (it is [] then), so with no 7-day tickers the
 #   5-day call checks all KNOWN_STOCKS itself instead of writing an empty list unchecked (20 Dec 2026)
 # - a commit only when the list changed; nothing is shown on the page; a GitHub failure sends one Telegram
 EARNINGS_5D_FILEPATH = "upcoming_earnings_5day.txt"
@@ -16332,22 +16372,228 @@ else:
 
         st.plotly_chart(fig_rrg, use_container_width=True)
 
+# ==============================================================================
+# INDEX DAILY BARS WITH A BACKUP SOURCE (24 Dec 2026, code review findings 1, 7, 8)
+# SPY / QQQ / SMH / IWM decide dist_history.txt, stall_history.txt, extended.txt, extended_21.txt and ftd_history.txt, which the trading bots
+# read to block or allow new buys.  A failed Yahoo download used to count as "0 distribution days" and was saved as "no".
+#   - Yahoo's bars are complete  -> used exactly as downloaded: nothing below changes any number.
+#   - Yahoo has no prices, or a past session is missing -> backup: Twelve Data (keys already in the secrets; same day changes and volumes as
+#     Yahoo), then Nasdaq.com (no key; prices not dividend-adjusted).  Only the missing days are filled when Yahoo has the rest.
+#   - No source has the data -> IndexDataMissing: that index is UNKNOWN, never "0" / "no".  A file is then written only when the known indexes
+#     already decide it (3 of 4 yes, or 2 of 4 no); otherwise it is left alone and the bots keep its last line.
+# Every such event is reported once a day by Telegram (_index_file_report).
+# ==============================================================================
+INDEX_TICKERS = ("SPY", "QQQ", "SMH", "IWM")
+INDEX_FILE_MIN_YES = 3                       # the "at least 3 of the 4 indexes" rule of the dist / stall / extended files
+INDEX_MIN_ROWS = {"2mo": 30, "6mo": 100, "2y": 257}   # fewer complete bars than this = Yahoo did not deliver the history
+INDEX_RETRY_SEC = 120                        # after a complete failure the sources are asked again only after this long (one page run)
+_INDEX_COLS = ["Open", "High", "Low", "Close", "Volume"]
+
+
+class IndexDataMissing(Exception):
+    """No source has complete daily bars for this index."""
+
+
+@st.cache_resource(show_spinner=False)
+def _index_fail_memo():
+    """Process-wide memo: (ticker, period) -> (time, message) of the last complete failure."""
+    return {}
+
+
+def _index_backup_twelvedata(ticker):
+    """2 years of daily bars from Twelve Data (split- and dividend-adjusted like Yahoo's auto_adjust); raises when no key answers."""
+    keys = [k for k in (st.secrets.get("TWELVEDATA_API_KEY"), st.secrets.get("TWELVEDATA_API_KEY_2")) if k]
+    err = "no API key in the secrets"
+    for key in keys:
+        try:
+            data = requests.get("https://api.twelvedata.com/time_series",
+                                params={"symbol": ticker, "interval": "1day", "outputsize": 520, "adjust": "all", "apikey": key},
+                                timeout=10).json()
+        except Exception as e:
+            err = type(e).__name__           # never the message: it can contain the URL with the key
+            continue
+        if data.get("status") == "ok" and data.get("values"):
+            df = pd.DataFrame(data["values"]).rename(columns=str.title)
+            df.index = pd.to_datetime(df["Datetime"])
+            return df[_INDEX_COLS].apply(pd.to_numeric, errors="coerce")
+        err = f"code {data.get('code')}"
+    raise ValueError(err)
+
+
+def _index_backup_nasdaq(ticker):
+    """2 years of daily bars from Nasdaq.com's public quote page API (no key; split-adjusted only)."""
+    today = datetime.datetime.now(ZoneInfo("America/New_York")).date()
+    data = requests.get(f"https://api.nasdaq.com/api/quote/{ticker}/historical",
+                        params={"assetclass": "etf", "fromdate": (today - datetime.timedelta(days=735)).isoformat(),
+                                "todate": today.isoformat(), "limit": 600},
+                        headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}, timeout=10).json()
+    df = pd.DataFrame(data["data"]["tradesTable"]["rows"])
+    df.index = pd.to_datetime(df["date"], format="%m/%d/%Y")
+    df = df.rename(columns=str.title)[_INDEX_COLS]
+    return df.apply(lambda c: pd.to_numeric(c.astype(str).str.replace(r"[$,]", "", regex=True), errors="coerce"))
+
+
+INDEX_BACKUPS = (("Twelve Data", _index_backup_twelvedata), ("Nasdaq.com", _index_backup_nasdaq))
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _index_backup_bars(ticker, source):
+    """Complete daily bars of one backup source (cached: one call per index and hour serves every calculation)."""
+    df = dict(INDEX_BACKUPS)[source](ticker).dropna()
+    df = df[(df["Close"] > 0) & (df["High"] >= df["Low"])]
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    if df.empty:
+        raise ValueError("no bars")          # raising = not cached
+    return df
+
+
+def _index_sessions_done():
+    """Finished US sessions of the last month ([] when unknown).  Today counts from 16:20 New York time."""
+    try:
+        now = datetime.datetime.now(ZoneInfo("America/New_York"))
+        done = now.date() if (now.hour, now.minute) >= (16, 20) else now.date() - datetime.timedelta(days=1)
+        return [d for d in _recent_us_sessions() if d.date() <= done]
+    except Exception:
+        return []                            # hourly bars not available: past days cannot be checked
+
+
+def _index_missing_days(df, sessions):
+    """Finished sessions without a complete bar (days before the first bar do not count)."""
+    if df.empty:
+        return list(sessions)
+    have = set(df.index)
+    return [d for d in sessions if d > df.index[0] and d not in have]
+
+
+def _index_fill_days(good, backup, days):
+    """good + the missing days from backup, scaled to good's price and volume level at the nearest common day."""
+    common = good.index.intersection(backup.index)
+    if len(common) == 0:
+        raise ValueError("no common day with Yahoo")
+    new = backup.loc[days, _INDEX_COLS].copy()
+    vol_ratio = (good["Volume"] / backup["Volume"].replace(0, np.nan)).reindex(common[-10:]).median()
+    for d in days:
+        ref = min(common, key=lambda c: (abs(c - d), c < d))
+        new.loc[d, ["Open", "High", "Low", "Close"]] *= good.at[ref, "Close"] / backup.at[ref, "Close"]
+    if pd.notna(vol_ratio) and vol_ratio > 0:
+        new["Volume"] *= vol_ratio
+    return pd.concat([good[_INDEX_COLS], new]).sort_index()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def index_daily_bars(ticker, period, _prepare=None):
+    """Daily bars of one index -> (DataFrame, info).  info: event (Yahoo lacked something), what, source, last (date of the newest bar).
+    Raises IndexDataMissing (not cached) when neither Yahoo nor a backup has complete bars."""
+    memo = _index_fail_memo()
+    last_fail = memo.get((ticker, period))
+    if last_fail and time.time() - last_fail[0] < INDEX_RETRY_SEC:
+        raise IndexDataMissing(last_fail[1])
+    try:
+        raw = yf.download(ticker, period=period, interval="1d", progress=False, auto_adjust=True)
+        raw.columns = [c[0] if isinstance(c, tuple) else c for c in raw.columns]
+        if _prepare is not None:
+            raw = _prepare(raw[_INDEX_COLS], ticker)
+        good = raw[_INDEX_COLS].dropna()
+    except Exception:
+        raw, good = None, pd.DataFrame(columns=_INDEX_COLS, dtype=float)
+    min_rows = INDEX_MIN_ROWS.get(period, 1)
+    enough = len(good) >= min_rows
+    sessions = _index_sessions_done()
+    missing = _index_missing_days(good, sessions) if enough else []
+    if enough and not missing:                           # normal case: Yahoo's bars as downloaded
+        return raw, {"event": False, "what": "", "source": "Yahoo", "last": good.index[-1].date().isoformat()}
+
+    what = ("no prices for " + ", ".join(d.date().isoformat() for d in missing)) if enough else (
+        "no prices at all" if good.empty else f"only {len(good)} daily bars")
+    errors = []
+    for source, _fn in INDEX_BACKUPS:
+        try:
+            bars = _index_backup_bars(ticker, source)
+            if enough:
+                fixed = _index_fill_days(good, bars, missing)              # KeyError when the backup lacks a day too
+            else:
+                today = datetime.datetime.now(ZoneInfo("America/New_York")).date()
+                span = {"years": 2} if period == "2y" else {"months": int(period[:-2])}
+                fixed = bars[bars.index >= pd.Timestamp(today) - pd.DateOffset(**span)]
+                age = (today - fixed.index[-1].date()).days if len(fixed) else 99
+                if len(fixed) < min_rows or age > 5 or [d for d in _index_missing_days(fixed, sessions) if d != sessions[-1]]:
+                    raise ValueError(f"{len(fixed)} bars, not complete")
+            memo.pop((ticker, period), None)
+            return fixed, {"event": True, "what": what, "source": source, "last": fixed.index[-1].date().isoformat()}
+        except Exception as e:
+            errors.append(f"{source}: {type(e).__name__}")
+    # only the newest finished session is missing and no backup has it yet: calculate up to the day before, as always (dated with that day)
+    if enough and missing == sessions[-1:]:
+        return raw, {"event": True, "what": what, "source": None, "last": good.index[-1].date().isoformat()}
+    msg = f"{ticker}: {what} ({'; '.join(errors)[:200]})"
+    memo[(ticker, period)] = (time.time(), msg)
+    raise IndexDataMissing(msg)
+
+
+def _index_calc(fn, ticker, unknown=None, **kwargs):
+    """fn(ticker, **kwargs); `unknown` instead when no source has the index's prices (all other errors behave as before)."""
+    try:
+        return fn(ticker, **kwargs)
+    except IndexDataMissing as e:
+        print(f"[index data] {e}")
+        return unknown
+
+
+def _index_states(period, tickers=INDEX_TICKERS):
+    """info of index_daily_bars for every index (cache hits); last = None for an index without data."""
+    out = {}
+    for t in tickers:
+        try:
+            out[t] = index_daily_bars(t, period)[1]
+        except IndexDataMissing as e:
+            out[t] = {"event": True, "what": str(e).split(": ", 1)[-1].split(" (")[0], "source": None, "last": None}
+    return out
+
+
+def _index_file_decision(triggered, unknown, period):
+    """The yes / no of a "3 of 4 indexes" file -> (value, date, states).
+    triggered = {ticker: bool}, unknown = tickers without a figure.  No data problem: date and states are None and value is the plain rule.
+    With a problem: date = newest bar date; value None when the indexes without data for that date could still change the answer."""
+    plain = "yes" if sum(bool(v) for v in triggered.values()) >= INDEX_FILE_MIN_YES else "no"
+    states = _index_states(period, tuple(triggered))
+    if not unknown and not any(s["event"] for s in states.values()):
+        return plain, None, None
+    date = max((s["last"] for s in states.values() if s["last"]), default=None)
+    known = [t for t in triggered if t not in unknown and states[t]["last"] == date and date]
+    yes = sum(bool(triggered[t]) for t in known)
+    value = "yes" if yes >= INDEX_FILE_MIN_YES else ("no" if yes + len(triggered) - len(known) < INDEX_FILE_MIN_YES else None)
+    return value, date, states
+
+
+def _index_file_report(filename, value, date, states):
+    """One Telegram message per file, day and outcome when Yahoo's index data was missing.  Never raises."""
+    try:
+        lines = [f"• {t}: {s['what']} → " + (f"{s['source']} used" if s["source"] else
+                                             ("left out until a source has it" if s["last"] else "no backup source answered"))
+                 for t, s in states.items() if s["event"]]
+        result = (f"{filename}: {date},{value} (calculated with the data above)" if value else
+                  f"{filename}: NOT updated, the answer is unknown. The bots keep its last line.")
+        print(f"[index data] {filename} {date} {value} {lines}")
+        tg_token, tg_chat = st.secrets.get("TELEGRAM_BOT_TOKEN"), st.secrets.get("TELEGRAM_CHAT_ID")
+        if not (tg_token and tg_chat):
+            return
+        memo = _gh_push_alert_memo()
+        key = ("yahoo-missing", filename, datetime.datetime.now(ZoneInfo("America/New_York")).date().isoformat(), value or "unknown")
+        if key in memo:
+            return
+        memo[key] = True
+        esc = lambda x: x.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        send_telegram_text("⚠️ <b>Yahoo data missing</b>\n" + esc("\n".join(lines + [result])), tg_token, tg_chat)
+    except Exception:
+        pass
+
+
 @st.cache_data(ttl=3600)
 def compute_market_distribution_days(ticker, dist_threshold=-0.2):
     # Fetch 2 months of data to ensure enough history
     # to track the 25-trading-day distribution-day lifespan
-    df = yf.download(
-        ticker,
-        period="2mo",
-        interval="1d",
-        progress=False,
-        auto_adjust=True
-    )
-
-    df.columns = [
-        c[0] if isinstance(c, tuple) else c
-        for c in df.columns
-    ]
+    # (backup source only when Yahoo has no prices; raises IndexDataMissing when nobody has them)
+    df = index_daily_bars(ticker, "2mo")[0]
 
     # Ensure required columns are available
     df = df[
@@ -16420,13 +16666,13 @@ def compute_market_distribution_days(ticker, dist_threshold=-0.2):
     return len(active_distribution_days), active_distribution_days
 
 spy_dist_count, spy_dist_dates = timed("compute_spy_distribution_days",
-    lambda: compute_market_distribution_days("SPY", dist_threshold=-0.2))
+    lambda: _index_calc(compute_market_distribution_days, "SPY", (None, []), dist_threshold=-0.2))
 qqq_dist_count, qqq_dist_dates = timed("compute_qqq_distribution_days",
-    lambda: compute_market_distribution_days("QQQ", dist_threshold=-0.3))
+    lambda: _index_calc(compute_market_distribution_days, "QQQ", (None, []), dist_threshold=-0.3))
 smh_dist_count, smh_dist_dates = timed("compute_smh_distribution_days",
-    lambda: compute_market_distribution_days("SMH", dist_threshold=-0.5))
+    lambda: _index_calc(compute_market_distribution_days, "SMH", (None, []), dist_threshold=-0.5))
 iwm_dist_count, iwm_dist_dates = timed("compute_iwm_distribution_days",
-    lambda: compute_market_distribution_days("IWM", dist_threshold=-0.2))
+    lambda: _index_calc(compute_market_distribution_days, "IWM", (None, []), dist_threshold=-0.2))
 
 SECTOR_ETFS_HEATMAP = ["XLK", "XLV", "XLF", "XLC", "XLY", "XLE", "XLI", "XLB", "XLP", "XLU"]
 HEATMAP_DAYS = 60
@@ -16532,18 +16778,7 @@ def compute_market_stalling_days(ticker, max_gain=0.4):
     Mirrors the same 25-trading-day "still active" window and 5%+ cancel
     rule used for distribution days, for consistency.
     """
-    df = yf.download(
-        ticker,
-        period="6mo",   # enough history for the 50-day avg volume / ATR14
-        interval="1d",
-        progress=False,
-        auto_adjust=True
-    )
-
-    df.columns = [
-        c[0] if isinstance(c, tuple) else c
-        for c in df.columns
-    ]
+    df = index_daily_bars(ticker, "6mo")[0]   # enough history for the 50-day avg volume / ATR14
 
     df = df[
         ["Open", "High", "Low", "Close", "Volume"]
@@ -16611,9 +16846,9 @@ def compute_market_stalling_days(ticker, max_gain=0.4):
 
 spy_stall_count, spy_stall_dates = timed(
     "compute_spy_stalling_days",
-    lambda: compute_market_stalling_days("SPY", max_gain=0.4)
+    lambda: _index_calc(compute_market_stalling_days, "SPY", (None, []), max_gain=0.4)
 )
-spy_stall_triggered = spy_stall_count >= 3
+spy_stall_triggered = spy_stall_count is not None and spy_stall_count >= 3
 spy_stall_color = "#FF4B4B" if spy_stall_triggered else "#00FF00"
 spy_stall_text = (
     "TRIGGERED — buying momentum drying up, watch for a top"
@@ -16622,9 +16857,9 @@ spy_stall_text = (
 
 qqq_stall_count, qqq_stall_dates = timed(
     "compute_qqq_stalling_days",
-    lambda: compute_market_stalling_days("QQQ", max_gain=0.4)
+    lambda: _index_calc(compute_market_stalling_days, "QQQ", (None, []), max_gain=0.4)
 )
-qqq_stall_triggered = qqq_stall_count >= 3
+qqq_stall_triggered = qqq_stall_count is not None and qqq_stall_count >= 3
 qqq_stall_color = "#FF4B4B" if qqq_stall_triggered else "#00FF00"
 qqq_stall_text = (
     "TRIGGERED — buying momentum drying up, watch for a top"
@@ -16633,9 +16868,9 @@ qqq_stall_text = (
 
 smh_stall_count, smh_stall_dates = timed(
     "compute_smh_stalling_days",
-    lambda: compute_market_stalling_days("SMH", max_gain=0.4)
+    lambda: _index_calc(compute_market_stalling_days, "SMH", (None, []), max_gain=0.4)
 )
-smh_stall_triggered = smh_stall_count >= 3
+smh_stall_triggered = smh_stall_count is not None and smh_stall_count >= 3
 smh_stall_color = "#FF4B4B" if smh_stall_triggered else "#00FF00"
 smh_stall_text = (
     "TRIGGERED — buying momentum drying up, watch for a top"
@@ -16644,9 +16879,9 @@ smh_stall_text = (
 
 iwm_stall_count, iwm_stall_dates = timed(
     "compute_iwm_stalling_days",
-    lambda: compute_market_stalling_days("IWM", max_gain=0.4)
+    lambda: _index_calc(compute_market_stalling_days, "IWM", (None, []), max_gain=0.4)
 )
-iwm_stall_triggered = iwm_stall_count >= 3
+iwm_stall_triggered = iwm_stall_count is not None and iwm_stall_count >= 3
 iwm_stall_color = "#FF4B4B" if iwm_stall_triggered else "#00FF00"
 iwm_stall_text = (
     "TRIGGERED — buying momentum drying up, watch for a top"
@@ -16734,7 +16969,7 @@ else:
 
 
 
-spy_triggered = spy_dist_count >= 5
+spy_triggered = spy_dist_count is not None and spy_dist_count >= 5   # None = no data
 
 spy_status_color = (
     "#FF4B4B"
@@ -16756,7 +16991,7 @@ spy_status_text = (
 
 
 
-qqq_triggered = qqq_dist_count >= 5
+qqq_triggered = qqq_dist_count is not None and qqq_dist_count >= 5   # None = no data
 
 qqq_status_color = (
     "#FF4B4B"
@@ -16778,7 +17013,7 @@ qqq_status_text = (
 
 
 
-smh_triggered = smh_dist_count >= 5
+smh_triggered = smh_dist_count is not None and smh_dist_count >= 5   # None = no data
 
 smh_status_color = (
     "#FF4B4B"
@@ -16802,7 +17037,7 @@ smh_status_text = (
 
 
 
-iwm_triggered = iwm_dist_count >= 5
+iwm_triggered = iwm_dist_count is not None and iwm_dist_count >= 5   # None = no data
 
 iwm_status_color = (
     "#FF4B4B"
@@ -16827,6 +17062,8 @@ def _dist_box_html(label, count, dates, triggered):
         bg, border, text_color = "#0d2818", "#1a4a2e", "#00e676"
 
     dates_str = ", ".join(dates) if dates else "--"
+    if count is None:                        # no prices from Yahoo or a backup source: unknown, not zero
+        bg, border, text_color, count, dates_str = "#1e1e1e", "#333", "#888", "n/a", "data unavailable"
 
     return f"""
     <div style="background:{bg}; border:2px solid {border}; border-radius:8px;
@@ -16934,7 +17171,13 @@ def save_dist_history_to_public_repo(date_str, value):
 
 def _persist_dist_history():
     _flags = (spy_triggered, qqq_triggered, smh_triggered, iwm_triggered)
-    value = "yes" if sum(bool(f) for f in _flags) >= 3 else "no"
+    _figures = (spy_dist_count, qqq_dist_count, smh_dist_count, iwm_dist_count)
+    value, _event_date, _states = _index_file_decision(
+        dict(zip(INDEX_TICKERS, _flags)), [t for t, v in zip(INDEX_TICKERS, _figures) if v is None], "2mo")
+    if _states:                              # Yahoo had no prices: report it; an unknown answer is not written
+        _index_file_report("dist_history.txt", value, _event_date, _states)
+        if value is None:
+            return False
 
     # Trading date of the data used (latest SPY bar), fallback US/Eastern today.
     _spy_df = ticker_dfs_shared.get("SPY") if isinstance(ticker_dfs_shared, dict) else None
@@ -16944,6 +17187,8 @@ def _persist_dist_history():
         date_str = pd.Timestamp(_spy_close.index[-1]).date().isoformat()
     else:
         date_str = datetime.datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    if _event_date:
+        date_str = _event_date                   # the day the figures above really end on
 
     memo = _dist_history_memo()
     if memo.get("last") == (date_str, value):
@@ -17019,7 +17264,13 @@ def save_stall_history_to_public_repo(date_str, value):
 
 def _persist_stall_history():
     _flags = (spy_stall_triggered, qqq_stall_triggered, smh_stall_triggered, iwm_stall_triggered)
-    value = "yes" if sum(bool(f) for f in _flags) >= 3 else "no"
+    _figures = (spy_stall_count, qqq_stall_count, smh_stall_count, iwm_stall_count)
+    value, _event_date, _states = _index_file_decision(
+        dict(zip(INDEX_TICKERS, _flags)), [t for t, v in zip(INDEX_TICKERS, _figures) if v is None], "6mo")
+    if _states:                              # Yahoo had no prices: report it; an unknown answer is not written
+        _index_file_report("stall_history.txt", value, _event_date, _states)
+        if value is None:
+            return False
 
     # Trading date of the data used (latest SPY bar), fallback US/Eastern today
     # — same date logic as dist_history.txt so both files line up.
@@ -17029,6 +17280,8 @@ def _persist_stall_history():
         date_str = pd.Timestamp(_spy_close.index[-1]).date().isoformat()
     else:
         date_str = datetime.datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    if _event_date:
+        date_str = _event_date                   # the day the figures above really end on
 
     memo = _stall_history_memo()
     if memo.get("last") == (date_str, value):
@@ -17061,8 +17314,7 @@ def compute_atr_multiple_above_ma50(ticker):
     atr_multiple = (% gain from 50-day MA) / (ATR14 as % of price)
     Same formula used elsewhere in the app (PowerTrend / Value Trap sections).
     """
-    df = yf.download(ticker, period="6mo", interval="1d", progress=False, auto_adjust=True)
-    df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
+    df = index_daily_bars(ticker, "6mo")[0]
     df = df[["High", "Low", "Close"]].dropna()
 
     close = df["Close"]
@@ -17092,8 +17344,7 @@ def compute_ema21_atr_multiple(ticker):
     but measured from the 21-day EMA instead of the 50-day SMA — a faster,
     tighter reference line, so this reads the SHORT-TERM extension level.
     """
-    df = yf.download(ticker, period="6mo", interval="1d", progress=False, auto_adjust=True)
-    df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
+    df = index_daily_bars(ticker, "6mo")[0]
     df = df[["High", "Low", "Close"]].dropna()
 
     close = df["Close"]
@@ -17141,13 +17392,13 @@ def _atr_multiple_box_html(label, value, threshold, triggered):
     """
 
 spy_atr_mult = timed("compute_spy_atr_multiple",
-    lambda: compute_atr_multiple_above_ma50("SPY"))
+    lambda: _index_calc(compute_atr_multiple_above_ma50, "SPY"))
 qqq_atr_mult = timed("compute_qqq_atr_multiple",
-    lambda: compute_atr_multiple_above_ma50("QQQ"))
+    lambda: _index_calc(compute_atr_multiple_above_ma50, "QQQ"))
 smh_atr_mult = timed("compute_smh_atr_multiple",
-    lambda: compute_atr_multiple_above_ma50("SMH"))
+    lambda: _index_calc(compute_atr_multiple_above_ma50, "SMH"))
 iwm_atr_mult = timed("compute_iwm_atr_multiple",
-    lambda: compute_atr_multiple_above_ma50("IWM"))
+    lambda: _index_calc(compute_atr_multiple_above_ma50, "IWM"))
 
 SPY_ATR_THRESHOLD = 6
 QQQ_ATR_THRESHOLD = 7
@@ -17225,7 +17476,13 @@ def save_extended_history_to_public_repo(date_str, value):
 
 def _persist_extended_history():
     _flags = (spy_atr_triggered, qqq_atr_triggered, smh_atr_triggered, iwm_atr_triggered)
-    value = "yes" if sum(bool(f) for f in _flags) >= 3 else "no"
+    _figures = (spy_atr_mult, qqq_atr_mult, smh_atr_mult, iwm_atr_mult)
+    value, _event_date, _states = _index_file_decision(
+        dict(zip(INDEX_TICKERS, _flags)), [t for t, v in zip(INDEX_TICKERS, _figures) if v is None], "6mo")
+    if _states:                              # Yahoo had no prices: report it; an unknown answer is not written
+        _index_file_report("extended.txt", value, _event_date, _states)
+        if value is None:
+            return False
 
     # Trading date of the data used (latest SPY bar), fallback US/Eastern today
     # — same date logic as dist_history.txt so both files line up.
@@ -17235,6 +17492,8 @@ def _persist_extended_history():
         date_str = pd.Timestamp(_spy_close.index[-1]).date().isoformat()
     else:
         date_str = datetime.datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    if _event_date:
+        date_str = _event_date                   # the day the figures above really end on
 
     memo = _extended_history_memo()
     if memo.get("last") == (date_str, value):
@@ -17264,13 +17523,13 @@ except Exception:
 # counterpart above (SPY/IWM lowest-beta -> lowest threshold, SMH highest-beta
 # -> highest threshold, same relative ordering as the ATR Multiple row).
 spy_ema21_atr_mult = timed("compute_spy_ema21_atr_multiple",
-    lambda: compute_ema21_atr_multiple("SPY"))
+    lambda: _index_calc(compute_ema21_atr_multiple, "SPY"))
 qqq_ema21_atr_mult = timed("compute_qqq_ema21_atr_multiple",
-    lambda: compute_ema21_atr_multiple("QQQ"))
+    lambda: _index_calc(compute_ema21_atr_multiple, "QQQ"))
 smh_ema21_atr_mult = timed("compute_smh_ema21_atr_multiple",
-    lambda: compute_ema21_atr_multiple("SMH"))
+    lambda: _index_calc(compute_ema21_atr_multiple, "SMH"))
 iwm_ema21_atr_mult = timed("compute_iwm_ema21_atr_multiple",
-    lambda: compute_ema21_atr_multiple("IWM"))
+    lambda: _index_calc(compute_ema21_atr_multiple, "IWM"))
 
 SPY_EMA21_ATR_THRESHOLD = 2.5
 QQQ_EMA21_ATR_THRESHOLD = 3.0
@@ -17349,7 +17608,13 @@ def save_extended_21_history_to_public_repo(date_str, value):
 
 def _persist_extended_21_history():
     _flags = (spy_ema21_atr_triggered, qqq_ema21_atr_triggered, smh_ema21_atr_triggered, iwm_ema21_atr_triggered)
-    value = "yes" if sum(bool(f) for f in _flags) >= 3 else "no"
+    _figures = (spy_ema21_atr_mult, qqq_ema21_atr_mult, smh_ema21_atr_mult, iwm_ema21_atr_mult)
+    value, _event_date, _states = _index_file_decision(
+        dict(zip(INDEX_TICKERS, _flags)), [t for t, v in zip(INDEX_TICKERS, _figures) if v is None], "6mo")
+    if _states:                              # Yahoo had no prices: report it; an unknown answer is not written
+        _index_file_report("extended_21.txt", value, _event_date, _states)
+        if value is None:
+            return False
 
     # Trading date of the data used (latest SPY bar), fallback US/Eastern today
     # — same date logic as extended.txt so both files line up.
@@ -17359,6 +17624,8 @@ def _persist_extended_21_history():
         date_str = pd.Timestamp(_spy_close.index[-1]).date().isoformat()
     else:
         date_str = datetime.datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+    if _event_date:
+        date_str = _event_date                   # the day the figures above really end on
 
     memo = _extended_21_history_memo()
     if memo.get("last") == (date_str, value):
@@ -18497,9 +18764,8 @@ def _ftd_fill_last_bar(df, ticker):
 
 @st.cache_data(ttl=3600)
 def compute_follow_through_day(ticker):
-    df = yf.download(ticker, period="2y", interval="1d", progress=False, auto_adjust=True)
-    df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
-    df = _ftd_fill_last_bar(df[["Open", "High", "Low", "Close", "Volume"]], ticker).dropna()
+    # Yahoo first (empty last bar filled from its quote, as before), then the backup source; IndexDataMissing when nobody has prices
+    df = index_daily_bars(ticker, "2y", _ftd_fill_last_bar)[0][["Open", "High", "Low", "Close", "Volume"]].dropna()
     df = df[df["Volume"] > 0]
     if len(df) < FTD_PEAK_LOOKBACK + 5:
         return None
@@ -18614,7 +18880,17 @@ def _ftd_uptrend_confirmed(results):
 
 def _persist_ftd_history(ftd_results):
     # Only SPY / QQQ decide the file's yes/no; SMH / IWM boxes are display only.
-    valid = [ftd_results.get(t) for t in FTD_FILE_TICKERS if ftd_results.get(t) is not None]
+    # An index without prices (24 Dec 2026, code review finding 7) is UNKNOWN: only a "yes" of the other one can still decide.  Before, a missing
+    # QQQ turned "no" into "na", which cancels the bots' distribution block.
+    _states = _index_states("2y", tuple(FTD_FILE_TICKERS))
+    _event = any(s["event"] for s in _states.values()) or any(ftd_results.get(t) is None for t in FTD_FILE_TICKERS)
+    _newest = max((ftd_results[t]["last_date"] for t in FTD_FILE_TICKERS if ftd_results.get(t) is not None), default=None)
+    usable = [t for t in FTD_FILE_TICKERS if ftd_results.get(t) is not None and (not _event or ftd_results[t]["last_date"] == _newest)]
+    valid = [ftd_results[t] for t in usable]
+    if len(valid) < len(FTD_FILE_TICKERS):
+        if [_ftd_file_status(r) for r in valid].count("yes") < FTD_MIN_INDEXES:
+            _index_file_report("ftd_history.txt", None, _newest, _states)
+            return False
     if not valid:
         return False
     statuses = [_ftd_file_status(r) for r in valid]
@@ -18624,8 +18900,10 @@ def _persist_ftd_history(ftd_results):
         value = "no"
     else:
         value = "na"
-    spy = ftd_results.get("SPY")
+    spy = ftd_results.get("SPY") if "SPY" in usable else None
     date_str = (spy or valid[0])["last_date"]
+    if _event:
+        _index_file_report("ftd_history.txt", value, date_str, _states)
 
     memo = _ftd_history_memo()
     if memo.get("last") == (date_str, value):
@@ -26142,6 +26420,8 @@ def compute_risk_env_checklist():
         _trig = {"SPY": spy_triggered, "QQQ": qqq_triggered, "SMH": smh_triggered, "IWM": iwm_triggered}
         _cnt = {"SPY": spy_dist_count, "QQQ": qqq_dist_count, "SMH": smh_dist_count, "IWM": iwm_dist_count}
         n_trig = sum(bool(v) for v in _trig.values())
+        if n_trig < 3 <= n_trig + sum(v is None for v in _cnt.values()):
+            raise ValueError("no prices for " + ", ".join(k for k, v in _cnt.items() if v is None))
         add("Distribution days", f"{n_trig} of 4 triggered (" + ", ".join(f"{k} {v}" for k, v in _cnt.items()) + ")",
             "fewer than 3 of 4 indexes with 5+ (dist_history = no)", n_trig < 3, backtest="+0.01R")
     except Exception as _e:
