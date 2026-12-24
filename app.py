@@ -264,7 +264,93 @@ def timed_llm(label, fn, *args, timeout=LLM_TIMEOUT_SECONDS, **kwargs):
         return f"🔴 **AI analysis error**\n\n{str(box['error'])[:300]}"
     return box.get("result")
 
+def _et_days(index):
+    """Intraday timestamps -> naive New York calendar days."""
+    idx = pd.DatetimeIndex(index)
+    if idx.tz is not None:
+        idx = idx.tz_convert("America/New_York").tz_localize(None)
+    return idx.normalize()
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _recent_us_sessions():
+    """US trading days of the last month, from SPY's hourly bars. Hourly bars are used
+    because Yahoo's DAILY feed is the one that sometimes loses a whole day."""
+    raw = yf.download("SPY", period="1mo", interval="60m", progress=False, auto_adjust=True, prepost=False)
+    if raw is None or raw.empty:
+        raise ValueError("no SPY hourly bars")   # raising = not cached
+    return sorted(set(_et_days(raw.index)))
+
+def _recent_gap_days(valid_index, last_day, sessions):
+    """Sessions before last_day that a ticker has no bar for (days before its first bar don't count)."""
+    if len(valid_index) == 0:
+        return []
+    have = set(valid_index)
+    return [d for d in sessions if valid_index[0] < d < last_day and d not in have]
+
+def _fill_missing_sessions(raw, batch_size):
+    """Rebuild daily bars Yahoo left out (24 Dec 2026).
+
+    Yahoo sometimes returns no daily bar for a PAST session (22 Dec 2026). The bar was
+    then silently dropped, so "today vs previous bar" became a 2-day move everywhere.
+    Missing past sessions are rebuilt from hourly bars. The newest bar is left alone:
+    NaN-today reports that one. On any problem the data is returned as downloaded.
+    """
+    try:
+        if (raw is None or raw.empty or raw.columns.nlevels != 2 or raw.index.tz is not None
+                or "Close" not in raw.columns.get_level_values(0)):
+            return raw
+        last_day = raw.index[-1]
+        sessions = [d for d in _recent_us_sessions() if raw.index[0] < d < last_day]
+        if not sessions:
+            return raw
+        close = raw["Close"]
+        need = {}
+        for sym in close.columns:
+            valid = close.index[close[sym].notna()]
+            if len(valid) == 0 or valid[-1] < sessions[0]:
+                continue   # no data at all / delisted
+            gaps = _recent_gap_days(valid, last_day, sessions)
+            if gaps:
+                need[sym] = gaps
+        if not need:
+            return raw
+
+        hourly = _yf_download_chunks(list(need), batch_size, period="1mo", interval="60m",
+                                     progress=False, auto_adjust=True, prepost=False)
+        if hourly is None or hourly.empty:
+            return raw
+        days = _et_days(hourly.index)
+        bars = {
+            "Open":   hourly["Open"].groupby(days).first(),
+            "High":   hourly["High"].groupby(days).max(),
+            "Low":    hourly["Low"].groupby(days).min(),
+            "Close":  hourly["Close"].groupby(days).last(),
+            "Volume": hourly["Volume"].groupby(days).sum(),
+        }
+        bars["Adj Close"] = bars["Close"]   # only used by auto_adjust=False downloads
+
+        fillable = [(sym, d) for sym, gaps in need.items() for d in gaps
+                    if sym in bars["Close"].columns and d in bars["Close"].index
+                    and pd.notna(bars["Close"].at[d, sym])]
+        if not fillable:
+            return raw
+        out = raw.reindex(raw.index.union(pd.DatetimeIndex(sorted({d for _, d in fillable}))))
+        for field, table in bars.items():
+            for sym, d in fillable:
+                if (field, sym) in out.columns:
+                    out.loc[d, (field, sym)] = float(table.at[d, sym])
+        return out
+    except Exception:
+        return raw
+
 def yf_download_batched(symbols, batch_size=25, **kwargs):
+    """Batched yf.download() (see _yf_download_chunks); daily data also gets its missing past days filled."""
+    raw = _yf_download_chunks(symbols, batch_size, **kwargs)
+    if kwargs.get("interval") == "1d":
+        raw = _fill_missing_sessions(raw, batch_size)
+    return raw
+
+def _yf_download_chunks(symbols, batch_size=25, **kwargs):
     """Drop-in replacement for yf.download() over a list of tickers.
 
     yf.download(list_of_N_tickers) with its default threads=True starts one
@@ -1947,6 +2033,18 @@ st.markdown("---")
 def download_industry_ohlc(tickers_tuple):
     return yf_download_batched(list(tickers_tuple), period="2y", interval="1d", progress=False, auto_adjust=True)
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_price_gap_report(tickers_tuple):
+    """(tickers with no bar on the newest day, tickers still missing one of the 5 sessions before it).
+    Returned, not collected through a global, so the counts survive cache hits."""
+    close = download_industry_ohlc(tickers_tuple)["Close"]
+    sessions = _recent_us_sessions()
+    last_day = close.index[-1]
+    recent = [d for d in sessions if d < last_day][-5:]
+    nan_last = [t for t in close.columns if pd.isna(close[t].iloc[-1])]
+    gaps = [t for t in close.columns if _recent_gap_days(close.index[close[t].notna()], last_day, recent)]
+    return nan_last, gaps
+
 # 4. IMPLEMENTATION OF NEW NORMALIZED RS METHOD AND EMA CLOUD
 @st.cache_data(ttl=3600)
 def get_rs_and_cloud_data_cached(tickers_tuple, benchmark_ticker, length, _benchmark_df):
@@ -3489,10 +3587,32 @@ for idx, (industry_name, tickers) in enumerate(industry_items):
 status_text.empty()
 progress_bar.empty()
 
+# Rebuild both counts from the data itself: get_rs_and_cloud_data_cached only fills
+# _latest_nan_tickers when it really runs, so on a cache hit the count fell to 0.
+_recent_gap_tickers = set()
+for _grp_tickers in INDUSTRIES.values():
+    try:
+        _grp_nan, _grp_gap = get_price_gap_report(tuple(_grp_tickers))
+        _latest_nan_tickers.update(_grp_nan)
+        _recent_gap_tickers.update(_grp_gap)
+    except Exception:
+        continue
+try:
+    _gap_last_day = max(d.index[-1] for d in ticker_dfs_shared.values() if len(d))
+    _gap_sessions = [d for d in _recent_us_sessions() if d < _gap_last_day][-5:]
+    _recent_gap_tickers.update(
+        t for t, d in ticker_dfs_shared.items()
+        if _recent_gap_days(d.index[d["Close"].notna()], _gap_last_day, _gap_sessions)
+    )
+except Exception:
+    pass
+
 with st.sidebar.expander(f"⚠️ NaN-today report ({len(_latest_nan_tickers)} tickers)", expanded=False):
     st.write("benchmark_last_is_nan:", _benchmark_nan_seen)
     st.write(f"Tickers missing today's data: {len(_latest_nan_tickers)}")
     st.write(sorted(_latest_nan_tickers))
+    st.write(f"Tickers missing one of the 5 sessions before today: {len(_recent_gap_tickers)}")
+    st.write(sorted(_recent_gap_tickers))
 
 global_setup_tickers = set()
 global_setup_ticker_groups = {}  # ticker -> list of group RS ranks it appears in
@@ -5091,6 +5211,10 @@ if all_data:
         f'<span style="color: #888888; font-size: 16px; margin-left: 14px;">⚠️ NaN-today: '
         f'<span style="color: #FF4B4B; font-weight: bold;">{len(_latest_nan_tickers)}</span>'
         f' / <span style="color: #FF4B4B; font-weight: bold;">{len(_latest_nan_tickers & set(KNOWN_STOCKS))}</span></span>'
+        f'<br>'
+        f'<span style="color: #888888; font-size: 16px; margin-left: 14px;">⚠️ Missing past day (last 5): '
+        f'<span style="color: #FF4B4B; font-weight: bold;">{len(_recent_gap_tickers)}</span>'
+        f' / <span style="color: #FF4B4B; font-weight: bold;">{len(_recent_gap_tickers & set(KNOWN_STOCKS))}</span></span>'
         f'</div>',
         unsafe_allow_html=True
     )
@@ -7930,7 +8054,8 @@ def notify_github_push_failure(label, detail=""):
 def build_setup_summary_text(global_setup_tickers, global_setup_ticker_groups,
                                industry_rank_map, all_data,
                                cloud21ema_all, cloudwick_all, ma50bounce_all,
-                               ticker_dfs_shared, leader_list=None, tml_list=None, nan_ticker_count=0):
+                               ticker_dfs_shared, leader_list=None, tml_list=None, nan_ticker_count=0,
+                               gap_ticker_count=0):
     if not global_setup_tickers:
         return None
 
@@ -8011,6 +8136,7 @@ def build_setup_summary_text(global_setup_tickers, global_setup_ticker_groups,
     # NEW: last line — NaN-today ticker count
     lines.append("")
     lines.append(f"⚠️ NaN-today: {nan_ticker_count}")
+    lines.append(f"⚠️ Missing past day (last 5): {gap_ticker_count}")
 
     return "\n".join(lines)
 
@@ -8027,6 +8153,7 @@ if in_send_window and st.session_state.get("telegram_setup_summary_sig") != setu
         leader_list=leader_list,
         tml_list=tml_list,
         nan_ticker_count=len(_latest_nan_tickers),   # NEW
+        gap_ticker_count=len(_recent_gap_tickers),
     )
     tg_token = st.secrets.get("TELEGRAM_BOT_TOKEN")
     tg_chat  = st.secrets.get("TELEGRAM_CHAT_ID")
