@@ -28,6 +28,7 @@ Env vars required (set as GitHub Actions secrets):
   TELEGRAM_CHAT_ID
 """
 
+import html
 import os
 import time
 import traceback
@@ -586,6 +587,154 @@ def capture_and_send_section(page, sidebar_right, keyword):
     send_photo(img_bytes, keyword)
 
 
+# ── One-page summary: every strategy's ticker badges ─────────────────────────
+# Extra photo on top of the per-section ones. It copies the badges already
+# rendered in the app (same colours / glow / strikethrough), from the PPP
+# section down to the last one, onto a separate blank page: one row per
+# strategy, in page order. New sections that use the app's .ticker-badge
+# style are picked up automatically. Badges inside tables (industry RS,
+# accumulation, leveraged ETF) are left out.
+BADGE_PAGE_CAPTION = "All strategies on one page"
+BADGE_PAGE_START   = "PPP = Opportunity"
+# Sections left off the page. "Long Upper Wick Cluster" is the title right
+# above the pie chart, whose sector-ETF badges have no title of their own.
+BADGE_PAGE_SKIP = [
+    "Long Upper Wick Cluster",
+    "Reddit",
+    "Most Mentioned Tickers",
+    "Secular Bull Bear",
+]
+BADGE_PAGE_WIDTHS     = range(1100, 2001, 150)  # widen until the page is not too tall to read
+BADGE_PAGE_MAX_ASPECT = 1.4                     # height / width
+
+# Walks titles and badges in page order; each badge belongs to the last title
+# above it. Returns null in frames that don't hold the app itself.
+COLLECT_BADGES_JS = r"""
+([startText, skip]) => {
+  const root = document.querySelector('[data-testid="stMain"]') || document.body;
+  const H = 'h1,h2,h3,h4,h5,h6';
+  const clean = el => {
+    const c = el.cloneNode(true);
+    const br = c.querySelector('br');
+    if (br) { while (br.nextSibling) br.nextSibling.remove(); }
+    // drop the long grey notes, keep short ones such as "(Youtube Live)"
+    c.querySelectorAll('[style*="font-size"]').forEach(s => {
+      const px = parseFloat(s.style.fontSize);
+      if (s.style.fontSize.endsWith('px') && px <= 13 && s.textContent.trim().length > 20) s.remove();
+    });
+    return c.textContent.replace(/\s+/g, ' ').trim().replace(/:$/, '');
+  };
+  const sections = [];
+  let started = false, parent = '', lastTitle = null;
+  const nodes = root.querySelectorAll(
+    H + ',strong,b,[style*="font-weight"],.ticker-badge,div[style*="inline-flex"]');
+  for (const el of nodes) {
+    const current = sections[sections.length - 1];
+    // Quant Sentiment draws its badges as inline-flex divs without the .ticker-badge class
+    const isBadge = el.classList.contains('ticker-badge') ||
+      (current && current.title.includes('Quant Sentiment') && el.style.display === 'inline-flex');
+    if (isBadge) {
+      if (started && !el.closest('table')) current.badges.push(el.outerHTML);
+      continue;
+    }
+    if (el.closest('table,.ticker-badge') || el.parentElement.closest(H)) continue;
+    if (lastTitle && lastTitle.contains(el)) continue;
+    const isH = el.matches(H), isBold = el.matches('strong,b');
+    if (isBold && el.querySelector('a')) continue;          // linked video / article title
+    if (!isH && !isBold) {
+      const cs = getComputedStyle(el);
+      if (parseInt(cs.fontWeight) < 600 || parseFloat(cs.fontSize) < 14) continue;
+    }
+    const text = clean(el);
+    if (!text) continue;
+    if (!started) {
+      if (!text.includes(startText)) continue;
+      started = true;
+    }
+    lastTitle = el;
+    if (isH) parent = '';
+    else if (!isBold) parent = text;
+    sections.push({title: isBold && parent ? parent + ' › ' + text : text, badges: []});
+  }
+  if (!started) return null;
+  const kept = sections.filter(s => !skip.some(k => s.title.includes(k)));
+  return {
+    css: [...document.querySelectorAll('style')].map(s => s.textContent)
+          .filter(t => t.includes('.ticker-badge')).join('\n'),
+    sections: kept.filter(s => s.badges.length),
+    empty: kept.filter(s => !s.badges.length && s.title.includes('(0)'))
+               .map(s => s.title.replace(/\s*\(0\)/, '')),
+  };
+}
+"""
+
+
+def collect_strategy_badges(page):
+    """Return {css, sections, empty} from whichever frame holds the app, or None."""
+    for frame in page.frames:
+        try:
+            data = frame.evaluate(COLLECT_BADGES_JS, [BADGE_PAGE_START, BADGE_PAGE_SKIP])
+        except Exception:
+            continue
+        if data and data["sections"]:
+            return data
+    return None
+
+
+def build_badge_page_html(data):
+    rows = "".join(
+        f'<div class="t">{html.escape(s["title"])}</div><div class="b">{"".join(s["badges"])}</div>'
+        for s in data["sections"]
+    )
+    empty = ""
+    if data["empty"]:
+        empty = f'<p class="e">No tickers today: {html.escape(" · ".join(data["empty"]))}</p>'
+    return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+{data["css"]}
+body {{ margin:0; padding:14px 16px; background:#0e1117; color:#fafafa;
+       font-family:"Source Sans Pro","Source Sans 3",Arial,"Noto Color Emoji",sans-serif; }}
+h1 {{ font-size:20px; margin:0 0 8px; }}
+.g {{ display:grid; grid-template-columns:230px 1fr; }}
+.t, .b {{ border-top:1px solid #30363d; padding:6px 0; }}
+.t {{ font-size:14px; font-weight:600; line-height:1.25; padding-right:12px; overflow-wrap:anywhere; }}
+.b {{ display:flex; flex-wrap:wrap; gap:5px 6px; align-content:flex-start; }}
+.b > div {{ margin:0 !important; font-size:13px !important; }}
+.e {{ border-top:1px solid #30363d; margin:0; padding-top:8px; font-size:13px; color:#9aa0a6; }}
+</style></head><body>
+<h1>{BADGE_PAGE_CAPTION} — {date.today().strftime('%d %b %Y')}</h1>
+<div class="g">{rows}</div>{empty}
+</body></html>"""
+
+
+def capture_and_send_badge_page(browser, page):
+    """Send the one-page summary. Never raises; returns True if it was captured."""
+    badge_page = None
+    try:
+        data = collect_strategy_badges(page)
+        if data is None:
+            print("One-page summary: no strategy badges found -- skipping.")
+            return False
+        badge_page = browser.new_page(viewport={"width": BADGE_PAGE_WIDTHS[0], "height": 800},
+                                      device_scale_factor=2)
+        badge_page.set_content(build_badge_page_html(data))
+        for width in BADGE_PAGE_WIDTHS:
+            badge_page.set_viewport_size({"width": width, "height": 800})
+            height = badge_page.evaluate("document.body.offsetHeight")
+            if height <= width * BADGE_PAGE_MAX_ASPECT:
+                break
+        send_photo(badge_page.locator("body").screenshot(), BADGE_PAGE_CAPTION)
+        return True
+    except Exception as e:
+        print(f"One-page summary failed: {e} -- skipping.")
+        return False
+    finally:
+        if badge_page is not None:
+            try:
+                badge_page.close()
+            except Exception:
+                pass
+
+
 def capture_and_send_external_top(browser, url, caption, settle_seconds=SCROLL_SETTLE_SECONDS,
                                     use_stealth=False, wait_text=None, max_attempts=2):
     try:
@@ -1037,6 +1186,10 @@ def run():
             if len(ALL_SCREENSHOT_BYTES) > n_before:
                 captured_ok.add(keyword)
 
+        # 2b. Extra photo: all strategies' ticker badges on one page. Takes a
+        #     few seconds, so it is sent even if the cutoff was just reached.
+        badge_page_ok = capture_and_send_badge_page(browser, page)
+
         # 3. After all Streamlit sections are done, walk through each extra
         #    external site IN ORDER, screenshotting its landing view and
         #    sending it as its own photo.
@@ -1051,6 +1204,8 @@ def run():
 
         failed = [k for k in SECTION_KEYWORDS if k not in captured_ok] + \
                  [e[1] for e in EXTRA_SCREENSHOTS if e[1] not in captured_ok]
+        if not badge_page_ok:
+            failed.append(BADGE_PAGE_CAPTION)
 
         if not deadline.expired():
             capture_and_send_tradingview(browser)

@@ -684,7 +684,7 @@ INDUSTRIES = {
     'TELCOM SVC-WIRLES': ['IYZ', 'TMUS', 'VZ', 'T', 'TIGO', 'TDS'],
     'ELEC-SEMICON FBLSS': ['SMH', 'SIMO', 'ARM', 'NVDA', 'AVGO', 'AMD', 'QCOM', 'ADI', 'MRVL', 'NXPI', 'MPWR', 'MCHP', 'ON', 'SWKS', 'ALAB', 'CRDO', 'MTSI', 'LSCC', 'CRUS', 'PI', 'RMBS', 'SITM', 'ALGM', 'SLAB', 'POWI', 'IPGP', 'SMTC', 'DIOD', 'SYNA', 'AMBA', 'WOLF', 'CBRS'],
     'ELEC-SEMICON FNDRY': ['SOXX', 'TSM', 'TXN', 'INTC', 'GFS', 'AMKR', 'TSEM', 'FORM', 'STM', 'UMC'],
-    'ROBOTIC': ['BOTZ', 'AMBA', 'ARBE', 'MBLY', 'NOVT', 'JOBY', 'CGNX', 'ZBRA', 'CRNC', 'RR', 'PRCT', 'PTC', 'NDSN', 'HSAI', 'EMR', 'SERV', 'TER', 'IPGP', 'TRMB', 'SYM', 'OUST'],
+    'ROBOTIC': ['BOTZ', 'AMBA', 'ARBE', 'MBLY', 'NOVT', 'JOBY', 'CGNX', 'ZBRA', 'CRNC', 'RR', 'PRCT', 'PTC', 'NDSN', 'HSAI', 'EMR', 'SERV', 'TER', 'IPGP', 'TRMB', 'SYM', 'OUST', 'AGLT'],
     'RARE EARTH': ['REMX', 'USAR', 'METC', 'TMC', 'MP', 'MOS', 'CRML', 'NB', 'PPTA', 'UAMY'],
     'QUANTUM': ['WQTM', 'QNT', 'QMCO', 'IONQ', 'QUBT', 'QBTS', 'RGTI', 'BTQ', 'ARQQ', 'INFQ', 'XNDU'],
     'FUEL CELL': ['FCEL', 'BLDP', 'HYDR', 'BE', 'PLUG'],
@@ -27945,6 +27945,122 @@ except Exception as _ti_e:
     st.warning(f"Titanic-style warning unavailable right now: {_ti_e}")
 
 # ==============================================================================
+# CORRECTION TRACKER — 7 warning signals seen before past 10 % falls (added 28 Dec 2026)
+# Self-contained: one small Yahoo download of its own (cached 1 h), own names (_corr*), touches nothing else.
+# Study: S&P 500 closes, Jul 2007 - Dec 2026, days within 5 % of the high; "chance" = a close 10 % or more below
+# the high within the next 60 sessions (17 % on an average day). Score 4+ was lit before all 8 corrections, but
+# only 12 of its 42 separate alarms were right and the S&P rose 2.0 % on average in the next 40 sessions:
+# a tracker for deciding about a hedge (e.g. a seagull), NOT an automatic hedge signal.
+# ==============================================================================
+_CORR_SYMS = ("^GSPC", "^VIX", "^VIX3M", "HYG", "IEF", "XLY", "XLP", "SMH", "SPY", "RSP")
+_CORR_WATCH, _CORR_HEDGE = 3, 4          # score: from 3 = watch, from 4 = consider a hedge
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _corr_download():
+    """-> (closes, S&P 500 volume), 2 years, on the S&P 500's trading days. Raises (= not cached) without the S&P 500."""
+    raw = yf_download_batched(list(_CORR_SYMS), period="2y", interval="1d", progress=False, auto_adjust=True)
+    close, volume = _tsf_naive(raw["Close"]).astype(float), _tsf_naive(raw["Volume"]).astype(float)
+    days = close.index[close["^GSPC"].notna()]
+    if len(days) < 260:
+        raise ValueError(f"only {len(days)} days of S&P 500 prices")
+    return close.reindex(days), volume["^GSPC"].reindex(days)
+
+
+def _corr_signals(close, volume):
+    """-> list of (name, trigger text, chance text, today's value text, daily Series 1 / 0 / NaN = no data, scored?)."""
+    def flag(cond, *need):
+        ok = pd.concat(need, axis=1).notna().all(axis=1)
+        return cond.astype(float).where(ok).reindex(close.index)
+
+    def ratio(a, b):
+        r = (close[a] / close[b]).dropna() if a in close and b in close else pd.Series(dtype=float)
+        return r, r.rolling(50).mean()
+
+    def vs(x, ma):
+        d = (x / ma - 1).reindex(close.index).iloc[-1] if len(x) else np.nan
+        return "no data" if pd.isna(d) else f"{d * 100:+.1f}% vs its 50 SMA"
+
+    def num(x, fmt):
+        return "no data" if x is None or pd.isna(x) else fmt.format(x)
+
+    spx = close["^GSPC"]
+    spx50 = spx.rolling(50).mean()
+    dist = ((spx.pct_change(fill_method=None) <= -0.002) & (volume > volume.shift(1))).astype(float).rolling(25).sum()
+    empty = pd.Series(dtype=float)
+    vix = close["^VIX"].dropna() if "^VIX" in close else empty
+    vix50 = vix.rolling(50).mean()
+    vix3 = close["^VIX3M"] if "^VIX3M" in close else empty
+    term = (vix / vix3).dropna()
+    credit, credit50 = ratio("HYG", "IEF")
+    cons, cons50 = ratio("XLY", "XLP")
+    semi, semi50 = ratio("SMH", "SPY")
+    wide, _ = ratio("RSP", "SPY")
+    wide60 = wide.pct_change(60, fill_method=None)
+
+    def last(x):
+        x = x.reindex(close.index)
+        return x.iloc[-1] if len(x) else np.nan
+
+    return [
+        ("S&P 500 below its 50 SMA", "close &lt; 50 SMA", "22%", vs(spx, spx50), flag(spx < spx50, spx, spx50), True),
+        ("Distribution days", "6 or more in 25 sessions", "20%", num(last(dist), "{:.0f} in 25"), flag(dist >= 6, dist), True),
+        ("VIX jump", "VIX &gt; 1.2 × its 50-day average", "21%", num(last(vix / vix50), "{:.2f} ×"),
+         flag(vix > 1.2 * vix50, vix, vix50), True),
+        ("VIX above VIX3M", "ratio &gt; 1", "25%", num(last(term), "{:.2f}"), flag(term > 1, term), True),
+        ("Credit: HYG / IEF", "below its 50 SMA", "19%", vs(credit, credit50), flag(credit < credit50, credit, credit50), True),
+        ("Consumers: XLY / XLP", "below its 50 SMA", "16%", vs(cons, cons50), flag(cons < cons50, cons, cons50), True),
+        ("Chips: SMH / SPY", "below its 50 SMA", "24%", vs(semi, semi50), flag(semi < semi50, semi, semi50), True),
+        ("Narrow market: RSP / SPY", "down 2% or more in 60 sessions", "30%",
+         "no data" if pd.isna(last(wide60)) else f"{last(wide60) * 100:+.1f}% in 60 sessions", flag(wide60 <= -0.02, wide60), False),
+    ]
+
+
+try:
+    _corr_c, _corr_v = timed("correction_tracker_download", _corr_download)
+    _corr_rows = _corr_signals(_corr_c, _corr_v)
+    _corr_all = pd.concat([r[4] for r in _corr_rows if r[5]], axis=1)
+    _corr_hist = _corr_all.sum(axis=1).where(_corr_all.notna().any(axis=1)).dropna().iloc[-252:]
+    _corr_score = int(_corr_hist.iloc[-1])
+    _corr_nodata = int(_corr_all.iloc[-1].isna().sum())
+    _corr_spx = _corr_c["^GSPC"]
+    _corr_dd = (_corr_spx.iloc[-1] / _corr_spx.max() - 1) * 100
+    _corr_clr = lambda v: "#FF6B6B" if v >= _CORR_HEDGE else ("#FFD54F" if v >= _CORR_WATCH else "#00e676")
+    _corr_word = ("CONSIDER A HEDGE" if _corr_score >= _CORR_HEDGE else "WATCH" if _corr_score >= _CORR_WATCH else "CALM")
+    st.markdown("---")
+    st.markdown(f"#### 🪂 Correction Tracker <span style='color:{_corr_clr(_corr_score)};'>({_corr_score} of 7 · {_corr_word})</span> "
+                f"<span style='color:#888;font-size:12px;'>daily bar of {_corr_spx.index[-1].strftime('%d %b %Y')} · S&P 500 "
+                f"{abs(_corr_dd):.1f}% below its 2-year high"
+                f"{f' · {_corr_nodata} signal(s) without data, counted as off' if _corr_nodata else ''}</span>", unsafe_allow_html=True)
+    _corr_td = "padding:5px 10px;border-bottom:1px solid #333;font-size:13px;"
+    _corr_html = ("<table style='width:100%;border-collapse:collapse;'><thead><tr style='background:#1e1e1e;color:#ccc;'>"
+                  + "".join(f"<th style='{_corr_td}text-align:left;'>{h}</th>" for h in
+                            ("Signal", "Today", "Lit when", "Lit", "Chance of a 10% fall when lit"))
+                  + "</tr></thead><tbody>")
+    for _corr_n, _corr_trig, _corr_ch, _corr_today, _corr_s, _corr_in in _corr_rows:
+        _corr_l = _corr_s.iloc[-1]
+        _corr_m = "—" if pd.isna(_corr_l) else ("🔴 yes" if _corr_l else "🟢 no")
+        _corr_html += (f"<tr style='{'' if _corr_in else 'color:#888;'}'><td style='{_corr_td}'>{_corr_n.replace('&', '&amp;')}"
+                       f"{'' if _corr_in else ' (extra, not in the score)'}</td><td style='{_corr_td}'>{_corr_today}</td>"
+                       f"<td style='{_corr_td}'>{_corr_trig}</td><td style='{_corr_td}white-space:nowrap;'>{_corr_m}</td>"
+                       f"<td style='{_corr_td}'>{_corr_ch}</td></tr>")
+    st.markdown(_corr_html + "</tbody></table>", unsafe_allow_html=True)
+    _corr_fig = go.Figure(go.Bar(x=_corr_hist.index, y=_corr_hist, marker_color=[_corr_clr(v) for v in _corr_hist],
+                                 marker_line_width=0, hovertemplate="%{x|%d %b %Y}: %{y:.0f} of 7<extra></extra>"))
+    _corr_fig.add_hline(y=_CORR_HEDGE - 0.5, line=dict(color="#FF6B6B", width=1, dash="dash"))
+    _corr_fig = _tsf_layout(_corr_fig, 230, "Score, past year (red = 4 or more)")
+    _corr_fig.update_yaxes(range=[0, 7], dtick=1)
+    _corr_fig.update_layout(bargap=0)
+    st.plotly_chart(_corr_fig, width="stretch", key="corr_fig_score")
+    st.caption("A tracker, not a hedge signal. Since 2007 a score of 4+ was lit before all 8 falls of 10% or more, with the S&P 500 "
+               "already 1.3-7.8% off its high, but only 12 of its 42 separate alarms were right, and the S&P 500 rose 2.0% on "
+               "average over the next 40 sessions. Chance = a close 10% or more below the high within 60 sessions, for days within "
+               "5% of the high (2008-2026; 16% on an average day). A seagull (buy a put, sell a lower put, sell a call) gives up the rebound "
+               "above the call and stops protecting below the lower put. During market hours today's bar is not final.")
+except Exception as _corr_e:
+    st.warning(f"Correction Tracker unavailable right now: {type(_corr_e).__name__}: {str(_corr_e)[:150]}")
+
+# ==============================================================================
 # SPY RSI(2) — last 60 trading days, boundary at 50
 # Self-contained: own cached SPY download, own names (_spyrsi*), touches nothing else.
 # RSI = Wilder's RSI on daily closes, same formula as TradingView ta.rsi(close, 2).
@@ -27970,7 +28086,7 @@ try:
     _spyrsi_pct = float((_spyrsi < 50).mean() * 100)
     _spyrsi_c = "#00e676" if _spyrsi_pct > 50 else "#FF6B6B"
     st.markdown("---")
-    st.markdown("<div style='font-size:14px;font-weight:bold;margin:12px 0 4px;'>SPY RSI(2) "
+    st.markdown("<div style='font-size:1.5rem;font-weight:600;margin:12px 0 4px;'>SPY RSI(2) "
                 f"<span style='color:{_spyrsi_c};'>({_spyrsi_pct:.0f}% below 50)</span> "
                 "<span style='color:#888;font-size:12px;font-weight:normal;'>last 60 trading days · "
                 f"latest {_spyrsi.iloc[-1]:.1f}</span></div>", unsafe_allow_html=True)
@@ -28251,7 +28367,7 @@ try:
     _samr_day, _samr_set, _samr_ex, _samr_st, _samr_n, _samr_spy = _samr_scan(_samr_dfs, _samr_key)
     _samr_ok = _samr_spy < 50
     st.markdown("---")
-    st.markdown("<div style='font-size:14px;font-weight:bold;margin:12px 0 4px;'>SetupAlpha MR (RSI2 + Bollinger limit) "
+    st.markdown("<div style='font-size:1.5rem;font-weight:600;margin:12px 0 4px;'>SetupAlpha MR (RSI2 + Bollinger limit) "
                 "<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
                 f"{_samr_day.strftime('%d %b %Y')} · 10 slots × 10 % · during market hours this bar is not final</span></div>",
                 unsafe_allow_html=True)
@@ -28577,10 +28693,11 @@ try:
                       if _dip_chop["on"] else
                       "<span style='color:#888;'>SPY is not in a box: breakout strategies are fine, this list is optional</span>"))
     st.markdown("---")
-    st.markdown("<div style='font-size:14px;font-weight:bold;margin:12px 0 4px;'>Choppy market: RSI(2) dip buys "
+    st.markdown("<div style='font-size:1.5rem;font-weight:600;margin:12px 0 4px;'>Choppy market: RSI(2) dip buys "
                 "<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
                 f"{pd.Timestamp(_dip_last).strftime('%d %b %Y')} · close &gt; $20, $vol ≥ $20M, close &gt; 200 SMA, "
-                f"RSI(2) &lt; 10; sell on a close &gt; 5 SMA</span><br>{_dip_chop_txt}</div>", unsafe_allow_html=True)
+                f"RSI(2) &lt; 10; sell on a close &gt; 5 SMA</span></div>"
+                f"<div style='font-size:14px;margin:0 0 4px;'>{_dip_chop_txt}</div>", unsafe_allow_html=True)
     render_section_header_with_copy(
         lambda: st.markdown(f"**Buy at tomorrow's open ({len(_dip_buys)})**"), [x[0] for x in _dip_buys])
     if _dip_buys:
@@ -29819,3 +29936,67 @@ try:
     timed("ivx_extreme_iv_screener", _ivx_render)
 except Exception as _ivx_e:
     st.caption(f"Extreme-IV screener unavailable right now: {type(_ivx_e).__name__}: {str(_ivx_e)[:150]}")
+
+# ==============================================================================
+# GROUP CANDLE CHART — one industry group drawn as a single stock (added 28 Dec 2026)
+# No download of its own: download_industry_ohlc() with the industry table's own key = cache hit.
+# Equal weight: each member's open / high / low / close as a ratio of its previous close, averaged over the
+# members with a bar that day, then chained into an index that starts at 100.
+# ==============================================================================
+GROUP_CHART_NAME = "COMPTR-DATA STRGE"      # any INDUSTRIES name
+GROUP_CHART_SKIP = ("DRAM", "EWY")          # funds in the group (EWY = all of South Korea): left out of the average
+GROUP_CHART_DAYS = 252
+
+
+def _grpc_composite(raw, members):
+    """-> (OHLC DataFrame, number of members per day). Highs and lows of different stocks are not at the same minute,
+    so the wicks are slightly longer than those of a real basket."""
+    f = {k: _tsf_naive(raw[k])[members].astype(float) for k in ("Open", "High", "Low", "Close")}
+    prev = f["Close"].ffill().shift(1)
+    ok = prev.notna() & f["Open"].notna() & f["High"].notna() & f["Low"].notna() & f["Close"].notna()
+    n = ok.sum(axis=1)
+    rel = pd.DataFrame({k: (v / prev).where(ok).mean(axis=1) for k, v in f.items()})[n > 0]
+    close = 100 * rel["Close"].cumprod()
+    base = close.shift(1).fillna(100.0)
+    out = rel.mul(base, axis=0)
+    out["Close"] = close
+    return out, n[n > 0]
+
+
+try:
+    _grpc_all = list(INDUSTRIES[GROUP_CHART_NAME])
+    _grpc_raw = download_industry_ohlc(tuple(_grpc_all))
+    _grpc_m = [t for t in dict.fromkeys(_grpc_all) if t not in GROUP_CHART_SKIP and t in _grpc_raw["Close"].columns
+               and _grpc_raw["Close"][t].notna().any()]
+    _grpc, _grpc_n = _grpc_composite(_grpc_raw, _grpc_m)
+    if len(_grpc) < 60:
+        raise ValueError(f"only {len(_grpc)} days of prices")
+    _grpc_cl = _grpc["Close"]
+    _grpc_lines = (("21 EMA", _grpc_cl.ewm(span=21, adjust=False).mean(), "#e3b341"),
+                   ("50 SMA", _grpc_cl.rolling(50).mean(), "#58a6ff"), ("200 SMA", _grpc_cl.rolling(200).mean(), "#bc8cff"))
+    _grpc_v = _grpc.iloc[-GROUP_CHART_DAYS:]
+    _grpc_chg = (_grpc_cl.iloc[-1] / _grpc_cl.iloc[-2] - 1) * 100
+    _grpc_hi = (_grpc_cl.iloc[-1] / _grpc_v["High"].max() - 1) * 100
+    st.markdown("---")
+    st.markdown(f"#### 🕯️ {GROUP_CHART_NAME} as one chart <span style='color:{'#00e676' if _grpc_chg >= 0 else '#FF6B6B'};'>"
+                f"({_grpc_chg:+.1f}%)</span> <span style='color:#888;font-size:12px;'>equal weight of {', '.join(_grpc_m)} · "
+                f"{_grpc.index[-1].strftime('%d %b %Y')} · {abs(_grpc_hi):.1f}% below the 1-year high</span>", unsafe_allow_html=True)
+    _grpc_fig = go.Figure(go.Candlestick(
+        x=_grpc_v.index, open=_grpc_v["Open"], high=_grpc_v["High"], low=_grpc_v["Low"], close=_grpc_v["Close"], name="Group",
+        increasing=dict(line=dict(color="#26a641", width=1), fillcolor="#26a641"),
+        decreasing=dict(line=dict(color="#f85149", width=1), fillcolor="#f85149"), showlegend=False))
+    for _grpc_l, _grpc_s, _grpc_col in _grpc_lines:
+        _grpc_fig.add_trace(go.Scatter(x=_grpc_v.index, y=_grpc_s.reindex(_grpc_v.index), name=_grpc_l, mode="lines",
+                                       line=dict(color=_grpc_col, width=1.3)))
+    _grpc_fig = _tsf_layout(_grpc_fig, 480, f"{GROUP_CHART_NAME}, daily, past year")
+    _grpc_gaps = pd.bdate_range(_grpc_v.index[0], _grpc_v.index[-1]).difference(_grpc_v.index)     # holidays
+    _grpc_fig.update_xaxes(rangeslider_visible=False, rangebreaks=[dict(bounds=["sat", "mon"]), dict(values=list(_grpc_gaps))])
+    st.plotly_chart(_grpc_fig, width="stretch", key="grpc_fig")
+    _grpc_first = {t: _tsf_naive(_grpc_raw["Close"])[t].first_valid_index() for t in _grpc_m}
+    _grpc_late = [f"{t} {d.strftime('%d %b %Y')}" for t, d in _grpc_first.items() if d > _grpc.index[0] + pd.Timedelta(days=10)]
+    st.caption(f"Index, start of the 2-year data = 100. {int(_grpc_n.iloc[-1])} of {len(_grpc_m)} members have a bar on the last day."
+               + (f" Joined later, when their prices start: {', '.join(_grpc_late)}." if _grpc_late else "")
+               + f" Left out: {', '.join(t for t in _grpc_all if t not in _grpc_m)}. Highs and lows of the members are averaged, so the "
+                 "wicks are slightly longer than those of a real basket.")
+except Exception as _grpc_e:
+    st.warning(f"Group chart unavailable right now: {type(_grpc_e).__name__}: {str(_grpc_e)[:150]}")
