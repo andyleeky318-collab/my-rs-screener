@@ -1636,16 +1636,236 @@ def single_pct_bar_html(title, count, total, bar_color="#EF9F27"):
     )
 
 # ============================================================
+# BACKUP PRICES (28 Dec 2026): Alpaca, only when Yahoo misses hundreds of tickers
+# ============================================================
+# Normal days: the missing tickers are counted, nothing else happens and Yahoo's prices are used as downloaded.
+# When at least BACKUP_MIN_MISSING industry tickers (or BACKUP_MIN_MISSING_KNOWN of KNOWN_STOCKS) have no price for the
+# newest session, only those tickers are asked from Alpaca (split- and dividend-adjusted, all exchanges, 16 minutes old):
+#   - no Yahoo history at all -> the whole 2 years come from Alpaca
+#   - only the newest day(s) missing -> those days are added, scaled to Yahoo's price level so there is no jump
+# Needs ALPACA_API_KEY_ID and ALPACA_API_SECRET_KEY in the Streamlit secrets; without them the app works as before.
+# The answer (also a failed one) is kept 1 hour like Yahoo's prices, so every table of a run uses the same prices.
+BACKUP_MIN_MISSING = 200          # of the ~1,565 INDUSTRIES tickers
+BACKUP_MIN_MISSING_KNOWN = 65     # the same share of the ~520 KNOWN_STOCKS
+BACKUP_MAX_SECONDS = 90           # give up asking after this long; what has arrived is used
+_BACKUP_FIELDS = ["Open", "High", "Low", "Close", "Volume"]
+_BACKUP_BARS = {}                 # this run: ticker -> Alpaca bars, only for tickers Yahoo missed
+_BACKUP_INFO = []                 # this run: one text per download that needed the backup
+
+
+def _backup_keys():
+    try:
+        return st.secrets.get("ALPACA_API_KEY_ID"), st.secrets.get("ALPACA_API_SECRET_KEY")
+    except Exception:             # no secrets file at all
+        return None, None
+
+
+def _backup_request(params, keys, timeout=20):
+    """All pages of one Alpaca daily-bars request -> {symbol: [bar, ...]}. Raises when any page fails."""
+    out, params = {}, dict(params, timeframe="1Day", adjustment="all", feed="sip", limit=10000)
+    while True:
+        for attempt in (1, 2):
+            r = requests.get("https://data.alpaca.markets/v2/stocks/bars", params=params, timeout=timeout,
+                             headers={"APCA-API-KEY-ID": keys[0], "APCA-API-SECRET-KEY": keys[1]})
+            if r.status_code != 429 and r.status_code < 500:
+                break
+            if attempt == 1:
+                time.sleep(3)
+        if r.status_code != 200:
+            raise ValueError(f"HTTP {r.status_code}")
+        j = r.json()
+        for sym, bars in (j.get("bars") or {}).items():
+            if bars:                           # a delisted ticker can come back empty
+                out.setdefault(sym, []).extend(bars)
+        if not j.get("next_page_token"):
+            return out
+        params["page_token"] = j["next_page_token"]
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _backup_fetch(full, tail, tail_start):
+    """-> ({ticker: daily bars}, error text or None). full: tickers that need 2 years; tail: tickers that need the days from tail_start."""
+    from concurrent.futures import ThreadPoolExecutor
+    keys, t0 = _backup_keys(), time.monotonic()
+    now = datetime.datetime.now(datetime.timezone.utc)
+    end = (now - datetime.timedelta(minutes=16)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    two_years = (now - datetime.timedelta(days=731)).date().isoformat()
+    jobs = []
+    for syms, start, size in ((tail, tail_start, 200), (full, two_years, 20)):
+        # Yahoo BRK-B = Alpaca BRK.B; indexes, futures and foreign listings do not exist there
+        names = [s for s in syms if re.fullmatch(r"[A-Z]{1,5}(-[A-Z]{1,2})?", s)]
+        jobs += [(names[i:i + size], start) for i in range(0, len(names), size)]
+
+    def one(job):
+        names, start = job
+        if time.monotonic() - t0 > BACKUP_MAX_SECONDS:
+            return {}, "out of time"
+        try:
+            return _backup_request({"symbols": ",".join(n.replace("-", ".") for n in names), "start": start, "end": end}, keys), None
+        except Exception as e:
+            return {}, str(e) if isinstance(e, ValueError) and str(e).startswith("HTTP") else type(e).__name__
+
+    out, errors = {}, {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for bars_by_symbol, err in pool.map(one, jobs):
+            if err:
+                errors[err] = errors.get(err, 0) + 1
+            for sym, bars in bars_by_symbol.items():
+                df = pd.DataFrame(bars).rename(columns={"o": "Open", "h": "High", "l": "Low", "c": "Close", "v": "Volume"})
+                df.index = pd.DatetimeIndex([b["t"][:10] for b in bars], name="Date").as_unit("ns")
+                df = df[_BACKUP_FIELDS].astype(float)
+                df = df[(df["Close"] > 0) & (df["High"] >= df["Low"])]
+                if len(df):
+                    out[sym.replace(".", "-")] = df[~df.index.duplicated(keep="last")].sort_index()
+    return out, ", ".join(f"{e} ({n} of {len(jobs)} requests)" for e, n in errors.items()) or None
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _backup_key_check():
+    """One small request a day, so that a wrong key is seen before the backup is needed. Raises (= not cached) on a problem."""
+    start = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=10)).date().isoformat()
+    end = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=16)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if not _backup_request({"symbols": "AAPL", "start": start, "end": end}, _backup_keys(), timeout=5).get("AAPL"):
+        raise ValueError("no bars")
+    return "ready"
+
+
+def _backup_target_day(newest):
+    """The session every ticker should have a price for. newest = the newest day in Yahoo's data (None = no data).
+    Today counts after 16:20 New York time, or from 10:00 when Yahoo itself already has a bar for today."""
+    now = datetime.datetime.now(ZoneInfo("America/New_York"))
+    today, clock = now.date(), (now.hour, now.minute)
+    try:
+        days = [pd.Timestamp(d) for d in _recent_us_sessions()]
+    except Exception:
+        days = []
+    days = [d for d in days if d.date() < today or clock >= (16, 20)]
+    if newest is not None and (newest.date() < today or clock >= (10, 0)):
+        days.append(pd.Timestamp(newest))
+    return max(days, default=None)
+
+
+def _backup_join(have, bars):
+    """have (Yahoo's bars of one ticker, may be empty) + the days after its last bar, scaled to its price and volume level."""
+    if have is None or have.empty:
+        return bars
+    new = bars[bars.index > have.index[-1]].copy()
+    common = have.index.intersection(bars.index)
+    if new.empty or len(common) == 0:
+        return have
+    price = have["Close"].at[common[-1]] / bars["Close"].at[common[-1]]
+    new[["Open", "High", "Low", "Close"]] *= price
+    if "Volume" in have.columns:
+        vol = (have["Volume"] / bars["Volume"].replace(0, np.nan)).reindex(common[-10:]).median()
+        if pd.notna(vol) and vol > 0:
+            new["Volume"] *= vol
+    return pd.concat([have, new[list(have.columns)]])
+
+
+def _backup_load(last_days, minimum, what):
+    """last_days = {ticker: day of its last Yahoo price, None without any}. Loads the backup bars when at least `minimum`
+    tickers miss the newest session. Returns the tickers that miss it. Never raises."""
+    try:
+        day = _backup_target_day(max((d for d in last_days.values() if d is not None), default=None))
+        missing = sorted(t for t, d in last_days.items() if d is None or (day is not None and d < day))
+        if len(missing) < minimum:
+            return missing
+        head = f"Yahoo had no {'prices' if day is None else day.strftime('%d %b') + ' price'} for {len(missing)} of {len(last_days)} {what}"
+        if not all(_backup_keys()):
+            _BACKUP_INFO.append(f"{head}. Backup is off: no Alpaca key in the secrets")
+            return missing
+        ask = [t for t in missing if t not in _BACKUP_BARS]
+        # a ticker whose last price is over 10 days old is delisted, not missed
+        tail = tuple(t for t in ask if last_days[t] is not None and (day - last_days[t]).days <= 10)
+        full = tuple(t for t in ask if last_days[t] is None)
+        if what == "main stocks":                               # SPY stands in for the S&P 500 index, see _backup_benchmark
+            full, tail = tuple(dict.fromkeys(full + ("SPY",))), tuple(t for t in tail if t != "SPY")
+        bars, error = _backup_fetch(full, tail, ((day or pd.Timestamp.now()) - pd.Timedelta(days=25)).date().isoformat())
+        _BACKUP_BARS.update(bars)
+        filled = [t for t in missing if t in _BACKUP_BARS and (day is None or _BACKUP_BARS[t].index[-1] >= day)]
+        _BACKUP_INFO.append(f"{head}. Alpaca filled {len(filled)}" + (f"; problem: {error}" if error else ""))
+        return missing
+    except Exception as e:
+        _BACKUP_INFO.append(f"Backup prices failed ({type(e).__name__}); Yahoo's prices are used as downloaded")
+        return []
+
+
+def _backup_patch(raw, tickers):
+    """Yahoo's multi-ticker frame with the backup bars added. The same object comes back when none of `tickers` needed them."""
+    use = [t for t in dict.fromkeys(tickers) if t in _BACKUP_BARS]
+    if not use:
+        return raw
+    two_level = raw is not None and raw.columns.nlevels == 2
+    tables = {f: raw[f].copy() if two_level and f in raw.columns.get_level_values(0) else pd.DataFrame() for f in _BACKUP_FIELDS}
+    joined = {}
+    for t in use:
+        have = (pd.DataFrame({f: tables[f][t] for f in _BACKUP_FIELDS}).dropna(subset=["Close"])
+                if all(t in tables[f].columns for f in _BACKUP_FIELDS) else None)
+        joined[t] = _backup_join(have, _BACKUP_BARS[t])
+    index = pd.DatetimeIndex(sorted(set().union(*(d.index for d in joined.values()), tables["Close"].index)), name="Date")
+    out = {}
+    for f, table in tables.items():
+        table = table.drop(columns=[t for t in use if t in table.columns]).reindex(index)
+        out[f] = pd.concat([table, pd.DataFrame({t: d[f].reindex(index) for t, d in joined.items()}, index=index)], axis=1)
+    return pd.concat(out, axis=1, names=["Price", "Ticker"])
+
+
+def _backup_benchmark(bench):
+    """The S&P 500 closes, continued with SPY's moves when the index misses the newest day too (Alpaca has no indexes)."""
+    spy = _BACKUP_BARS.get("SPY")
+    if spy is None:
+        return bench
+    have = bench.dropna()
+    joined = _backup_join(have, spy[["Close"]] if have.empty else spy)
+    return bench if len(joined) == len(have) else joined[["Close"]]
+
+
+def _backup_last_day(close, ticker):
+    """Day of the last price of one ticker in a Close table, None without any."""
+    return close[ticker].last_valid_index() if ticker in close.columns else None
+
+
+def _backup_load_industries():
+    """Downloads all industry groups (the same cached downloads the RS loop below uses) and loads the backup when needed."""
+    last = {}
+    for name, tickers in INDUSTRIES.items():
+        status_text.text(f"Downloading {name}...")
+        try:
+            close = _download_industry_yahoo(tuple(tickers))["Close"]
+        except Exception:                      # nothing downloaded: every ticker of the group is missing
+            close = pd.DataFrame()
+        for t in tickers:
+            day = _backup_last_day(close, t)
+            last[t] = max((d for d in (last.get(t), day) if d is not None), default=None)
+    return _backup_load(last, BACKUP_MIN_MISSING, "industry tickers")
+
+
+# ============================================================
 # SINGLE DOWNLOAD + SPINNER: all compute fns share one fetch
 # ============================================================
 stocks_tuple = tuple(KNOWN_STOCKS)
 
 # Single download — all history fns share this cached result
-ticker_dfs_shared, benchmark_df_shared = timed(
-    "download_known_stocks_data",
-    download_known_stocks_data,
-    stocks_tuple
-)
+try:
+    ticker_dfs_shared, benchmark_df_shared = timed(
+        "download_known_stocks_data",
+        download_known_stocks_data,
+        stocks_tuple
+    )
+except KeyError:                               # Yahoo sent nothing at all, not even the S&P 500
+    if not all(_backup_keys()):
+        raise
+    ticker_dfs_shared, benchmark_df_shared = {}, pd.DataFrame(columns=["Close"], dtype=float)
+
+# Alpaca prices for the tickers Yahoo missed, only when there are many of them (see BACKUP PRICES above)
+_backup_missing_known = _backup_load(
+    {t: ticker_dfs_shared[t].index[-1] if t in ticker_dfs_shared else None for t in dict.fromkeys(stocks_tuple)},
+    BACKUP_MIN_MISSING_KNOWN, "main stocks")
+for _bk_t in (t for t in _backup_missing_known if t in _BACKUP_BARS):
+    ticker_dfs_shared[_bk_t] = _backup_join(ticker_dfs_shared.get(_bk_t), _BACKUP_BARS[_bk_t])
+benchmark_df_shared = _backup_benchmark(benchmark_df_shared)
+if benchmark_df_shared.empty:
+    raise RuntimeError("No S&P 500 prices from Yahoo, and the backup did not answer either")
 
 # Inject benchmark so history functions can look it up by symbol
 ticker_dfs_shared[benchmark] = benchmark_df_shared
@@ -2030,8 +2250,12 @@ st.markdown("---")
 # already-downloaded prices (cache hit, no second network fetch). Same call,
 # same arguments as before, so the industry table's numbers are unchanged.
 @st.cache_data(ttl=3600, show_spinner=False)
-def download_industry_ohlc(tickers_tuple):
+def _download_industry_yahoo(tickers_tuple):
     return yf_download_batched(list(tickers_tuple), period="2y", interval="1d", progress=False, auto_adjust=True)
+
+def download_industry_ohlc(tickers_tuple):
+    """Yahoo's prices of one industry, plus Alpaca's for tickers Yahoo missed (only when the backup was needed)."""
+    return _backup_patch(_download_industry_yahoo(tickers_tuple), tickers_tuple)
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_price_gap_report(tickers_tuple, session_days):
@@ -2666,7 +2890,8 @@ def group_stage_cell_html(stage):
 with st.sidebar:
     if st.button("Refresh Table", use_container_width=True):
         get_rs_and_cloud_data_cached.clear()
-        download_industry_ohlc.clear()
+        _download_industry_yahoo.clear()
+        _backup_fetch.clear()
         compute_rank_then_blend_rs.clear()
         compute_industry_group_stage.clear()
         st.toast("Industry RS cache cleared! Reloading table...", icon="📊")
@@ -3538,6 +3763,7 @@ progress_bar = st.progress(0)
 status_text = st.empty()
 
 industry_items = list(INDUSTRIES.items())
+timed("industry downloads + backup check", _backup_load_industries)
 for idx, (industry_name, tickers) in enumerate(industry_items):
     status_text.text(f"Processing {industry_name}...")
     perf, rs_scores, cloud_list, price_lookup, rs_scores_prev, rs_scores_1m, rs_scores_3d, cloud_21ema_list, cloud_wick_list, ma50_bounce_list = timed(
@@ -3623,6 +3849,15 @@ with st.sidebar.expander(f"⚠️ NaN-today report ({len(_latest_nan_tickers)} t
     st.write(sorted(_latest_nan_tickers))
     st.write(f"Tickers missing one of the 5 sessions before today: {_gap_count_str}")
     st.write(sorted(_recent_gap_tickers))
+    if not all(_backup_keys()):
+        st.write("Backup prices (Alpaca): off, no key in the secrets")
+    else:
+        try:
+            st.write(f"Backup prices (Alpaca): {_backup_key_check()}")
+        except Exception as _bk_e:
+            st.write(f"Backup prices (Alpaca): key check failed ({str(_bk_e)[:20] if isinstance(_bk_e, ValueError) else type(_bk_e).__name__})")
+if _BACKUP_INFO:
+    st.warning("⚠️ " + " · ".join(_BACKUP_INFO))
 
 global_setup_tickers = set()
 global_setup_ticker_groups = {}  # ticker -> list of group RS ranks it appears in
@@ -29999,4 +30234,4 @@ try:
                + f" Left out: {', '.join(t for t in _grpc_all if t not in _grpc_m)}. Highs and lows of the members are averaged, so the "
                  "wicks are slightly longer than those of a real basket.")
 except Exception as _grpc_e:
-    st.warning(f"Group chart unavailable right now: {type(_grpc_e).__name__}: {str(_grpc_e)[:150]}")
+    st.warning(f"{GROUP_CHART_NAME} as one chart unavailable right now: {type(_grpc_e).__name__}: {str(_grpc_e)[:150]}")

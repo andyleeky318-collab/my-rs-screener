@@ -203,10 +203,12 @@ SECTION_KEYWORDS = [
     "Theme to analyse",
     "Breadth Tiers & Risk-On Ratios",
     "Regime Score, Dispersion & Titanic Warning",
+    "Correction Tracker",
     "SPY RSI(2)",
     "AI Market Verdict",
     "Holding: not above the 5 SMA yet",
     "Extreme-IV Option-Selling Screener",
+    "as one chart",                         # group candle chart (GROUP_CHART_NAME in app.py)
 ]
 
 # The very last section to appear on the page. Its presence anywhere in the
