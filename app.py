@@ -28280,15 +28280,16 @@ except Exception as _ti_e:
     st.warning(f"Titanic-style warning unavailable right now: {_ti_e}")
 
 # ==============================================================================
-# CORRECTION TRACKER — 7 warning signals seen before past 10 % falls (added 28 Dec 2026)
+# CORRECTION TRACKER — 8 warning signals seen before past 10 % falls (added 28 Dec 2026)
 # Self-contained: one small Yahoo download of its own (cached 1 h), own names (_corr*), touches nothing else.
 # Study: S&P 500 closes, Jul 2007 - Dec 2026, days within 5 % of the high; "chance" = a close 10 % or more below
-# the high within the next 60 sessions (17 % on an average day). Score 4+ was lit before all 8 corrections, but
-# only 12 of its 42 separate alarms were right and the S&P rose 2.0 % on average in the next 40 sessions:
+# the high within the next 60 sessions (17 % on an average day). Score 5+ was lit before all 8 corrections, but
+# only 10 of its 33 separate alarms were right and the S&P rose 1.2 % on average in the next 40 sessions:
 # a tracker for deciding about a hedge (e.g. a seagull), NOT an automatic hedge signal.
 # ==============================================================================
 _CORR_SYMS = ("^GSPC", "^VIX", "^VIX3M", "HYG", "IEF", "XLY", "XLP", "SMH", "SPY", "RSP")
-_CORR_WATCH, _CORR_HEDGE = 3, 4          # score: from 3 = watch, from 4 = consider a hedge
+# RSP / SPY counts since 29 Dec 2026 (8 signals, levels 4 / 5; before: 7 signals, 3 / 4): 34 % of the days at 5+ were followed by a 10 % fall, against 26 %.
+_CORR_WATCH, _CORR_HEDGE = 4, 5          # score: from 4 = watch, from 5 = consider a hedge
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -28303,7 +28304,7 @@ def _corr_download():
 
 
 def _corr_signals(close, volume):
-    """-> list of (name, trigger text, chance text, today's value text, daily Series 1 / 0 / NaN = no data, scored?)."""
+    """-> list of (name, trigger text, chance text, today's value text, daily Series 1 / 0 / NaN = no data)."""
     def flag(cond, *need):
         ok = pd.concat(need, axis=1).notna().all(axis=1)
         return cond.astype(float).where(ok).reindex(close.index)
@@ -28338,23 +28339,23 @@ def _corr_signals(close, volume):
         return x.iloc[-1] if len(x) else np.nan
 
     return [
-        ("S&P 500 below its 50 SMA", "close &lt; 50 SMA", "22%", vs(spx, spx50), flag(spx < spx50, spx, spx50), True),
-        ("Distribution days", "6 or more in 25 sessions", "20%", num(last(dist), "{:.0f} in 25"), flag(dist >= 6, dist), True),
+        ("S&P 500 below its 50 SMA", "close &lt; 50 SMA", "22%", vs(spx, spx50), flag(spx < spx50, spx, spx50)),
+        ("Distribution days", "6 or more in 25 sessions", "20%", num(last(dist), "{:.0f} in 25"), flag(dist >= 6, dist)),
         ("VIX jump", "VIX &gt; 1.2 × its 50-day average", "21%", num(last(vix / vix50), "{:.2f} ×"),
-         flag(vix > 1.2 * vix50, vix, vix50), True),
-        ("VIX above VIX3M", "ratio &gt; 1", "25%", num(last(term), "{:.2f}"), flag(term > 1, term), True),
-        ("Credit: HYG / IEF", "below its 50 SMA", "19%", vs(credit, credit50), flag(credit < credit50, credit, credit50), True),
-        ("Consumers: XLY / XLP", "below its 50 SMA", "16%", vs(cons, cons50), flag(cons < cons50, cons, cons50), True),
-        ("Chips: SMH / SPY", "below its 50 SMA", "24%", vs(semi, semi50), flag(semi < semi50, semi, semi50), True),
+         flag(vix > 1.2 * vix50, vix, vix50)),
+        ("VIX above VIX3M", "ratio &gt; 1", "25%", num(last(term), "{:.2f}"), flag(term > 1, term)),
+        ("Credit: HYG / IEF", "below its 50 SMA", "19%", vs(credit, credit50), flag(credit < credit50, credit, credit50)),
+        ("Consumers: XLY / XLP", "below its 50 SMA", "16%", vs(cons, cons50), flag(cons < cons50, cons, cons50)),
+        ("Chips: SMH / SPY", "below its 50 SMA", "24%", vs(semi, semi50), flag(semi < semi50, semi, semi50)),
         ("Narrow market: RSP / SPY", "down 2% or more in 60 sessions", "30%",
-         "no data" if pd.isna(last(wide60)) else f"{last(wide60) * 100:+.1f}% in 60 sessions", flag(wide60 <= -0.02, wide60), False),
+         "no data" if pd.isna(last(wide60)) else f"{last(wide60) * 100:+.1f}% in 60 sessions", flag(wide60 <= -0.02, wide60)),
     ]
 
 
 try:
     _corr_c, _corr_v = timed("correction_tracker_download", _corr_download)
     _corr_rows = _corr_signals(_corr_c, _corr_v)
-    _corr_all = pd.concat([r[4] for r in _corr_rows if r[5]], axis=1)
+    _corr_all = pd.concat([r[4] for r in _corr_rows], axis=1)
     _corr_hist = _corr_all.sum(axis=1).where(_corr_all.notna().any(axis=1)).dropna().iloc[-252:]
     _corr_score = int(_corr_hist.iloc[-1])
     _corr_nodata = int(_corr_all.iloc[-1].isna().sum())
@@ -28363,7 +28364,7 @@ try:
     _corr_clr = lambda v: "#FF6B6B" if v >= _CORR_HEDGE else ("#FFD54F" if v >= _CORR_WATCH else "#00e676")
     _corr_word = ("CONSIDER A HEDGE" if _corr_score >= _CORR_HEDGE else "WATCH" if _corr_score >= _CORR_WATCH else "CALM")
     st.markdown("---")
-    st.markdown(f"#### 🪂 Correction Tracker <span style='color:{_corr_clr(_corr_score)};'>({_corr_score} of 7 · {_corr_word})</span> "
+    st.markdown(f"#### 🪂 Correction Tracker <span style='color:{_corr_clr(_corr_score)};'>({_corr_score} of {len(_corr_rows)} · {_corr_word})</span> "
                 f"<span style='color:#888;font-size:12px;'>daily bar of {_corr_spx.index[-1].strftime('%d %b %Y')} · S&P 500 "
                 f"{abs(_corr_dd):.1f}% below its 2-year high"
                 f"{f' · {_corr_nodata} signal(s) without data, counted as off' if _corr_nodata else ''}</span>", unsafe_allow_html=True)
@@ -28372,23 +28373,22 @@ try:
                   + "".join(f"<th style='{_corr_td}text-align:left;'>{h}</th>" for h in
                             ("Signal", "Today", "Lit when", "Lit", "Chance of a 10% fall when lit"))
                   + "</tr></thead><tbody>")
-    for _corr_n, _corr_trig, _corr_ch, _corr_today, _corr_s, _corr_in in _corr_rows:
+    for _corr_n, _corr_trig, _corr_ch, _corr_today, _corr_s in _corr_rows:
         _corr_l = _corr_s.iloc[-1]
         _corr_m = "—" if pd.isna(_corr_l) else ("🔴 yes" if _corr_l else "🟢 no")
-        _corr_html += (f"<tr style='{'' if _corr_in else 'color:#888;'}'><td style='{_corr_td}'>{_corr_n.replace('&', '&amp;')}"
-                       f"{'' if _corr_in else ' (extra, not in the score)'}</td><td style='{_corr_td}'>{_corr_today}</td>"
+        _corr_html += (f"<tr><td style='{_corr_td}'>{_corr_n.replace('&', '&amp;')}</td><td style='{_corr_td}'>{_corr_today}</td>"
                        f"<td style='{_corr_td}'>{_corr_trig}</td><td style='{_corr_td}white-space:nowrap;'>{_corr_m}</td>"
                        f"<td style='{_corr_td}'>{_corr_ch}</td></tr>")
     st.markdown(_corr_html + "</tbody></table>", unsafe_allow_html=True)
     _corr_fig = go.Figure(go.Bar(x=_corr_hist.index, y=_corr_hist, marker_color=[_corr_clr(v) for v in _corr_hist],
-                                 marker_line_width=0, hovertemplate="%{x|%d %b %Y}: %{y:.0f} of 7<extra></extra>"))
+                                 marker_line_width=0, hovertemplate="%{x|%d %b %Y}: %{y:.0f} of 8<extra></extra>"))
     _corr_fig.add_hline(y=_CORR_HEDGE - 0.5, line=dict(color="#FF6B6B", width=1, dash="dash"))
-    _corr_fig = _tsf_layout(_corr_fig, 230, "Score, past year (red = 4 or more)")
-    _corr_fig.update_yaxes(range=[0, 7], dtick=1)
+    _corr_fig = _tsf_layout(_corr_fig, 230, f"Score, past year (red = {_CORR_HEDGE} or more)")
+    _corr_fig.update_yaxes(range=[0, 8], dtick=1)
     _corr_fig.update_layout(bargap=0)
     st.plotly_chart(_corr_fig, width="stretch", key="corr_fig_score")
-    st.caption("A tracker, not a hedge signal. Since 2007 a score of 4+ was lit before all 8 falls of 10% or more, with the S&P 500 "
-               "already 1.3-7.8% off its high, but only 12 of its 42 separate alarms were right, and the S&P 500 rose 2.0% on "
+    st.caption("A tracker, not a hedge signal. Since 2007 a score of 5+ was lit before all 8 falls of 10% or more, with the S&P 500 "
+               "already 1.3-7.8% off its high, but only 10 of its 33 separate alarms were right, and the S&P 500 rose 1.2% on "
                "average over the next 40 sessions. Chance = a close 10% or more below the high within 60 sessions, for days within "
                "5% of the high (2008-2026; 16% on an average day). A seagull (buy a put, sell a lower put, sell a call) gives up the rebound "
                "above the call and stops protecting below the lower put. During market hours today's bar is not final.")
