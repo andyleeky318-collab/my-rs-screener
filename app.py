@@ -30249,3 +30249,520 @@ try:
                  "wicks are slightly longer than those of a real basket.")
 except Exception as _grpc_e:
     st.warning(f"{GROUP_CHART_NAME} as one chart unavailable right now: {type(_grpc_e).__name__}: {str(_grpc_e)[:150]}")
+
+# ==============================================================================
+# X TICKER TRACKER — which tickers the followed traders name on X (added 29 Dec 2026)
+# Source: FxTwitter API (https://docs.fxembed.com/api/introduction), free, no key, 1000 requests/min per IP.
+# Accounts are read by NUMERIC ID: the API's lookup by handle has been failing for most calls since 10 Dec 2026
+# (github.com/FxEmbed/FxEmbed/issues/2850), by ID it works. To add someone, get the ID once from
+# https://api.fxtwitter.com/2/profile/<handle> (retry until it answers) or from any post of theirs:
+# https://api.fxtwitter.com/2/status/<post id> -> author.id
+# Counted: $TICKER in the person's own posts, quote comments and own threads, plus bare capitals (3+ letters) that
+# are in INDUSTRIES. Not counted: reposts and the text of quoted posts (other people's words).
+# When the full timeline (/statuses) is down too, the posts with an image (/media) are read instead: 80% of the ticker
+# mentions in a test week. The full timeline is tried again later and then replaces them.
+# Stored: x_ticker_history/YYYY-MM.json in the data repo, {day: {handle: {"n": own posts, "t": {ticker: posts},
+# "i": {ticker: posts with an image}}}}; only "i" = image posts only. A handle missing from a day = that day was not
+# read (not the same as 0 posts). Days are New York calendar days. The feed can be paged back, so days on which the app
+# was not opened are filled in on the next run.
+# ==============================================================================
+import threading as _xtk_threading
+from concurrent.futures import ThreadPoolExecutor as _XtkPool
+
+XTK_ACCOUNTS = {     # handle: numeric X user id
+    "jfsrev": 153692841, "RichardMoglen": 826247014715363328, "PrimeTrading_": 248885697,
+    "LeifSoreide": 714544888260509697, "gbstocks": 1554884441515991044, "FranVezz": 2537303088,
+    "Venu_7_": 1514620454723633155, "TedHZhang": 776162618792869888, "ShakePryzby1": 1867346781010558976,
+    "oratnek_ill": 1528313408214679556, "BigWaveChartist": 1753953866079518720, "AmeetRai": 780447737321893888,
+    "RealSimpleAriel": 1251941901101662213, "RossHaber": 740636984, "LoneStockTrader": 780035775672913920,
+    "traderwillhu": 1714331749092585472, "NickDrendel": 1211164987084795906, "alphacharts365": 886220179851665408,
+    "i_managed_risk": 1867938943867723776, "thesetupfactory": 840576835746451457, "NickSchmidt": 953625003802718208,
+    "markminervini": 105353526, "ohiain": 1262999631002304513, "ChartsLector": 1741459921152180225,
+    "801010athlete": 810614166, "1ChartMaster": 1395490600825331712, "anandragn": 166878441, "CFlanders7": 1707775190,
+    "JLawStock": 1236570962729906178, "ZaStocks": 1343351540166369280, "BlogJulianKomar": 1144984532,
+    "Clement_Ang17": 1464996117939036165, "finallynitin": 1157718357602263040, "SteveDJacobs": 321384801,
+    "TraderLion": 1485052376, "MarkRitchie_II": 870142273048203264, "wey_how12640": 1707559719215489024,
+    "ETFbreakouts": 1090716688306163713, "TMLitalia": 1316425147772014593, "dennisc230": 2993568301,
+    "Deepvue": 1197098022355779584,
+}
+XTK_MIN_PEOPLE = 3              # a ticker is listed when at least this many different people named it
+XTK_WINDOW = 7                  # days
+XTK_BACKFILL_DAYS = 28          # how far back the first run reads
+XTK_REFRESH_HOURS = 3
+XTK_WORKERS = 8
+XTK_MAX_PAGES = 60              # per account and run (about 20 posts a page)
+XTK_DEADLINE_S = 600            # a run stops here; what is missing is read by the next run
+XTK_FOLDER = "x_ticker_history"
+XTK_HEAT_PCT = 15               # total mentions +/- this % against the week before = heating / cooling
+XTK_BLUE, XTK_INK, XTK_INK2, XTK_GRID = "#338ced", "#efefef", "#9c9c9c", "#303030"
+XTK_RAMP = [[0, "#1757ac"], [0.5, "#338ced"], [1, "#cce3fd"]]     # one hue; on the dark page, brighter = more
+_XTK_ET = ZoneInfo("America/New_York")
+_XTK_CASH = re.compile(r"(?<![\w$])\$([A-Za-z]{1,5}(?:[.\-][ABab])?)(?!\w)")
+_XTK_BARE = re.compile(r"(?<![\w$#@./&\-])([A-Z]{3,5})(?![\w&\-])")
+_XTK_ALIAS = {"GOOG": "GOOGL"}
+_XTK_INDEX = {"SPY", "QQQ", "IWM", "DIA", "RSP", "QQQE", "TQQQ", "SQQQ", "SMH", "SOXX", "SOXL", "SOXS", "VIX", "SPX", "NDX",
+              "VOO", "VTI", "MDY", "IJR", "IWO", "MAGS", "TLT", "GLD", "SLV", "USO", "UVXY", "IGV", "CIBR", "XBI", "FFTY",
+              "HYG", "KWEB", "IBIT", "BLOK", "ARKK", "ARKG", "ARKW", "ARKF", "ARKQ", "ARKX", "XLK", "XLF", "XLV", "XLE",
+              "XLU", "XLP", "XLY", "XLC", "XLI", "XLB", "XLRE", "XHB", "ITB", "XRT", "KRE", "TNA", "HACK", "BUG"}
+# Real symbols that are also ordinary words or trading jargon: only counted when written with a $
+_XTK_WORDS = {"ALL", "ANY", "APP", "ARE", "ATH", "BIG", "BOOT", "BROS", "BUG", "CAN", "CAR", "CASH", "CEO", "COST", "DAY",
+              "EDGE", "EMA", "EPS", "ETF", "EVER", "FAST", "FIVE", "FIX", "FLEX", "FLY", "FTD", "FUN", "GAP", "GDP", "GOLD",
+              "HACK", "HAS", "HOOD", "IPO", "KEY", "LAND", "LEG", "LIFE", "LINE", "LOVE", "LOW", "MAIN", "MOD", "NASA",
+              "NET", "NEW", "NEXT", "NICE", "NOW", "NYSE", "ONE", "OPEN", "OUT", "PATH", "PEG", "PLAY", "POST", "RARE",
+              "REAL", "RSI", "RUN", "SAFE", "SAVE", "SEE", "SHOP", "SMA", "STEP", "SUN", "TEAM", "TECH", "THE", "TOP",
+              "TREE", "TRUE", "TWO", "UFO", "USA", "VCP", "WELL", "WOLF", "YOU", "YTD"}
+_XTK_KNOWN = ({t for _m in INDUSTRIES.values() for t in _m} | _XTK_INDEX) - _XTK_WORDS
+
+
+def _xtk_tickers(text):
+    """Set of tickers named in one post."""
+    text = text or ""
+    found = {m.upper().replace("-", ".") for m in _XTK_CASH.findall(text)}
+    letters = [c for c in text if c.isalpha()]
+    if letters and sum(c.isupper() for c in letters) < 0.6 * len(letters) or len(text) < 25:   # not a shouted sentence
+        found |= {m for m in _XTK_BARE.findall(text) if m in _XTK_KNOWN}
+    return {_XTK_ALIAS.get(t, t) for t in found}
+
+
+def _xtk_day(ts):
+    return datetime.datetime.fromtimestamp(ts, _XTK_ET).date()
+
+
+def _xtk_page(uid, route, cursor, stop_at):
+    """One page of a timeline ("statuses" or "media"), newest first. Raises when the API keeps failing."""
+    err = "time budget used up"
+    for attempt in range(4 if cursor else 2):
+        if time.time() > stop_at:
+            break
+        try:
+            r = requests.get(f"https://api.fxtwitter.com/2/profile/id:{uid}/{route}", timeout=12,
+                             params={"count": 100, **({"cursor": cursor} if cursor else {})},
+                             headers={"User-Agent": "Mozilla/5.0 (compatible; ticker-tracker/1.0)"})
+            if r.status_code == 200:
+                d = r.json()
+                return d.get("results") or [], (d.get("cursor") or {}).get("bottom")
+            err = f"HTTP {r.status_code}"
+            if r.status_code == 429:
+                time.sleep(10)
+        except (requests.RequestException, ValueError) as e:
+            err = type(e).__name__
+        time.sleep(0.7 * (attempt + 1))
+    raise RuntimeError(err)
+
+
+def _xtk_read_account(uid, route, since, today, stop_at):
+    """-> ({day iso: record} for every day that was read completely, error or None).
+    Threads bring old posts up between new ones, so reading only stops once a WHOLE page is older than `since`,
+    and after an error only the days newer than everything on the last page count as read. The API sometimes ends a
+    timeline early: an end only counts when the last post before it is older than `since`."""
+    posts, cursor, cover, err, tail = {}, None, None, None, None
+
+    def _end():
+        if tail is None or _xtk_day(tail) >= since:
+            raise RuntimeError("timeline ended early")
+        return since
+    try:
+        for n in range(XTK_MAX_PAGES):
+            results, nxt = _xtk_page(uid, route, cursor, stop_at)
+            if not results and cursor:
+                results, nxt = _xtk_page(uid, route, cursor, stop_at)   # an empty page can be a hiccup: ask once more
+            if not results:
+                if n == 0:
+                    raise RuntimeError("empty timeline")
+                cover = _end()
+                break
+            own = [p for p in results if not p.get("reposted_by") and p.get("created_timestamp")]
+            fresh = [p for p in own if p["id"] not in posts]
+            posts.update((p["id"], p) for p in own)
+            if own:
+                newest = _xtk_day(max(p["created_timestamp"] for p in (fresh or own)))
+                if newest < since:
+                    cover = since
+                    break
+                if n:
+                    cover = max(since, newest + datetime.timedelta(days=1))
+                tail = own[-1]["created_timestamp"]
+            if not nxt or nxt == cursor:
+                cover = _end()
+                break
+            cursor = nxt
+        else:
+            err = f"more than {XTK_MAX_PAGES} pages"
+    except RuntimeError as e:
+        err = str(e)
+    if cover is None:
+        return {}, err
+    full = route == "statuses"
+    days = {(cover + datetime.timedelta(days=i)).isoformat(): ({"n": 0, "t": {}, "i": {}} if full else {"i": {}})
+            for i in range((today - cover).days + 1)}
+    for p in posts.values():
+        rec = days.get(_xtk_day(p["created_timestamp"]).isoformat())
+        reply_to = (p.get("replying_to") or {}).get("screen_name") or ""
+        if rec is None or (reply_to and reply_to.lower() != ((p.get("author") or {}).get("screen_name") or "").lower()):
+            continue                                    # replies to others: only /media has them, so they would skew it
+        if full:
+            rec["n"] += 1
+        for t in _xtk_tickers(p.get("text")):
+            if full:
+                rec["t"][t] = rec["t"].get(t, 0) + 1
+            if (p.get("media") or {}).get("all"):       # not "external" (YouTube): /media leaves those out
+                rec["i"][t] = rec["i"].get(t, 0) + 1
+    return days, err
+
+
+def _xtk_merge(recs, handle, rec):
+    """A full record always wins; an image-only one never removes what a full one had."""
+    old = recs.get(handle)
+    if "t" not in rec and old and "t" in old:
+        rec = {**old, "i": rec["i"], "t": {t: max(old["t"].get(t, 0), rec["i"].get(t, 0)) for t in {**old["t"], **rec["i"]}}}
+    recs[handle] = rec
+
+
+# ── Daily history on GitHub ─────────────────────────────────────────────────────
+def _xtk_gh_read(cfg, month):
+    """(file content, sha); ({}, None) when the file does not exist. Raises on any other problem, so that a failed
+    read can never lead to overwriting the history."""
+    repo, branch, headers = cfg
+    url = f"{GITHUB_API}/repos/{repo}/contents/{XTK_FOLDER}/{month}.json"
+    r = requests.get(url, headers=headers, params={"ref": branch}, timeout=15)
+    if r.status_code == 404:
+        return {}, None
+    if r.status_code != 200:
+        raise RuntimeError(f"GitHub read of {month}: HTTP {r.status_code}")
+    meta = r.json()
+    if meta.get("content"):
+        return json.loads(base64.b64decode(meta["content"]).decode()), meta["sha"]
+    raw = requests.get(url, headers={**headers, "Accept": "application/vnd.github.raw"}, params={"ref": branch}, timeout=30)
+    raw.raise_for_status()                                          # over 1 MB: not inline
+    return json.loads(raw.text), meta["sha"]
+
+
+def _xtk_gh_save(cfg, new_days, read):
+    """Merge new_days {day: {handle: rec}} into the monthly files; no commit when nothing changed."""
+    repo, branch, headers = cfg
+    for month in sorted({d[:7] for d in new_days}):
+        for attempt in range(3):
+            content, sha = _xtk_gh_read(cfg, month)
+            days = content.get("days", {})
+            before = json.dumps(days, sort_keys=True)
+            for d, recs in new_days.items():
+                if d[:7] == month:
+                    for h, rec in recs.items():
+                        _xtk_merge(days.setdefault(d, {}), h, rec)
+            if json.dumps(days, sort_keys=True) == before:
+                break
+            body = json.dumps({"updated": int(time.time()), "read": read, "days": dict(sorted(days.items()))}, separators=(",", ":"))
+            r = requests.put(f"{GITHUB_API}/repos/{repo}/contents/{XTK_FOLDER}/{month}.json", headers=headers, timeout=30,
+                             json={"message": f"X ticker history {month}", "branch": branch,
+                                   "content": base64.b64encode(body.encode()).decode(), **({"sha": sha} if sha else {})})
+            if r.status_code in (200, 201):
+                break
+            if r.status_code not in (409, 422) or attempt == 2:     # 409 / 422 = someone else saved in between
+                raise RuntimeError(f"GitHub save of {month}: HTTP {r.status_code}")
+
+
+# ── Background reader ───────────────────────────────────────────────────────────
+@st.cache_resource(show_spinner=False)
+def _xtk_state():
+    """days = the history, read = {handle: time of the last full read}, last = time anything was read."""
+    return {"lock": _xtk_threading.Lock(), "running": False, "loaded": False, "last": 0, "tried": 0.0, "days": {},
+            "read": {}, "todo": 0, "done": 0, "retry": 0, "error": None, "saved": 0}
+
+
+def _xtk_since(days, handle, today, key):
+    """First day to read: the day before the first one without `key` (it may have been read half-way through),
+    at the latest yesterday."""
+    start = today - datetime.timedelta(days=XTK_BACKFILL_DAYS - 1)
+    for i in range(XTK_BACKFILL_DAYS):
+        d = start + datetime.timedelta(days=i)
+        if key not in days.get(d.isoformat(), {}).get(handle, {}):
+            return max(start, d - datetime.timedelta(days=1))
+    return today - datetime.timedelta(days=1)
+
+
+def _xtk_due(state):
+    now = time.time()
+    return [h for h in XTK_ACCOUNTS if now - state["read"].get(h, 0) > XTK_REFRESH_HOURS * 3600]
+
+
+def _xtk_worker(state, cfg):
+    try:
+        today = datetime.datetime.now(_XTK_ET).date()
+        if cfg and not state["loaded"]:
+            for m in sorted({(today - datetime.timedelta(days=i)).strftime("%Y-%m") for i in range(98)}):
+                content, _ = _xtk_gh_read(cfg, m)
+                with state["lock"]:
+                    for d, recs in content.get("days", {}).items():
+                        for h, rec in recs.items():
+                            _xtk_merge(state["days"].setdefault(d, {}), h, rec)
+                    for h, ts in content.get("read", {}).items():
+                        state["read"][h] = max(ts, state["read"].get(h, 0))
+                    state["last"] = state["saved"] = max(state["last"], content.get("updated", 0))
+        state["loaded"] = True
+        stop_at, todo, first = time.time() + XTK_DEADLINE_S, _xtk_due(state), True
+        # Much to catch up on (first run): the image posts of everybody first. That takes a minute instead of several.
+        week_ago = today - datetime.timedelta(days=XTK_WINDOW)
+        quick = sum(_xtk_since(state["days"], h, today, "i") < week_ago for h in todo) > len(todo) / 2
+        while todo:
+            state.update(todo=len(todo), done=0)
+            new_days, tally = {}, {"ok": 0, "bad": 0}
+
+            def _one(handle):
+                # The full timeline first. When the first ones all fail it is down: do not hammer it with the rest.
+                got_full = False
+                for route, key in ((("media", "i"),) if quick else (("statuses", "t"), ("media", "i"))):
+                    if route == "statuses" and tally["bad"] >= 5 and not tally["ok"]:
+                        continue
+                    if route == "media" and (got_full or not first):
+                        break
+                    with state["lock"]:
+                        since = _xtk_since(state["days"], handle, today, key)
+                    try:
+                        got, err = _xtk_read_account(XTK_ACCOUNTS[handle], route, since, today, stop_at)
+                    except Exception as e:
+                        got, err = {}, type(e).__name__
+                    with state["lock"]:
+                        if got:
+                            state["last"] = int(time.time())
+                        for d, rec in got.items():
+                            _xtk_merge(state["days"].setdefault(d, {}), handle, rec)
+                            _xtk_merge(new_days.setdefault(d, {}), handle, rec)
+                        if route == "statuses":
+                            got_full = not err
+                            tally["ok" if got else "bad"] += 1
+                            if got_full:
+                                state["read"][handle] = int(time.time())
+                with state["lock"]:
+                    state["done"] += 1
+            with _XtkPool(max_workers=XTK_WORKERS) as ex:
+                list(ex.map(_one, todo))
+            if new_days:
+                if cfg:
+                    _xtk_gh_save(cfg, new_days, dict(state["read"]))
+                    state["saved"] = int(time.time())
+            elif first:
+                raise RuntimeError("the FxTwitter API answered for none of the accounts")
+            if quick:
+                quick = first = False
+                continue
+            todo, first = _xtk_due(state), False
+            state["retry"] = len(todo)
+            if todo and time.time() + 90 > stop_at:
+                break
+            if todo:
+                time.sleep(60)                                      # the full timeline is down for some: try again
+        state["error"] = None
+    except Exception as e:
+        state["error"] = f"{type(e).__name__}: {str(e)[:150]}"
+    finally:
+        state.update(running=False, retry=0)
+
+
+def _xtk_start(state, cfg):
+    """Start the reader when an account is due (full read older than XTK_REFRESH_HOURS), at most every 15 minutes."""
+    with state["lock"]:
+        if state["running"] or time.time() - state["tried"] < 900 or (state["loaded"] and not _xtk_due(state)):
+            return
+        state.update(running=True, tried=time.time(), done=0, todo=len(XTK_ACCOUNTS))
+    _xtk_threading.Thread(target=_xtk_worker, args=(state, cfg), daemon=True, name="x-tickers").start()
+
+
+# ── Display ─────────────────────────────────────────────────────────────────────
+def _xtk_fig(fig, height, title):
+    fig.update_layout(
+        height=height, margin=dict(l=10, r=20, t=40, b=10), title=dict(text=title, font=dict(size=13, color=XTK_INK), x=0.01),
+        plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)", font=dict(color=XTK_INK2, size=11), bargap=0.25,
+        showlegend=False, hoverlabel=dict(bgcolor="#191919", font=dict(color=XTK_INK)))
+    fig.update_xaxes(showgrid=False, zeroline=False, linecolor="#474747")
+    fig.update_yaxes(gridcolor=XTK_GRID, zeroline=False)
+    return fig
+
+
+def _xtk_render():
+    state, cfg = _xtk_state(), _ivx_repo_cfg()
+    _xtk_start(state, cfg)
+    today, n_acc = datetime.datetime.now(_XTK_ET).date(), len(XTK_ACCOUNTS)
+    with state["lock"]:
+        cover, cover_full, rows = {}, {}, []
+        for d, recs in state["days"].items():
+            cover[d] = {h for h in recs if h in XTK_ACCOUNTS}
+            cover_full[d] = {h for h in cover[d] if "t" in recs[h]}
+            for h in cover[d]:
+                full, img = recs[h].get("t"), recs[h]["i"]
+                rows += [(d, h, t, n, (full or {}).get(t, 0), img.get(t, 0)) for t, n in (img if full is None else full).items()]
+    if state["running"]:
+        st.caption(f"⏳ The full timeline of {state['retry']} accounts does not answer right now, trying again in the background."
+                   if state["retry"] else
+                   f"⏳ Reading X in the background: {state['done']} of {state['todo']} accounts done. The first run reads "
+                   f"{XTK_BACKFILL_DAYS} days and takes a few minutes; this section updates itself.")
+    if state["error"]:
+        st.warning(f"X ticker tracker: {state['error']}")
+        if "GitHub" in state["error"]:
+            notify_github_push_failure(f"{XTK_FOLDER}/*.json", state["error"])       # max once a day
+    if not cfg:
+        st.caption("⚠️ GitHub repo / token not set in the secrets: the history is lost when the app restarts.")
+    if not rows:
+        if not state["running"]:
+            st.info("No posts read yet. The next try is within 15 minutes.")
+        return
+
+    c1, c2 = st.columns([3, 2])
+    with c1:
+        span = st.radio("Chart period", [14, 28, 60, 90], index=1, horizontal=True, format_func=lambda d: f"{d} days", key="xtk_span")
+    with c2:
+        no_index = st.checkbox("Hide index and sector ETFs", value=False, key="xtk_noidx")
+    # posts = best available count; full = all posts (0 when only the image posts were read); img = posts with an image
+    df = pd.DataFrame(rows, columns=["day", "who", "ticker", "posts", "full", "img"])
+    if no_index:
+        df = df[~df["ticker"].isin(_XTK_INDEX)]
+
+    def _days(end, n):
+        return [(end - datetime.timedelta(days=i)).isoformat() for i in range(n - 1, -1, -1)]
+
+    def _read(days, cov):                       # accounts read on every one of these days
+        return set.intersection(*(cov.get(d, set()) for d in days))
+
+    def _people(data, col="posts"):             # {ticker: number of people}
+        return data[data[col] > 0].groupby("ticker")["who"].nunique()
+    cur_d = _days(today, XTK_WINDOW)
+    cur = df[df["day"].isin(cur_d)]
+    # Heating / cooling: the last 7 COMPLETE days against the 7 before. Today would make every morning look like cooling.
+    now_d, prev_d = (_days(today - datetime.timedelta(days=b), XTK_WINDOW) for b in (1, 1 + XTK_WINDOW))
+    # Like for like: the same people, and all posts only when all posts were read in both weeks,
+    # otherwise posts with an image in both. (A full week against an image-only week would look like cooling.)
+    same, col = _read(now_d + prev_d, cover_full), "full"
+    if len(same) < 0.9 * n_acc:
+        same, col = _read(now_d + prev_d, cover), "img"
+    cmp_ok = len(same) >= 0.8 * n_acc
+    now_s, prev_s = (df[df["day"].isin(d) & df["who"].isin(same)] for d in (now_d, prev_d))
+    now_p, was_p = _people(now_s, col), _people(prev_s, col)
+
+    ppl = _people(cur)
+    top = pd.DataFrame({"people": ppl, "posts": cur.groupby("ticker")["posts"].sum()}).reset_index()
+    top = top[top["people"] >= XTK_MIN_PEOPLE]
+    top["was"] = top["ticker"].map(was_p).fillna(0).astype(int)
+    top["chg"] = top["ticker"].map(now_p).fillna(0).astype(int) - top["was"]
+    top = top.sort_values(["people", "posts", "ticker"], ascending=[False, False, True]).reset_index(drop=True)
+
+    def _status(chg, was):
+        if not cmp_ok:
+            return ""
+        return ("🆕 New" if was == 0 else "▲ Heating") if chg >= 2 else "▼ Cooling" if chg <= -2 else "● Steady"
+    top["status"] = [_status(c, w) for c, w in zip(top["chg"], top["was"])]
+
+    # 1. market heat
+    m_now, m_prev = int(now_s[col].sum()), int(prev_s[col].sum())
+    if cmp_ok and m_prev:
+        pct = (m_now / m_prev - 1) * 100
+        word = "🔥 Heating" if pct >= XTK_HEAT_PCT else "🧊 Cooling off" if pct <= -XTK_HEAT_PCT else "● Steady"
+        k = st.columns(3)
+        k[0].metric("Ticker chatter, last 7 full days against the 7 before", f"{word} ({pct:+.0f}%)")
+        k[1].metric(f"Ticker mentions (7 days before: {m_prev:,})", f"{m_now:,}")
+        k[2].metric(f"Tickers named by {XTK_MIN_PEOPLE}+ people (7 days before: {int((was_p >= XTK_MIN_PEOPLE).sum())})",
+                    int((now_p >= XTK_MIN_PEOPLE).sum()))
+        if col == "img":
+            st.caption("The three figures above count only posts with an image, in both weeks: the full timelines were not available "
+                       "for all days (FxTwitter outage). The list below uses everything that could be read.")
+
+    # 2. consensus list
+    read_any, read_full = _read(cur_d, cover), _read(cur_d, cover_full)
+    if len(top):
+        show = top.head(25).iloc[::-1]
+        fig = go.Figure(go.Bar(
+            x=show["people"], y=show["ticker"], orientation="h", marker=dict(color=XTK_BLUE, cornerradius=4),
+            text=[f"{p}  {s}" for p, s in zip(show["people"], show["status"])],
+            textposition="outside", textfont=dict(color=XTK_INK), cliponaxis=False, customdata=show["posts"],
+            hovertemplate="<b>%{y}</b><br>%{x} people, %{customdata} posts<extra></extra>"))
+        fig = _xtk_fig(fig, 90 + 22 * len(show), f"Most named tickers, last 7 days: number of people (top {len(show)} of {len(top)})")
+        fig.update_xaxes(range=[0, show["people"].max() * 1.2], showticklabels=False)
+        fig.update_yaxes(showgrid=False, tickfont=dict(color=XTK_INK, size=12), type="category")
+        st.plotly_chart(fig, width="stretch", key="xtk_top")
+    elif len(read_any) >= 0.8 * n_acc:
+        st.info(f"No ticker was named by {XTK_MIN_PEOPLE} or more people in the last 7 days.")
+    else:
+        st.info(f"Only {len(read_any)} of {n_acc} accounts read so far: too few for a list.")
+
+    # 3. over time (one kind of count for the whole chart, same reason as above)
+    days = [d for d in _days(today, span) if cover.get(d)]
+    t_cov, t_col = cover_full, "full"
+    if any(len(cover_full.get(d, ())) < 0.9 * n_acc for d in days):
+        t_cov, t_col = cover, "img"
+    kind = "" if t_col == "full" else ", posts with an image"
+    complete = [len(t_cov[d]) >= 0.9 * n_acc and d != today.isoformat() for d in days]
+    per_day = df.groupby("day")[t_col].sum()
+    fig = go.Figure(go.Bar(
+        x=days, y=[int(per_day.get(d, 0)) for d in days], customdata=[len(t_cov[d]) for d in days],
+        marker=dict(color=XTK_BLUE, cornerradius=4, opacity=[1 if c else 0.45 for c in complete]),
+        hovertemplate=f"<b>%{{x|%a %d %b}}</b><br>%{{y}} ticker mentions<br>%{{customdata}} of {n_acc} accounts read<extra></extra>"))
+    trail = []
+    for d in days:
+        w = _days(datetime.date.fromisoformat(d), XTK_WINDOW)
+        if d != today.isoformat() and all(len(t_cov.get(x, ())) >= 0.8 * n_acc for x in w):
+            trail.append((d, int((_people(df[df["day"].isin(w)], t_col) >= XTK_MIN_PEOPLE).sum())))
+    g1, g2 = st.columns(2)
+    with g1:
+        st.plotly_chart(_xtk_fig(fig, 280, f"Ticker mentions per day{kind} (pale = day not complete)"), width="stretch", key="xtk_daily")
+    with g2:
+        if len(trail) >= 2:
+            fig = go.Figure(go.Scatter(x=[a for a, _ in trail], y=[b for _, b in trail], mode="lines+markers",
+                                       line=dict(color=XTK_BLUE, width=2), marker=dict(size=8),
+                                       hovertemplate="<b>7 days to %{x|%a %d %b}</b><br>%{y} tickers<extra></extra>"))
+            fig = _xtk_fig(fig, 280, f"Tickers named by {XTK_MIN_PEOPLE}+ people, 7 days up to each date{kind}")
+            fig.update_layout(hovermode="x")
+            fig.update_yaxes(rangemode="tozero")
+            st.plotly_chart(fig, width="stretch", key="xtk_breadth")
+        else:
+            st.info("The 7-day trend line needs at least 8 days read for most accounts.")
+
+    if len(top):
+        names = list(top["ticker"].head(25))[::-1]
+        part = df[df["day"].isin(days) & df["ticker"].isin(names) & (df[t_col] > 0)]
+        grid = part.groupby(["ticker", "day"])["who"].nunique().unstack().reindex(index=names, columns=days)
+        z_max = int(max(3, np.nanmax(grid.values, initial=1)))
+        fig = go.Figure(go.Heatmap(
+            z=grid.values, x=days, y=names, colorscale=XTK_RAMP, zmin=1, zmax=z_max,
+            xgap=2, ygap=2, hoverongaps=False,
+            colorbar=dict(tick0=1, dtick=max(1, z_max // 6), title=dict(text="people", side="right"), thickness=10, outlinewidth=0),
+            hovertemplate="<b>%{y}</b>, %{x|%a %d %b}<br>%{z} people<extra></extra>"))
+        fig = _xtk_fig(fig, 110 + 20 * len(names), f"People naming each ticker, day by day{kind} (blank = nobody)")
+        fig.update_yaxes(showgrid=False, tickfont=dict(color=XTK_INK), type="category")
+        st.plotly_chart(fig, width="stretch", key="xtk_heat")
+
+        gone = sorted(((int(n), int(now_p.get(t, 0)), t) for t, n in was_p.items()
+                       if n >= XTK_MIN_PEOPLE > max(ppl.get(t, 0), now_p.get(t, 0))), reverse=True)
+        if gone and cmp_ok:
+            st.markdown("**▼ Dropped off the list** (people in the last 7 full days, before → now): " + ", ".join(f"{t} {a}→{b}" for a, b, t in gone[:25]))
+        with st.expander(f"All {len(top)} tickers and who named them", expanded=False):
+            who = cur.groupby(["ticker", "who"])["posts"].sum()
+            table = []
+            for r in top.itertuples():
+                w = who[r.ticker].sort_values(ascending=False)
+                table.append(([(f"<b>{r.ticker}</b>", ""), (r.people, "font-weight:bold;"), (f"{r.chg:+d}" if cmp_ok else "–", ""),
+                               (r.status or "–", ""), (r.posts, ""),
+                               (", ".join(f"@{h} ({n})" for h, n in w.items()), "white-space:normal;text-align:left;color:#aaa;")], "#1a1a1a"))
+            st.markdown(_ivx_table_html(["Ticker", "People 7d", "vs 7 days before", "Status", "Posts 7d", "Who (posts)"], table),
+                        unsafe_allow_html=True)
+
+    def _when(ts):
+        return f"{datetime.datetime.fromtimestamp(ts, _XTK_ET):%d %b %H:%M} ET" if ts else "never"
+    quiet, unread = sorted(read_any - set(cur["who"])), sorted(set(XTK_ACCOUNTS) - read_any)
+    st.caption(
+        f"Last read {_when(state['last'])}, saved to GitHub {_when(state['saved'])}. Last 7 days (New York calendar days, today included): all "
+        f"posts read for {len(read_full)} of {n_acc} accounts, only posts with an image for {len(read_any - read_full)}"
+        + (f", not read: {', '.join(unread)}" if unread else "") + ". "
+        f"Counts $TICKER and known symbols in capitals in people's own posts; reposts, the text of quoted posts, tickers shown only inside a "
+        f"chart image, and replies to other people are not in it. A mention is attention, not a buy signal: a warning about a ticker "
+        f"counts too. ▲ / ▼ = at least 2 people more / fewer in the last 7 full days (without today) than in the 7 before; the total is heating or "
+        f"cooling at ±{XTK_HEAT_PCT}% mentions, so holiday weeks also look like cooling."
+        + (f" No ticker named this week by: {', '.join(quiet)}." if quiet else ""))
+
+
+st.markdown("---")
+st.markdown(f"#### 🐦 Tickers named on X <span style='color:#888;font-size:12px;'>by at least {XTK_MIN_PEOPLE} of {len(XTK_ACCOUNTS)} "
+            f"followed traders in the last {XTK_WINDOW} days · FxTwitter API</span>", unsafe_allow_html=True)
+try:
+    _xtk_start(_xtk_state(), _ivx_repo_cfg())
+    # own fragment: it refreshes itself while the reader runs, without rerunning the whole page
+    st.fragment(_xtk_render, run_every=15 if _xtk_state()["running"] else None)()
+except Exception as _xtk_e:
+    st.warning(f"X ticker tracker unavailable right now: {type(_xtk_e).__name__}: {str(_xtk_e)[:150]}")
