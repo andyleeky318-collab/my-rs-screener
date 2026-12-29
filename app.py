@@ -21683,7 +21683,17 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-_lazy_exposure_today = datetime.date.today()
+def _lazy_exposure_trading_date():
+    """Last US trading day in the price data (latest SPY bar), like KQ_Breakout_Healthy.txt (29 Dec 2026).
+    Before: the calendar day of the run in UTC, which gave rows for weekends, holidays and days that had not traded yet."""
+    _spy_df = ticker_dfs_shared.get("SPY") if isinstance(ticker_dfs_shared, dict) else None
+    _spy_close = _spy_df["Close"].dropna() if _spy_df is not None and "Close" in _spy_df else None
+    if _spy_close is not None and len(_spy_close):
+        return pd.Timestamp(_spy_close.index[-1]).date()
+    return datetime.datetime.now(ZoneInfo("America/New_York")).date()
+
+
+_lazy_exposure_today = _lazy_exposure_trading_date()
 timed(
     "save_lazy_exposure_snapshot_github",
     save_lazy_exposure_snapshot_github,
@@ -28827,7 +28837,8 @@ def _amv_snapshot():
     add(hist, lambda: _amv_line("Regime score", _amv_trio(_amv_g("_rsc"))))
     # ---- GitHub history files ----------------------------------------------------
     add(hist, lambda: _amv_line("Lazy Exposure score (lazy_exposure_history)", _amv_trio(_amv_prior_plus_today(
-        load_lazy_exposure_history_github(), "date", "score", _amv_g("composite_score")))))
+        (lambda d: d[d["date"] < _lazy_exposure_today.isoformat()])(load_lazy_exposure_history_github()),   # its rows carry the trading day
+        "date", "score", _amv_g("composite_score")))))
     add(hist, lambda: _amv_line("Breakout Health score (breakout_health_history)", _amv_trio(_amv_prior_plus_today(
         _amv_g("_bh_hist_df"), "date", "avg_score", _amv_g("_bh_agg_score")))))
     add(hist, lambda: (lambda rows: ("Risk Mode ON/OFF, last 10 sessions oldest->newest (risk_env.txt): "
@@ -30547,6 +30558,61 @@ def _xtk_fig(fig, height, title):
     return fig
 
 
+TML_TOP_GROUPS = 30                    # a "top" group is ranked 1..30 in one of the two industry RS tables
+
+
+def _tml_top_groups():                 # used by this section (red border) and by the TML alert section (blue glow)
+    """{ticker: ["group #rank (table)", ...]} for the groups ranked 1..TML_TOP_GROUPS in the main table or the Rank-Then-Blend table."""
+    out = {}
+    for name, label in (("df_main", "Industry RS"), ("_nrs_df", "Rank-Then-Blend")):
+        table = globals().get(name)
+        if table is None or not len(table) or "Current Rank" not in table:
+            continue
+        for ind, rank in zip(table["Industry"], table["Current Rank"]):
+            if 1 <= rank <= TML_TOP_GROUPS:
+                for t in dict.fromkeys(INDUSTRIES.get(ind, [])):
+                    out.setdefault(t, []).append(f"{ind} #{int(rank)} ({label})")
+    return out
+
+
+# Ticker badge, two independent signals: gold background = not in KNOWN_STOCKS, red border = group in the top TML_TOP_GROUPS of
+# either industry RS table. Neither = plain text.
+_XTK_LISTED = {t.replace("-", ".") for t in KNOWN_STOCKS}            # the tracker writes BRK.B, KNOWN_STOCKS BRK-B
+_XTK_TOP = {}                          # {ticker: its top groups}, filled below on every run of the page
+
+
+def _xtk_look(ticker):
+    """(background, text color, border color, border width) of a ticker's badge, or None for plain text."""
+    new, top = ticker not in _XTK_LISTED, ticker in _XTK_TOP
+    if not (new or top):
+        return None
+    return ("#FFD700", "#000000") if new else ("#1e1e1e", "#efefef"), ("#FF0000", 2) if top else ("#B8860B", 1)
+
+
+def _xtk_badge(ticker, text=None):
+    """HTML of a ticker, as a badge when it has one; hovering shows its top groups."""
+    look, text = _xtk_look(ticker), text or ticker
+    if not look:
+        return text
+    (bg, ink), (edge, width) = look
+    tip = _ivx_html.escape(" | ".join(_XTK_TOP.get(ticker, [])), quote=True)
+    return (f"<span title='{tip}' style='background:{bg};border:{width}px solid {edge};color:{ink};font-weight:bold;border-radius:4px;"
+            f"padding:1px 6px;white-space:nowrap;'>{text}</span>")
+
+
+def _xtk_badge_axis(fig, names):
+    """The same badges on the ticker axis of a chart. The label below a badge stays, invisible, so that the margin still fits."""
+    looks = {t: _xtk_look(t) for t in names}
+    fig.update_yaxes(tickmode="array", tickvals=names, ticktext=[
+        f"<span style='color:rgba(0,0,0,0)'>{t}</span>" if looks[t] else t for t in names])
+    for t, look in looks.items():
+        if look:
+            (bg, ink), (edge, width) = look
+            fig.add_annotation(x=0, xref="paper", xanchor="right", xshift=-2, y=t, yref="y", yanchor="middle", text=f"<b>{t}</b>",
+                               showarrow=False, font=dict(color=ink, size=11), bgcolor=bg, bordercolor=edge, borderwidth=width,
+                               borderpad=1, hovertext="<br>".join(_XTK_TOP.get(t, [])) or None)
+
+
 def _xtk_render():
     state, cfg = _xtk_state(), _ivx_repo_cfg()
     _xtk_start(state, cfg)
@@ -30645,6 +30711,10 @@ def _xtk_render():
         fig = _xtk_fig(fig, 90 + 22 * len(show), f"Most named tickers, last 7 days: number of people (top {len(show)} of {len(top)})")
         fig.update_xaxes(range=[0, show["people"].max() * 1.2], showticklabels=False)
         fig.update_yaxes(showgrid=False, tickfont=dict(color=XTK_INK, size=12), type="category")
+        _xtk_badge_axis(fig, list(show["ticker"]))
+        no_rank = [n for n in ("Industry RS", "Rank-Then-Blend") if not any(g.endswith(f"({n})") for gs in _XTK_TOP.values() for g in gs)]
+        st.caption(f"Gold background = not in KNOWN_STOCKS · red border = its industry group is in the top {TML_TOP_GROUPS} of either industry RS table"
+                   + (f" (⚠️ no ranks on this run from: {', '.join(no_rank)})" if no_rank else ""))
         st.plotly_chart(fig, width="stretch", key="xtk_top")
     elif len(read_any) >= 0.8 * n_acc:
         st.info(f"No ticker was named by {XTK_MIN_PEOPLE} or more people in the last 7 days.")
@@ -30695,18 +30765,20 @@ def _xtk_render():
             hovertemplate="<b>%{y}</b>, %{x|%a %d %b}<br>%{z} people<extra></extra>"))
         fig = _xtk_fig(fig, 110 + 20 * len(names), f"People naming each ticker, day by day{kind} (blank = nobody)")
         fig.update_yaxes(showgrid=False, tickfont=dict(color=XTK_INK), type="category")
+        _xtk_badge_axis(fig, names)
         st.plotly_chart(fig, width="stretch", key="xtk_heat")
 
         gone = sorted(((int(n), int(now_p.get(t, 0)), t) for t, n in was_p.items()
                        if n >= XTK_MIN_PEOPLE > max(ppl.get(t, 0), now_p.get(t, 0))), reverse=True)
         if gone and cmp_ok:
-            st.markdown("**▼ Dropped off the list** (people in the last 7 full days, before → now): " + ", ".join(f"{t} {a}→{b}" for a, b, t in gone[:25]))
+            st.markdown("**▼ Dropped off the list** (people in the last 7 full days, before → now): "
+                        + ", ".join(f"{_xtk_badge(t)} {a}→{b}" for a, b, t in gone[:25]), unsafe_allow_html=True)
         with st.expander(f"All {len(top)} tickers and who named them", expanded=False):
             who = cur.groupby(["ticker", "who"])["posts"].sum()
             table = []
             for r in top.itertuples():
                 w = who[r.ticker].sort_values(ascending=False)
-                table.append(([(f"<b>{r.ticker}</b>", ""), (r.people, "font-weight:bold;"), (f"{r.chg:+d}" if cmp_ok else "–", ""),
+                table.append(([(_xtk_badge(r.ticker, f"<b>{r.ticker}</b>"), ""), (r.people, "font-weight:bold;"), (f"{r.chg:+d}" if cmp_ok else "–", ""),
                                (r.status or "–", ""), (r.posts, ""),
                                (", ".join(f"@{h} ({n})" for h, n in w.items()), "white-space:normal;text-align:left;color:#aaa;")], "#1a1a1a"))
             st.markdown(_ivx_table_html(["Ticker", "People 7d", "vs 7 days before", "Status", "Posts 7d", "Who (posts)"], table),
@@ -30730,6 +30802,7 @@ st.markdown("---")
 st.markdown(f"#### 🐦 Tickers named on X <span style='color:#888;font-size:12px;'>by at least {XTK_MIN_PEOPLE} of {len(XTK_ACCOUNTS)} "
             f"followed traders in the last {XTK_WINDOW} days · FxTwitter API</span>", unsafe_allow_html=True)
 try:
+    _XTK_TOP = {_XTK_ALIAS.get(t, t).replace("-", "."): g for t, g in _tml_top_groups().items()}
     _xtk_start(_xtk_state(), _ivx_repo_cfg())
     # own fragment: it refreshes itself while the reader runs, without rerunning the whole page
     st.fragment(_xtk_render, run_every=15 if _xtk_state()["running"] else None)()
@@ -30747,8 +30820,7 @@ except Exception as _xtk_e:
 # Reuses ticker_dfs_shared and the _ns4_ functions; no price download.  The full KY values are computed only for stocks that pass the quick checks.
 # ==============================================================================
 TML_RS_LEVELS_URL = "https://raw.githubusercontent.com/Fred6725/rs-log/main/output/RSRATING.csv"
-TML_TOP_GROUPS = 30                    # blue glow: the stock's group is ranked 1..30 in one of the two industry RS tables
-TML_GLOW = "border:1px solid #378ADD; box-shadow:0 0 5px 2px #378ADD;"
+TML_GLOW = "border:1px solid #378ADD; box-shadow:0 0 5px 2px #378ADD;"       # group in the top TML_TOP_GROUPS: _tml_top_groups(), above
 
 
 def _tml_parse_levels(text):
@@ -30826,20 +30898,6 @@ def compute_tml_alert(stocks_list, data_key, levels, _ticker_dfs, _benchmark_df)
         except Exception:
             continue
     return sorted(out, key=lambda r: (-r["rs"], r["ticker"]))
-
-
-def _tml_top_groups():
-    """{ticker: ["group #rank (table)", ...]} for the groups ranked 1..TML_TOP_GROUPS in the main table or the Rank-Then-Blend table."""
-    out = {}
-    for name, label in (("df_main", "Industry RS"), ("_nrs_df", "Rank-Then-Blend")):
-        table = globals().get(name)
-        if table is None or not len(table) or "Current Rank" not in table:
-            continue
-        for ind, rank in zip(table["Industry"], table["Current Rank"]):
-            if 1 <= rank <= TML_TOP_GROUPS:
-                for t in dict.fromkeys(INDUSTRIES.get(ind, [])):
-                    out.setdefault(t, []).append(f"{ind} #{int(rank)} ({label})")
-    return out
 
 
 st.markdown("---")
