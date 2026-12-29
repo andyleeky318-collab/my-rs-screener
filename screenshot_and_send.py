@@ -190,7 +190,6 @@ SECTION_KEYWORDS = [
     "Lazy Charts",
     "Breakdown of Characters",
     "Stage 2 vs Stage 4",
-    "Test Time",
     "CurSir Market Monitor — Breadth & Industry Momentum",
     "Statistically strong",
     #"Secular Bull Bear",
@@ -213,6 +212,8 @@ SECTION_KEYWORDS = [
     "Extreme-IV Option-Selling Screener",
     "as one chart",                         # group candle chart (GROUP_CHART_NAME in app.py)
     "Tickers named on X",
+    "⏱ Test Time",                          # last section of app.py = the "page fully loaded" signal below; the
+                                            # emoji keeps text such as "latest time" from matching too early
 ]
 
 # The very last section to appear on the page. Its presence anywhere in the

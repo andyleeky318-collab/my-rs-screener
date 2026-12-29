@@ -23800,45 +23800,6 @@ if _lazy_chart_alerts:
 # except Exception as _qmf_e:
 #     st.warning(f"Mini Alpha Factor Rank error: {_qmf_e}")
 
-# ── Timing Summary ───────────────────────────────────────────────────────────
-st.markdown("---")
-st.markdown("#### ⏱ Test Time")
-
-if _timing_log:
-    industry_rows = {k: v for k, v in _timing_log.items() if k.startswith("RS+Cloud")}
-    main_rows     = {k: v for k, v in _timing_log.items() if not k.startswith("RS+Cloud")}
-
-    timing_records = [{"Function": k, "Time (s)": f"{v/1000:.2f}"}
-                      for k, v in main_rows.items()]
-
-    if timing_records:
-        st.dataframe(
-            pd.DataFrame(timing_records),
-            use_container_width=False,
-            width=350,
-            hide_index=True
-        )
-
-    if industry_rows:
-        total_rs_ms = sum(industry_rows.values())
-        with st.expander(f"RS+Cloud per industry — {len(industry_rows)} groups, total {total_rs_ms/1000:.2f}s"):
-            industry_records = [
-                {"Industry": k.replace("RS+Cloud [", "").replace("]", ""),
-                 "Time (s)": f"{v/1000:.2f}"}
-                for k, v in industry_rows.items()
-            ]
-            st.dataframe(
-                pd.DataFrame(industry_records),
-                use_container_width=False,
-                width=350,
-                hide_index=True
-            )
-
-    total_ms = sum(_timing_log.values())
-    total_s = total_ms / 1000
-    total_str = f"{int(total_s // 60)}m {total_s % 60:.2f}s" if total_s >= 60 else f"{total_s:.2f}s"
-    st.caption(f"Total measured wall-clock time: **{total_str}** across {len(_timing_log)} tracked calls")
-
 # ==============================================================================
 # MARKET MONITOR — breadth & industry momentum (Kelileo-CUP-style methodology).
 # Independent section, read-only, additive. Own data path:
@@ -30766,3 +30727,44 @@ try:
     st.fragment(_xtk_render, run_every=15 if _xtk_state()["running"] else None)()
 except Exception as _xtk_e:
     st.warning(f"X ticker tracker unavailable right now: {type(_xtk_e).__name__}: {str(_xtk_e)[:150]}")
+
+# ── Timing Summary ───────────────────────────────────────────────────────────
+# Keep this the LAST section of the page: it then covers every timed() call above, and screenshot_and_send.py waits
+# for its title (last entry of SECTION_KEYWORDS) as the sign that the whole page has rendered.
+st.markdown("---")
+st.markdown("#### ⏱ Test Time")
+
+if _timing_log:
+    industry_rows = {k: v for k, v in _timing_log.items() if k.startswith("RS+Cloud")}
+    main_rows     = {k: v for k, v in _timing_log.items() if not k.startswith("RS+Cloud")}
+
+    timing_records = [{"Function": k, "Time (s)": f"{v/1000:.2f}"}
+                      for k, v in main_rows.items()]
+
+    if timing_records:
+        st.dataframe(
+            pd.DataFrame(timing_records),
+            use_container_width=False,
+            width=350,
+            hide_index=True
+        )
+
+    if industry_rows:
+        total_rs_ms = sum(industry_rows.values())
+        with st.expander(f"RS+Cloud per industry — {len(industry_rows)} groups, total {total_rs_ms/1000:.2f}s"):
+            industry_records = [
+                {"Industry": k.replace("RS+Cloud [", "").replace("]", ""),
+                 "Time (s)": f"{v/1000:.2f}"}
+                for k, v in industry_rows.items()
+            ]
+            st.dataframe(
+                pd.DataFrame(industry_records),
+                use_container_width=False,
+                width=350,
+                hide_index=True
+            )
+
+    total_ms = sum(_timing_log.values())
+    total_s = total_ms / 1000
+    total_str = f"{int(total_s // 60)}m {total_s % 60:.2f}s" if total_s >= 60 else f"{total_s:.2f}s"
+    st.caption(f"Total measured wall-clock time: **{total_str}** across {len(_timing_log)} tracked calls")
