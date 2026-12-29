@@ -30736,6 +30736,138 @@ try:
 except Exception as _xtk_e:
     st.warning(f"X ticker tracker unavailable right now: {type(_xtk_e).__name__}: {str(_xtk_e)[:150]}")
 
+# ==============================================================================
+# TML ALERT (added 29 Dec 2026) - the stocks for which the 'TML' alertcondition of the KY script (tv_pine_script_1230) is true:
+#     baseCond2 and (leader_cond or tml_cond)
+#   baseCond2   = price $20 - 3,000, 50-day dollar volume >= $50M, ADR 2.95 - 8.05 %, above the 50 and 200 SMA
+#   leader_cond = RS line at a 250-bar high today or on 2+ of the last 30 bars, RS rating >= 90, and (Minervini 8 of 8 or RS line above its 21 EMA)
+#   tml_cond    = KY score >= 90 on 69.5 % of the last 126 days (simple or weighted), RS rating >= 90
+# RS rating: the script's own formula with the same 7 levels it reads through request.seed (RSRATING.csv of the rs-log project, one 1 KB file, once
+# an hour).  When that file can not be read: the percentile rating of the KY v1 New Strategies section.
+# Reuses ticker_dfs_shared and the _ns4_ functions; no price download.  The full KY values are computed only for stocks that pass the quick checks.
+# ==============================================================================
+TML_RS_LEVELS_URL = "https://raw.githubusercontent.com/Fred6725/rs-log/main/output/RSRATING.csv"
+TML_TOP_GROUPS = 30                    # blue glow: the stock's group is ranked 1..30 in one of the two industry RS tables
+TML_GLOW = "border:1px solid #378ADD; box-shadow:0 0 5px 2px #378ADD;"
+
+
+def _tml_parse_levels(text):
+    """RSRATING.csv -> the 7 score levels for RS 99 / 90 / 70 / 50 / 30 / 10 / 1 (highest first); ValueError when it looks different."""
+    levels = []
+    for line in sorted(x for x in text.splitlines() if x[:8].isdigit()):          # by date, as the script collects them
+        v = float(line.split(",")[4])
+        if v > 0 and v not in levels:
+            levels.append(v)
+    if len(levels) != 7 or levels != sorted(levels, reverse=True):
+        raise ValueError(f"unexpected RS levels: {levels[:8]}")
+    return levels
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _tml_rs_levels():
+    r = requests.get(TML_RS_LEVELS_URL, timeout=5)
+    r.raise_for_status()
+    return _tml_parse_levels(r.text)
+
+
+def _tml_rating(score, levels):
+    """The script's totalRsRating (1..99, not rounded) for a totalRsScore."""
+    if score != score:
+        return float("nan")
+    if score >= levels[0]:
+        return 99.0
+    if score <= levels[6]:
+        return 1.0
+    for hi, lo, up, dn, w in zip(levels, levels[1:], (98, 89, 69, 49, 29, 9), (90, 70, 50, 30, 10, 2), (0.33, 2.1, 0, 0, 0, 0)):
+        if score >= lo:
+            x = min(score + (score - lo) * w, hi - 1)
+            k1, k2 = lo / dn, (hi - 1) / up
+            k3 = (k1 - k2) / (hi - 1 - lo)
+            return min(max(x / (k1 - k3 * (score - lo)), dn), up)
+    return 1.0
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def compute_tml_alert(stocks_list, data_key, levels, _ticker_dfs, _benchmark_df):
+    """[{ticker, rs, leader, tml}] on the last bar, strongest RS first.  data_key only keys the cache; levels = None -> percentile rating."""
+    bench = _benchmark_df["Close"].astype(float).ffill()
+    if bench.index.tz is not None:
+        bench.index = bench.index.tz_localize(None)
+    dfs = {}
+    for t in stocks_list:
+        d = _ticker_dfs.get(t)
+        if d is None or len(d) < 253:                                  # the RS score needs 252 bars of history
+            continue
+        d = d[["Open", "High", "Low", "Close", "Volume"]].astype(float)
+        if d.index.tz is not None:
+            d = d.tz_localize(None)
+        dfs[t] = d
+    pct = None if levels else _ns4_rs_ratings({t: d["Close"] for t, d in dfs.items()}, bench)
+
+    def perf(c):
+        return sum(w * c.iloc[-1] / c.iloc[-1 - n] for w, n in zip(NS4_RS_WEIGHTS, NS4_RS_LAGS))
+
+    out = []
+    for t, d in dfs.items():
+        try:
+            tail = d.iloc[-210:]                                        # quick checks first: price, volume, ADR, 50 / 200 SMA, RS >= 90
+            if not base_cond2_series(tail["Close"], tail["High"], tail["Low"], tail["Volume"]).iloc[-1]:
+                continue
+            if levels:
+                score = perf(d["Close"]) / perf(bench.reindex(d.index).ffill()) * 100
+                rating = pd.Series(_tml_rating(score, levels), index=d.index[-1:])
+            else:
+                rating = pct[t].dropna().iloc[-1:]
+            if not len(rating) or rating.index[-1] != d.index[-1] or not rating.iloc[-1] >= NS4_MIN_RS:
+                continue
+            k = _ns4_ky_frame(d, bench, rating).iloc[-1]
+            if bool(k["baseCond2"]) and (bool(k["leader"]) or bool(k["tml"])):
+                out.append({"ticker": t, "rs": float(rating.iloc[-1]), "leader": bool(k["leader"]), "tml": bool(k["tml"])})
+        except Exception:
+            continue
+    return sorted(out, key=lambda r: (-r["rs"], r["ticker"]))
+
+
+def _tml_top_groups():
+    """{ticker: ["group #rank (table)", ...]} for the groups ranked 1..TML_TOP_GROUPS in the main table or the Rank-Then-Blend table."""
+    out = {}
+    for name, label in (("df_main", "Industry RS"), ("_nrs_df", "Rank-Then-Blend")):
+        table = globals().get(name)
+        if table is None or not len(table) or "Current Rank" not in table:
+            continue
+        for ind, rank in zip(table["Industry"], table["Current Rank"]):
+            if 1 <= rank <= TML_TOP_GROUPS:
+                for t in dict.fromkeys(INDUSTRIES.get(ind, [])):
+                    out.setdefault(t, []).append(f"{ind} #{int(rank)} ({label})")
+    return out
+
+
+st.markdown("---")
+try:
+    _tml_known = tuple(sorted(t for t in dict.fromkeys(KNOWN_STOCKS) if t in ticker_dfs_shared and len(ticker_dfs_shared[t])))
+    _tml_key = tuple((t, str(ticker_dfs_shared[t].index[-1])[:10], float(ticker_dfs_shared[t]["Close"].iloc[-1])) for t in _tml_known)
+    try:
+        _tml_levels = _tml_rs_levels()
+    except Exception:
+        _tml_levels = None
+    _tml_rows = timed("compute_tml_alert", compute_tml_alert, _tml_known, _tml_key, _tml_levels, ticker_dfs_shared, benchmark_df_shared)
+    _tml_groups = _tml_top_groups()
+    _ns4_header("🎖 TML Alert (TV 1230)", [r["ticker"] for r in _tml_rows],
+                f"Leader or TML with RS 90+, $20+, $50M+ volume, ADR 2.95-8.05%, above 50 & 200 SMA · blue glow = group in the top {TML_TOP_GROUPS} "
+                f"of either industry RS table ({sum(r['ticker'] in _tml_groups for r in _tml_rows)}) · strongest RS first")
+    if _tml_rows:
+        st.markdown('<div style="line-height:2.3;">' + "".join(
+            f'<div class="ticker-badge" style="margin:2px 6px;{TML_GLOW if r["ticker"] in _tml_groups else ""}" title="'
+            + _ivx_html.escape(" + ".join(n for n, on in (("Leader", r["leader"]), ("TML", r["tml"])) if on) + f" | RS {r['rs']:.0f}"
+                           + "".join(f" | {g}" for g in _tml_groups.get(r["ticker"], [])), quote=True)
+            + f'">{r["ticker"]}</div>' for r in _tml_rows) + "</div>", unsafe_allow_html=True)
+    else:
+        st.caption("No stock meets the TML alert conditions on the last bar.")
+    if _tml_levels is None:
+        st.caption("⚠️ The RS levels TradingView uses could not be read; RS is a percentile rank here and the list can differ more from TradingView.")
+except Exception as _tml_e:
+    st.warning(f"TML alert section unavailable right now: {type(_tml_e).__name__}: {str(_tml_e)[:150]}")
+
 # ── Timing Summary ───────────────────────────────────────────────────────────
 # Keep this the LAST section of the page: it then covers every timed() call above, and screenshot_and_send.py waits
 # for its title (last entry of SECTION_KEYWORDS) as the sign that the whole page has rendered.
