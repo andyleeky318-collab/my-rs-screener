@@ -9639,21 +9639,26 @@ except Exception as _spc_e:
 #   Universe: KNOWN_STOCKS from the shared cached download (no new daily fetch).  The only new fetch is 5-minute bars (60 days) for the
 #   few gap candidates that pass every daily rule (the 09:30-09:35 opening-range high and the projected-volume curve).
 #   KY values ported from the backtest engine (kycore/ky/ky_indicator.py, pine.py, rs_rating.py):
-#     Minervini count (c_8 = RS rating > 70, RS rating = percentile of KNOWN_STOCKS - TradingView uses seed data, so it can differ),
+#     Minervini count (c_8 = RS rating > 80, RS rating = percentile of KNOWN_STOCKS - TradingView uses seed data, so it can differ),
 #     KY score (score7 = live gap result on the last bar), TML, 50 SMA rising, strucCond3, ADR %, ATR(14) (RMA), extension in ATR.
+#   Rules of TradingBot MY_TVSCRIPT/tv_pine_script_1230 since 29 Dec 2026: strucCond3 = Leader, TML or Minervini 8 of 8, all with RS >= 90,
+#     50 SMA rising, < 4 ATR above it; $50M+ (was 8 of 8 / TML / 7 of 8 with score >= 90, < 4.1 ATR, $20M+).  One deliberate difference:
+#     Gap Hold also lists gaps that HELD; the Pine alert fires on recovered ones only.
 #   Market gates (RS group, index drop, distribution days, KQ) are NOT applied: the trading bots apply them.
 #     Gap PEG          gapped >= 5 % today (open vs yesterday's close), today's high above the 09:30-09:35 high, volume >= 3x the
 #                      50-day average (projected volume during the session), yesterday's baseCond2 + strucCond3 without its extension part
 #     Gap Hold         yesterday was D+5 of a >= 3 % gap (gap day up on the day, gap-day low >= 3 % above the prior day's high) that held (no close below the gap-day close) or recovered (broke the gap-day low,
 #                      closed back above the gap-day close); today's high above the 09:30-09:35 high; yesterday's baseCond2 + strucCore
 #     Undercut & Rally the latest swing low (pivot 5/5) 8-40 bars back was undercut in the last 3 days and today closes back above it for
-#                      the first time; baseCond2, strucCond3; risk (stop = 3-day low - 0.10) 0.5 % .. min(8 %, max(ADR %, ATR %)) and <= ADR %
-#     Bottom Hunt      close below the 50 SMA with a wick / hammer / doji / value-trap candle; price 20-3000, $20M+, ADR 2.95-8.05,
+#                      the first time; baseCond2, strucCond3; risk (stop = 3-day low - 0.10) above 0 %, up to min(8 %, max(ADR %, ATR %)) and <= ADR %
+#     Bottom Hunt      close below the 50 SMA with a wick / hammer / doji / value-trap candle; price 20-3000, $50M+, ADR 2.95-8.05,
 #                      extension from the 50 SMA < -4 ATR
 # ==============================================================================
 NS4_RS_LAGS = (63, 126, 189, 252)
 NS4_RS_WEIGHTS = (0.4, 0.2, 0.2, 0.2)
 NS4_MIN_RS_UNIVERSE = 50
+NS4_MIN_RS = 90               # Leader, TML and Minervini 8 of 8 all need this RS rating (Pine 1230, 29 Dec 2026)
+NS4_MIN_DOLLAR_VOL_M = 50     # this section only; the other sections keep $20M (base_cond2_series / LIQ_MIN_DOLLAR_VOL_M)
 NS4_ET = ZoneInfo("America/New_York")
 
 
@@ -9837,7 +9842,7 @@ def _ns4_ky_frame(df, bench_close, rs_rating):
     hi260, lo260 = h.rolling(260, min_periods=260).max(), l.rolling(260, min_periods=260).min()
     cs = [(c > x["sma150"]) & (c > x["sma200"]), x["sma150"] > x["sma200"], x["sma200"] > x["sma200"].shift(22),
           (x["sma50"] > x["sma150"]) & (x["sma50"] > x["sma200"]), c > x["sma50"], ((c / lo260) - 1) * 100 >= 25,
-          (1 - (c / hi260)) * 100 <= 25, rs > 70]
+          (1 - (c / hi260)) * 100 <= 25, rs > 80]
     x["count"] = sum(s.astype(int) for s in cs)
     # Weinstein stage vs the S&P 500 (score part 2)
     rsme = c / b
@@ -9873,10 +9878,13 @@ def _ns4_ky_frame(df, bench_close, rs_rating):
     healthy = (score >= 90).astype(float)
     x["tml"] = (_ns4_wma(healthy * 100.0, 126) >= 69.5) | (healthy.rolling(126, min_periods=126).sum() / 126 * 100 >= 69.5)
     x["ma50Rising"] = (x["sma50"] > x["sma50"].shift(1)) & (x["sma50"].shift(1) > x["sma50"].shift(2))
-    count8_or_tml = (x["count"] == 8) | x["tml"] | ((x["count"] == 7) & (x["score"] >= 90))
-    x["strucCore"] = count8_or_tml & x["ma50Rising"]
-    x["strucCond3"] = x["strucCore"] & (x["atrMultiple"] < 4.1)
-    x["baseCond2"] = base_cond2_series(c, h, l, v)
+    # Pine 1230: Leader, TML or Minervini 8 of 8, each with RS rating >= 90.  Leader = the RS line at a 250-bar high today or on 2+ of the
+    # last 30 bars, and (8 of 8 or the RS line above its 21-day EMA)
+    rs_high = rsme >= rsme.rolling(250, min_periods=250).max()
+    x["leader"] = (rs_high | (rs_high.astype(int).rolling(30, min_periods=1).sum() >= 2)) & ((x["count"] == 8) | (rsme > r[21]))
+    x["strucCore"] = (x["leader"] | x["tml"] | (x["count"] == 8)) & (rs >= NS4_MIN_RS) & x["ma50Rising"]
+    x["strucCond3"] = x["strucCore"] & (x["atrMultiple"] < 4)
+    x["baseCond2"] = base_cond2_series(c, h, l, v) & (x["dollarVolM"] >= NS4_MIN_DOLLAR_VOL_M)
     return x
 
 
@@ -9908,14 +9916,14 @@ def compute_ns4_daily(stocks_list, data_key, _ticker_dfs, _benchmark_df):
             # ---- setups on raw prices first; the full KY frame (Minervini count, score, TML, strucCond3, baseCond2) only when one is found
             # Gap PEG: gapped >= 5 % today
             peg_setup = c[i - 1] > 0 and (o[i] / c[i - 1] - 1) * 100 >= 5
-            # Gap Hold: yesterday (j = i - 1) was D+5 of a >= 3 % gap (prior close 20-3000, $20M+) that held / recovered
+            # Gap Hold: yesterday (j = i - 1) was D+5 of a >= 3 % gap (prior close 20-3000, $50M+) that held / recovered
             gh = None
             j = i - 1
             if j >= 6:
                 gd, pc = j - 5, j - 6                                                    # gap day D and the close before it
                 vma_pc = k["vol_ma50"].iat[pc]
                 if (c[pc] > 0 and (o[gd] / c[pc] - 1) * 100 >= 3 and 20 <= c[pc] < 3000
-                        and vma_pc == vma_pc and vma_pc * c[pc] >= 20e6
+                        and vma_pc == vma_pc and vma_pc * c[pc] >= NS4_MIN_DOLLAR_VOL_M * 1e6
                         and c[gd] > c[pc]                                                # D0 % change (close vs prior close) is positive
                         and l[gd] >= h[pc] * 1.03):                                      # D0 low is at least 3 % above the prior day's high
                     broke = l[j - 4:j + 1].min() < l[gd]
@@ -9950,10 +9958,10 @@ def compute_ns4_daily(stocks_list, data_key, _ticker_dfs, _benchmark_df):
                                        "vol_ma50": k["vol_ma50"].iat[i], "high": h[i], "date": d.index[i]})
                 if gh and base[i - 1] and score_core[i - 1]:
                     out["gh"].append(gh)
-                # Undercut & Rally filters: baseCond2, strucCond3; risk 0.5 % .. min(8 %, max(ADR %, ATR %)) and <= ADR %
+                # Undercut & Rally filters: baseCond2, strucCond3; risk above 0 %, up to min(8 %, max(ADR %, ATR %)) and <= ADR %
                 if uc:
                     risk, atr_pct = uc["risk_pct"], k["atr"].iat[i] / c[i] * 100
-                    if (base[i] and bool(k["strucCond3"].iat[i]) and risk >= 0.5
+                    if (base[i] and bool(k["strucCond3"].iat[i]) and risk > 0
                             and risk <= min(8, max(adr[i], atr_pct)) and risk <= adr[i]):
                         out["uc"].append(uc)
 
@@ -9967,7 +9975,7 @@ def compute_ns4_daily(stocks_list, data_key, _ticker_dfs, _benchmark_df):
             hammer = rng > 0 and under and low10 and lw >= 2 * body and uw <= body and (c[i] - l[i]) / rng >= 2.0 / 3
             doji = rng > 0 and under and low10 and body / rng < 0.10 and lw / rng > 0.5
             vtrap = am < -4 and c[i] > o[i] and c[i] > c[i - 1]
-            crit = (20 <= c[i] < 3000 and k["dollarVolM"].iat[i] >= 20 and 2.95 <= adr[i] < 8.05 and am < -4)
+            crit = (20 <= c[i] < 3000 and k["dollarVolM"].iat[i] >= NS4_MIN_DOLLAR_VOL_M and 2.95 <= adr[i] < 8.05 and am < -4)
             if (wick or hammer or doji or vtrap) and crit:
                 kinds = "".join(s for s, f in (("W", wick), ("H", hammer), ("D", doji), ("V", vtrap)) if f)
                 out["bh"].append({"ticker": t, "kinds": kinds, "ext_atr": float(am), "stop": l[i] - 0.10})
@@ -10095,7 +10103,7 @@ try:
     st.markdown(
         "<h4>🆕 KY v1 New Strategies "
         "<span style='color:#888; font-size:12px; font-weight:normal;'>"
-        "(same rules as the KY Pine v1 screening alerts NS Gap_PEG / NS Gap_Hold / NS Undercut_Rally / NS Bottom_Hunt · "
+        "(rules of Pine script 1230: strucCond3 = Leader, TML or Minervini 8 of 8, all RS 90+, under 4 ATR above a rising 50 SMA · $50M+ · "
         #"KNOWN_STOCKS · market gates (RS group, index drop, distribution days, KQ) are applied by the bots, not here · "
         "during the session the close rules use the current price)</span></h4>",
         unsafe_allow_html=True,
@@ -10122,7 +10130,7 @@ try:
 
     _ns4_header("🟡 Undercut & Rally", [s for s, _, _ in _ns4_uc],
                 "swing low (pivot 5/5) 8–40 bars back undercut in the last 3 days · first close back above it today · "
-                "baseCond2 + strucCond3 · risk (3-day low − 0.10) 0.5% to min(8%, max(ADR%, ATR%)) and ≤ ADR% · suffix = risk %, undercut %")
+                "baseCond2 + strucCond3 · risk (3-day low − 0.10) up to min(8%, max(ADR%, ATR%)) and ≤ ADR% · suffix = risk %, undercut %")
     if _ns4_uc:
         st.markdown("".join(setup_badge(s, extra_suffix=f"{rk:.1f}% u{u:.1f}%") for s, rk, u in _ns4_uc), unsafe_allow_html=True)
     else:
@@ -10130,14 +10138,14 @@ try:
 
     _ns4_header("🔵 Bottom Hunt", [s for s, _, _ in _ns4_bh],
                 "close below the 50 SMA · wick (W) / hammer (H) / doji (D) / value trap (V) · "
-                "ADR 2.95–8.05% · extension from the 50 SMA < −4 ATR · suffix = candle, extension in ATR")
+                "$50M+ · ADR 2.95–8.05% · extension from the 50 SMA < −4 ATR · suffix = candle, extension in ATR")
     if _ns4_bh:
         st.markdown("".join(setup_badge(s, extra_suffix=f"{kd} {e:.1f}") for s, kd, e in _ns4_bh), unsafe_allow_html=True)
     else:
         st.info("None")
     st.caption(
-        "RS rating inside the Minervini count = percentile of KNOWN_STOCKS (TradingView uses its own seed data), so strucCond3 can "
-        "differ from the chart for borderline stocks. Gap Hold needs yesterday to be D+5 of the gap; Gap PEG / Gap Hold also need "
+        "RS rating = percentile of KNOWN_STOCKS (TradingView uses its own seed data), so the RS 90 minimum and strucCond3 can "
+        "differ from the chart for borderline stocks. Gap Hold also lists gaps that held; the TradingView alert fires on recovered ones only. It needs yesterday to be D+5 of the gap; Gap PEG / Gap Hold also need "
         "today's high above the first 5-minute bar's high."
     )
 except Exception as _ns4_e:
