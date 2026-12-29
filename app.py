@@ -28432,8 +28432,21 @@ except Exception as _spyrsi_e:
 # "Holding" = the strategy's own paper position on each stock (filled where the engine fills: open below the limit -> open,
 # else the low trades 0.1 % of the setup close below it -> the limit), so the exit / stop badges show stocks the rules would hold.
 # Stocks only: the ETFs in KNOWN_STOCKS are left out, as in the engine run (416 stocks).
+# Drug makers and biotech are left out too, except an allow list (added 29 Dec 2026, app only: see _SAMR_BLOCKED).
 # ==============================================================================
 # _SAMR_ETFS is defined further up (before the Choppy / Oversold boxes, which use it too).
+
+# Block list, SetupAlpha MR only (added 29 Dec 2026): drug makers and biotech never become a setup, so they are not in the badges and not in
+# setupalpha_mr_setups.txt (alpaca2 buys only from that file). A failed trial or an FDA rejection can halve the price overnight.
+# Same rules as <bot>/stock_block_list.txt of the 4 TradingBot bots, but a separate copy: change both. ALLOW always wins.
+_SAMR_BLOCK_GROUPS = ("MEDICAL-BIOMED/BTH", "MEDICAL-ETHICAL DRGS")     # names exactly as in INDUSTRIES
+_SAMR_BLOCK = frozenset("".split())                                     # single tickers to block, e.g. "NVO BMY"
+_SAMR_ALLOW = frozenset((
+    "LLY JNJ ABBV MRK PFE AMGN GILD REGN VRTX "                         # large drug makers
+    "MRNA "                                                             # biotech, allowed on purpose
+    "TEM ILMN TWST TXG Q "                                              # in these groups but not mainly drug makers
+    "IBB XBI").split())                                                 # ETFs (left out of the scan anyway, see _SAMR_ETFS)
+_SAMR_BLOCKED = frozenset({t for g in _SAMR_BLOCK_GROUPS for t in INDUSTRIES.get(g, ())} | _SAMR_BLOCK) - _SAMR_ALLOW
 
 
 def _samr_naive(df):
@@ -28518,7 +28531,7 @@ def _samr_scan(_ticker_dfs, data_key):
     last_day = master[-1]
     tails, single = {}, {}                                  # stocks whose dates are SPY's last n dates: done together
     for sym, raw in _ticker_dfs.items():
-        if sym in _SAMR_ETFS or sym.startswith("^") or raw is None or len(raw) < 260:
+        if sym in _SAMR_ETFS or sym in _SAMR_BLOCKED or sym.startswith("^") or raw is None or len(raw) < 260:
             continue
         try:
             df = _samr_naive(raw)[["Open", "High", "Low", "Close", "Volume"]].astype(float)
@@ -28677,7 +28690,10 @@ try:
     _samr_dfs = _samr_download(_samr_syms)
     if "SPY" not in _samr_dfs or "QQQ" not in _samr_dfs:
         raise ValueError("SPY / QQQ prices not downloaded")
-    _samr_key = f"{_samr_naive(_samr_dfs['SPY']).index[-1]}|{len(_samr_dfs)}"
+    _samr_key = f"{_samr_naive(_samr_dfs['SPY']).index[-1]}|{len(_samr_dfs)}|{','.join(sorted(_SAMR_BLOCKED))}"
+    _samr_no_group = [g for g in _SAMR_BLOCK_GROUPS if g not in INDUSTRIES]
+    if _samr_no_group:                                   # a renamed group would block nothing without a word
+        st.warning(f"SetupAlpha MR block list: group not found in INDUSTRIES: {', '.join(_samr_no_group)}")
     _samr_day, _samr_set, _samr_ex, _samr_st, _samr_n, _samr_spy = _samr_scan(_samr_dfs, _samr_key)
     _samr_ok = _samr_spy < 50
     st.markdown("---")
@@ -28711,7 +28727,7 @@ try:
                "your free slots allow, 10 % of the account each; most limits do not fill. Exit and stop use each stock's own "
                "paper position (filled where the backtest would fill); if you hold it at a different price, use your own "
                "entry for the stop (a close more than 10 % below it). Prices are not dividend-adjusted, as on TradingView "
-               "and in the backtest.")
+               f"and in the backtest. Drug makers and biotech are left out ({len(_SAMR_BLOCKED)} stocks), except an allow list.")
     timed("save_setupalpha_mr_setups_to_public_repo", _samr_persist, _samr_day, _samr_set, _samr_n, _samr_spy)
 except Exception as _samr_e:
     st.warning(f"SetupAlpha MR badges unavailable right now: {_samr_e}")
