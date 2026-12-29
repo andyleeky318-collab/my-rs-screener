@@ -152,6 +152,8 @@ SECTION_KEYWORDS = [
     #"Retry AI Analysis",
     "True Market Leader",
     "PPP = Opportunity",
+    "Downtrend Line Breakout =",
+    "KY v1 New Strategies",
     "RS NH B4 Price = Opportunity",
     #"Gapper Earning Drift = Opportunity",
     "Early Bull = buyable",
@@ -189,7 +191,7 @@ SECTION_KEYWORDS = [
     "Breakdown of Characters",
     "Stage 2 vs Stage 4",
     "Test Time",
-    "Breadth & Industry Momentum",
+    "CurSir Market Monitor — Breadth & Industry Momentum",
     "Statistically strong",
     #"Secular Bull Bear",
     "Rank-Then-Blend Comp RS",
@@ -197,12 +199,11 @@ SECTION_KEYWORDS = [
     "Bull vs Bear by Avg $ Volume tier",
     "Gap Tracker",
     "Calm in Turbulence",
-    "KY v1 New Strategies",
     "Risk Mode",
-    "Theme Analysis Terminal",
+    "SetupFactor Theme Analysis Terminal",
     "Theme to analyse",
-    "Breadth Tiers & Risk-On Ratios",
-    "Regime Score, Dispersion & Titanic Warning",
+    "SetupFactor Breadth Tiers & Risk-On Ratios",
+    "SetupFactor Regime Score, Dispersion & Titanic Warning",
     "Correction Tracker",
     "SPY RSI(2)",
     "AI Market Verdict",
@@ -607,6 +608,15 @@ BADGE_PAGE_SKIP = [
     "Reddit",
     "Most Mentioned Tickers",
     "Secular Bull Bear",
+    "Calm in Turbulence",
+]
+# Titles with a count but never any ticker badges (chart / calendar / table only):
+# not listed as "No tickers today" when their count is 0.
+BADGE_PAGE_NO_TICKERS = [
+    "Long Bottom Wick Cluster",
+    "Pullback Setup Quality",
+    "Upcoming Earnings",
+    "Lazy Table",
 ]
 BADGE_PAGE_WIDTHS     = range(1100, 2001, 150)  # widen until the page is not too tall to read
 BADGE_PAGE_MAX_ASPECT = 1.4                     # height / width
@@ -614,9 +624,10 @@ BADGE_PAGE_MAX_ASPECT = 1.4                     # height / width
 # Walks titles and badges in page order; each badge belongs to the last title
 # above it. Returns null in frames that don't hold the app itself.
 COLLECT_BADGES_JS = r"""
-([startText, skip]) => {
+([startText, skip, noTickers]) => {
   const root = document.querySelector('[data-testid="stMain"]') || document.body;
   const H = 'h1,h2,h3,h4,h5,h6';
+  const ZERO = /\(0(\s*(=|\+|vs|\.\.\.)\s*0?)*\)/;
   const clean = el => {
     const c = el.cloneNode(true);
     const br = c.querySelector('br');
@@ -665,34 +676,37 @@ COLLECT_BADGES_JS = r"""
   return {
     css: [...document.querySelectorAll('style')].map(s => s.textContent)
           .filter(t => t.includes('.ticker-badge')).join('\n'),
-    sections: kept.filter(s => s.badges.length),
-    empty: kept.filter(s => !s.badges.length && s.title.includes('(0)'))
-               .map(s => s.title.replace(/\s*\(0\)/, '')),
+    // a section without badges is kept when its own count is zero: (0), (0 vs 0), (0 = 0 + 0), (0 + ... + 0)
+    sections: kept.filter(s => s.badges.length || (ZERO.test(s.title) &&
+      !noTickers.some(k => s.title.includes(k)) &&
+      // "Engulfing = HL" only repeats the total of its 2x and 3x rows
+      !(s.title.includes('Engulfing = HL') && kept.some(o => o.title.startsWith('2x Engulfing'))))),
   };
 }
 """
 
 
 def collect_strategy_badges(page):
-    """Return {css, sections, empty} from whichever frame holds the app, or None."""
+    """Return {css, sections} from whichever frame holds the app, or None."""
     for frame in page.frames:
         try:
-            data = frame.evaluate(COLLECT_BADGES_JS, [BADGE_PAGE_START, BADGE_PAGE_SKIP])
+            data = frame.evaluate(COLLECT_BADGES_JS, [BADGE_PAGE_START, BADGE_PAGE_SKIP, BADGE_PAGE_NO_TICKERS])
         except Exception:
             continue
-        if data and data["sections"]:
+        if data and any(s["badges"] for s in data["sections"]):
             return data
     return None
 
 
+EMPTY_ROW = '<span class="e">No tickers today</span>'
+
+
 def build_badge_page_html(data):
     rows = "".join(
-        f'<div class="t">{html.escape(s["title"])}</div><div class="b">{"".join(s["badges"])}</div>'
+        f'<div class="t">{html.escape(s["title"])}</div>'
+        f'<div class="b">{"".join(s["badges"]) or EMPTY_ROW}</div>'
         for s in data["sections"]
     )
-    empty = ""
-    if data["empty"]:
-        empty = f'<p class="e">No tickers today: {html.escape(" · ".join(data["empty"]))}</p>'
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><style>
 {data["css"]}
 body {{ margin:0; padding:14px 16px; background:#0e1117; color:#fafafa;
@@ -703,10 +717,10 @@ h1 {{ font-size:20px; margin:0 0 8px; }}
 .t {{ font-size:14px; font-weight:600; line-height:1.25; padding-right:12px; overflow-wrap:anywhere; }}
 .b {{ display:flex; flex-wrap:wrap; gap:5px 6px; align-content:flex-start; }}
 .b > div {{ margin:0 !important; font-size:13px !important; }}
-.e {{ border-top:1px solid #30363d; margin:0; padding-top:8px; font-size:13px; color:#9aa0a6; }}
+.e {{ font-size:13px; color:#9aa0a6; }}
 </style></head><body>
 <h1>{BADGE_PAGE_CAPTION} — {date.today().strftime('%d %b %Y')}</h1>
-<div class="g">{rows}</div>{empty}
+<div class="g">{rows}</div>
 </body></html>"""
 
 
