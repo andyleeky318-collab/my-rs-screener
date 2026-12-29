@@ -26533,7 +26533,7 @@ except Exception as _ns4_e:
 # RISK MODE CHECKLIST — 0.25% / 0.5% RISK PER TRADE (added 11 Dec 2026)
 #
 # Eight market checks, each "met" or "not met"; the score is how many are met.
-#   ON  (risk_env.txt "yes") when the score reaches RISK_ENV_ON_SCORE (6 of 8);
+#   ON  (risk_env.txt "yes") when the score reaches RISK_ENV_ON_SCORE (7 of 8; was 6 until 28 Dec 2026);
 #   once ON it stays ON until the score falls to RISK_ENV_OFF_SCORE (4) or below
 #   (the previous trading day's line in risk_env.txt is the memory).
 # A check whose data is missing counts as NOT met (fail-safe).
@@ -26560,7 +26560,7 @@ except Exception as _ns4_e:
 # soft-fail; never affects any other section.
 # ==============================================================================
 RISK_ENV_PUBLIC_FILEPATH = "risk_env.txt"
-RISK_ENV_ON_SCORE = 6
+RISK_ENV_ON_SCORE = 7
 RISK_ENV_OFF_SCORE = 4
 RISK_ENV_REGIME_MIN = 60.0
 RISK_ENV_VIX_MAX = 20.0
@@ -28340,10 +28340,10 @@ try:
     _spyrsi_pct = float((_spyrsi < 50).mean() * 100)
     _spyrsi_c = "#00e676" if _spyrsi_pct > 50 else "#FF6B6B"
     st.markdown("---")
-    st.markdown("<div style='font-size:1.5rem;font-weight:600;margin:12px 0 4px;'>SPY RSI(2) "
+    st.markdown("#### SPY RSI(2) "
                 f"<span style='color:{_spyrsi_c};'>({_spyrsi_pct:.0f}% below 50)</span> "
                 "<span style='color:#888;font-size:12px;font-weight:normal;'>last 60 trading days · "
-                f"latest {_spyrsi.iloc[-1]:.1f}</span></div>", unsafe_allow_html=True)
+                f"latest {_spyrsi.iloc[-1]:.1f}</span>", unsafe_allow_html=True)
     _spyrsi_fig = go.Figure(go.Scatter(x=_spyrsi.index, y=_spyrsi, name="RSI(2)",
                                        line=dict(color="#378ADD", width=1.6)))
     _spyrsi_fig.add_hline(y=50, line=dict(color="#FFD54F", width=1, dash="dash"))
@@ -28988,9 +28988,9 @@ try:
             break
         _kqo_days += 1
     st.markdown("---")
-    st.markdown("<div style='font-size:14px;font-weight:bold;margin:12px 0 4px;'>KQ condition odds (QQQ) "
+    st.markdown("#### KQ condition odds (QQQ) "
                 f"<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
-                f"{pd.Timestamp(_kqo_s.index[-1]).strftime('%d %b %Y')} · from every run of the Nasdaq-100, 1985-2026</span></div>",
+                f"{pd.Timestamp(_kqo_s.index[-1]).strftime('%d %b %Y')} · from every run of the Nasdaq-100, 1985-2026</span>",
                 unsafe_allow_html=True)
     _kqo_col = {"cond1": "#00e676", "cond2": "#FFB74D", "cond3": "#FF5252"}[_kqo_cond]
     if _kqo_cond == "cond2":
@@ -30226,8 +30226,9 @@ try:
     if len(_grpc) < 60:
         raise ValueError(f"only {len(_grpc)} days of prices")
     _grpc_cl = _grpc["Close"]
-    _grpc_lines = (("21 EMA", _grpc_cl.ewm(span=21, adjust=False).mean(), "#e3b341"),
-                   ("50 SMA", _grpc_cl.rolling(50).mean(), "#58a6ff"), ("200 SMA", _grpc_cl.rolling(200).mean(), "#bc8cff"))
+    _grpc_lines = (("21 EMA", _grpc_cl.ewm(span=21, adjust=False).mean(), "#2f81f7", 1),         # blue
+                   ("50 SMA", _grpc_cl.rolling(50).mean(), "#ff69b4", 2),                        # pink
+                   ("200 SMA", _grpc_cl.rolling(200).mean(), "#b07242", 3))                      # brown
     _grpc_v = _grpc.iloc[-GROUP_CHART_DAYS:]
     _grpc_chg = (_grpc_cl.iloc[-1] / _grpc_cl.iloc[-2] - 1) * 100
     _grpc_hi = (_grpc_cl.iloc[-1] / _grpc_v["High"].max() - 1) * 100
@@ -30239,9 +30240,9 @@ try:
         x=_grpc_v.index, open=_grpc_v["Open"], high=_grpc_v["High"], low=_grpc_v["Low"], close=_grpc_v["Close"], name="Group",
         increasing=dict(line=dict(color="#26a641", width=1), fillcolor="#26a641"),
         decreasing=dict(line=dict(color="#f85149", width=1), fillcolor="#f85149"), showlegend=False))
-    for _grpc_l, _grpc_s, _grpc_col in _grpc_lines:
+    for _grpc_l, _grpc_s, _grpc_col, _grpc_w in _grpc_lines:
         _grpc_fig.add_trace(go.Scatter(x=_grpc_v.index, y=_grpc_s.reindex(_grpc_v.index), name=_grpc_l, mode="lines",
-                                       line=dict(color=_grpc_col, width=1.3)))
+                                       line=dict(color=_grpc_col, width=_grpc_w)))
     _grpc_fig = _tsf_layout(_grpc_fig, 480, f"{GROUP_CHART_NAME}, daily, past year")
     _grpc_gaps = pd.bdate_range(_grpc_v.index[0], _grpc_v.index[-1]).difference(_grpc_v.index)     # holidays
     _grpc_fig.update_xaxes(rangeslider_visible=False, rangebreaks=[dict(bounds=["sat", "mon"]), dict(values=list(_grpc_gaps))])

@@ -98,8 +98,8 @@ EXTRA_SCREENSHOTS = [
      "Stockbee", 3, True, "Primary Breadth Indicators"),
     ("https://docs.google.com/spreadsheets/d/1ZkNk5A5nPQGGSK00eAOlroGmJi2wVHPwdz3LAYAVb7U/edit?gid=0#gid=0",
      "Market Monitor Traffic Light", 8, False, None),
-    ("https://stockcharts.com/sc3/ui/?s=%24USHL5",
-     "$USHL5", 8, False, None),
+    #("https://stockcharts.com/sc3/ui/?s=%24USHL5",
+    # "$USHL5", 8, False, None),
     ("https://fullstackinvestor.co/dashboard",
      "Market Dashboard", 8, False, None),
     # ("https://stockcharts.com/freecharts/candleglance.html?SPY,XLY,XLC,XLK,XLI,XLB,XLE,XLP,XLV,XLU,XLF|C|B14|1",
@@ -206,7 +206,9 @@ SECTION_KEYWORDS = [
     "Correction Tracker",
     "SPY RSI(2)",
     "AI Market Verdict",
-    "Holding: not above the 5 SMA yet",
+    #"Holding: not above the 5 SMA yet",
+    #"KQ condition odds",
+    "Breadth Gates for the Trading Bots",
     "Extreme-IV Option-Selling Screener",
     "as one chart",                         # group candle chart (GROUP_CHART_NAME in app.py)
 ]
