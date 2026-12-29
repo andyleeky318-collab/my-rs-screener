@@ -20066,6 +20066,8 @@ LEVERAGED_ETF_MAP = {
     "AMZU": ("AMZN", "bull"), "AMZD": ("AMZN", "bear"), "AMZZ": ("AMZN", "bull"),
     "MSFU": ("MSFT", "bull"), "MSFD": ("MSFT", "bear"), "MSFL": ("MSFT", "bull"),
     "AAPU": ("AAPL", "bull"), "AAPD": ("AAPL", "bear"),
+    "ANTO": ("ANT", "bull"),  "ANTD": ("ANT", "bear"),
+    "ANUU": ("ANT", "bull"),  "ANDD": ("ANT", "bear"),  "ANTT": ("ANT", "bull"),
     "PLTU": ("PLTR", "bull"), "PLTD": ("PLTR", "bear"), "PTIR": ("PLTR", "bull"), "PLTG": ("PLTR", "bull"),
     "NFLU": ("NFLX", "bull"), "NFLD": ("NFLX", "bear"), "NFXL": ("NFLX", "bull"),
     "AVL":  ("AVGO", "bull"), "AVGG": ("AVGO", "bull"),
