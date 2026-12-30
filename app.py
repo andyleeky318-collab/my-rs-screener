@@ -11591,7 +11591,7 @@ if volatility_hits:
         )
     )
 else:
-    st.info("No tickers with volatility Z-score ≥ 2 today.")
+    st.info("None")
 
 st.write("")
 if not volatility_hist.empty:
@@ -24436,13 +24436,13 @@ def render_market_monitor():
 
     b = breadth.dropna(subset=["mom_pct"])
     if b.empty:
-        st.info("CurSir Market Monitor: not enough history yet.")
+        st.info("CurSir — Market Monitor: not enough history yet.")
         return
     last, prev = b.iloc[-1], (b.iloc[-2] if len(b) > 1 else None)
     asof = b.index[-1].strftime("%Y-%m-%d")
 
     st.markdown(
-        f"#### 🧭 CurSir Market Monitor — Breadth & Industry Momentum "
+        f"#### 🧭 CurSir — Market Monitor Breadth & Industry Momentum "
         f"<span style='color:#888;font-size:12px;'>(close {asof} · US common + ADR, no ETF · "
         f"≥&#36;5 · ≥300k sh · sample {int(last['sample']):,})</span>",
         unsafe_allow_html=True,
@@ -24623,7 +24623,7 @@ st.markdown("---")
 try:
     render_market_monitor()
 except Exception as _mm_e:
-    st.warning(f"CurSir Market Monitor unavailable right now: {_mm_e}")
+    st.warning(f"CurSir — Market Monitor unavailable right now: {_mm_e}")
 
 
 # ==============================================================================
@@ -27308,7 +27308,7 @@ try:
     if not _tsf_themes:
         raise ValueError("no theme data available")
 
-    st.markdown("#### 🧭 SetupFactor Theme Analysis Terminal "
+    st.markdown("#### 🧭 SetupFactor - Theme Analysis Terminal "
                 "<span style='color:#888;font-size:12px;'>(equal-weight themes vs S&P 500 · "
                 f"{len(_tsf_themes)} themes · data to {_tsf_bench_close.index[-1]:%d %b %Y})</span>",
                 unsafe_allow_html=True)
@@ -27769,7 +27769,7 @@ try:
         + (f" Skipped: {', '.join(_tsf_errs[:8])}{'…' if len(_tsf_errs) > 8 else ''}." if _tsf_errs else "")
     )
 except Exception as _tsf_e:
-    st.warning(f"SetupFactor Theme Analysis Terminal unavailable right now: {_tsf_e}")
+    st.warning(f"SetupFactor - Theme Analysis Terminal unavailable right now: {_tsf_e}")
 
 
 # ==============================================================================
@@ -27808,7 +27808,7 @@ def _tsf_atr_ext(d, ma_len=50, atr_len=14):
 
 
 st.markdown("---")
-st.markdown("#### 🌡️ SetupFactor Breadth Tiers & Risk-On Ratios "
+st.markdown("#### 🌡️ SetupFactor - Breadth Tiers & Risk-On Ratios "
             "<span style='color:#888;font-size:12px;'>(KNOWN_STOCKS universe · ideas from The Setup Factory)</span>",
             unsafe_allow_html=True)
 
@@ -28095,7 +28095,7 @@ def _tsf_disp_corr(_ticker_dfs, data_key, win=21):
 
 
 st.markdown("---")
-st.markdown("#### 🧮 SetupFactor Regime Score, Dispersion & Titanic Warning "
+st.markdown("#### 🧮 SetupFactor - Regime Score, Dispersion & Titanic Warning "
             "<span style='color:#888;font-size:12px;'>(ideas from The Setup Factory · reconstruction, not backtested)</span>",
             unsafe_allow_html=True)
 
@@ -28678,8 +28678,23 @@ def _samr_download(symbols):
     return out
 
 
+# Small gap between the subtitles and the badges of SetupAlpha MR and the choppy-market dip list: the page default is 1rem, and
+# the copy button makes the subtitle row 38px high (the negative margin takes the empty part back)
+st.markdown("""
+    <style>
+    div.st-key-samr_rows, div.st-key-samr_rows > div[data-testid="stVerticalBlock"],
+    div.st-key-dip_rows, div.st-key-dip_rows > div[data-testid="stVerticalBlock"] {
+        gap: 0.15rem !important;
+    }
+    div.st-key-samr_rows div[data-testid="stHorizontalBlock"], div.st-key-dip_rows div[data-testid="stHorizontalBlock"] {
+        margin-bottom: -14px;
+    }
+    </style>
+    """, unsafe_allow_html=True)
+
+
 def _samr_badges(items, border, bg, color):
-    html = "<div style='display:flex;flex-wrap:wrap;gap:6px;padding:12px 4px;'>"
+    html = "<div style='display:flex;flex-wrap:wrap;gap:6px;padding:2px 4px 26px;'>"
     for sym, sub in items:
         html += (f'<div class="ticker-badge" style="background-color:{bg};border:1px solid {border};">'
                  f'<span style="color:{color};font-weight:bold;">{sym}</span>'
@@ -28703,28 +28718,29 @@ try:
                 "<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
                 f"{_samr_day.strftime('%d %b %Y')} · 10 slots × 10 % · during market hours this bar is not final</span></div>",
                 unsafe_allow_html=True)
-    render_section_header_with_copy(
-        lambda: st.markdown(f"**Setup: buy limit tomorrow at the lower band ({len(_samr_set)})** "
-                            f"<span style='color:{'#00e676' if _samr_ok else '#FF6B6B'};font-size:12px;'>"
-                            f"SPY RSI(2) {_samr_spy:.1f} {'< 50: orders allowed' if _samr_ok else '≥ 50: the strategy places no orders today'}"
-                            f"</span>", unsafe_allow_html=True),
-        [x[0] for x in _samr_set])
-    if _samr_set:
-        st.markdown(_samr_badges([(s, f"lim {lm:.2f} ({(lm / cl - 1) * 100:+.1f}%) · RSI2 {r:.0f} · #{k + 1}")
-                                  for k, (s, lm, cl, r, sc) in enumerate(_samr_set)],
-                                 "#FF9800", "#3a2600", "#FFB74D"), unsafe_allow_html=True)
-    render_section_header_with_copy(
-        lambda: st.markdown(f"**Exit: RSI2 > 70, sell at tomorrow's open ({len(_samr_ex)})**"),
-        [x[0] for x in _samr_ex])
-    if _samr_ex:
-        st.markdown(_samr_badges([(s, f"RSI2 {r:.0f} · {(cl / en - 1) * 100:+.1f}%") for s, en, cl, r in _samr_ex],
-                                 "#00C853", "#0f2d1a", "#69F0AE"), unsafe_allow_html=True)
-    render_section_header_with_copy(
-        lambda: st.markdown(f"**Stop: closed 10 % below the entry, sell at tomorrow's open ({len(_samr_st)})**"),
-        [x[0] for x in _samr_st])
-    if _samr_st:
-        st.markdown(_samr_badges([(s, f"RSI2 {r:.0f} · {(cl / en - 1) * 100:+.1f}%") for s, en, cl, r in _samr_st],
-                                 "#FF5252", "#3a0f0f", "#FF8A80"), unsafe_allow_html=True)
+    with st.container(key="samr_rows"):
+        render_section_header_with_copy(
+            lambda: st.markdown(f"**Setup: buy limit tomorrow at the lower band ({len(_samr_set)})** "
+                                f"<span style='color:{'#00e676' if _samr_ok else '#FF6B6B'};font-size:12px;'>"
+                                f"SPY RSI(2) {_samr_spy:.1f} {'< 50: orders allowed' if _samr_ok else '≥ 50: the strategy places no orders today'}"
+                                f"</span>", unsafe_allow_html=True),
+            [x[0] for x in _samr_set])
+        if _samr_set:
+            st.markdown(_samr_badges([(s, f"lim {lm:.2f} ({(lm / cl - 1) * 100:+.1f}%) · RSI2 {r:.0f} · #{k + 1}")
+                                      for k, (s, lm, cl, r, sc) in enumerate(_samr_set)],
+                                     "#FF9800", "#3a2600", "#FFB74D"), unsafe_allow_html=True)
+        render_section_header_with_copy(
+            lambda: st.markdown(f"**Exit: RSI2 > 70, sell at tomorrow's open ({len(_samr_ex)})**"),
+            [x[0] for x in _samr_ex])
+        if _samr_ex:
+            st.markdown(_samr_badges([(s, f"RSI2 {r:.0f} · {(cl / en - 1) * 100:+.1f}%") for s, en, cl, r in _samr_ex],
+                                     "#00C853", "#0f2d1a", "#69F0AE"), unsafe_allow_html=True)
+        render_section_header_with_copy(
+            lambda: st.markdown(f"**Stop: closed 10 % below the entry, sell at tomorrow's open ({len(_samr_st)})**"),
+            [x[0] for x in _samr_st])
+        if _samr_st:
+            st.markdown(_samr_badges([(s, f"RSI2 {r:.0f} · {(cl / en - 1) * 100:+.1f}%") for s, en, cl, r in _samr_st],
+                                     "#FF5252", "#3a0f0f", "#FF8A80"), unsafe_allow_html=True)
     st.caption("Setups are ranked by Close / Close[200] (#1 = highest): with 10 slots, place limits for the best-ranked ones "
                "your free slots allow, 10 % of the account each; most limits do not fill. Exit and stop use each stock's own "
                "paper position (filled where the backtest would fill); if you hold it at a different price, use your own "
@@ -28733,6 +28749,88 @@ try:
     timed("save_setupalpha_mr_setups_to_public_repo", _samr_persist, _samr_day, _samr_set, _samr_n, _samr_spy)
 except Exception as _samr_e:
     st.warning(f"SetupAlpha MR badges unavailable right now: {_samr_e}")
+
+# ==============================================================================
+# CHOPPY-MARKET RSI(2) DIP LIST (added 20 Dec 2026)
+# Dip list: stocks in KNOWN_STOCKS (ETFs left out), close > $20, 50-day average volume x close >= $20M,
+#   close > 200 SMA and Wilder RSI(2) < 10 -> buy at the next open; sell at the next open after a close above
+#   the 5 SMA (the backtest engine's chop_rsi2 rule, at stock level). Same unadjusted prices as SetupAlpha MR.
+#   Positions are this list's own paper trades (last 60 sessions), not your account. Display-only and soft-fail.
+# ==============================================================================
+def _dip_scan(dfs, etfs):
+    """-> (last date, buys [(sym, close, rsi2, dvol $M)], holds [(sym, entry date, entry, close)], sells [(sym, entry, close, days)])."""
+    buys, holds, sells, last = [], [], [], None
+    for t, df0 in dfs.items():
+        if t in etfs or t not in KNOWN_STOCKS or df0 is None or len(df0) < 210:
+            continue
+        df = _samr_naive(df0)
+        c, o = df["Close"].astype(float), df["Open"].astype(float)
+        v = df["Volume"].astype(float) if "Volume" in df else pd.Series(np.nan, index=df.index)
+        s200, s5, rsi = c.rolling(200).mean(), c.rolling(5).mean(), _samr_rsi(c, 2)
+        dv = v.rolling(50).mean() * c
+        setup = ((c > s200) & (rsi < 10) & (c > 20) & (dv >= 20e6)).to_numpy()
+        above5 = (c > s5).to_numpy()
+        n = len(c)
+        last = df.index[-1] if last is None or df.index[-1] > last else last
+        in_tr, ent_i = False, None
+        for i in range(max(n - 60, 200), n - 1):     # a close at bar i acts at the open of bar i + 1
+            if in_tr:
+                if i >= ent_i and above5[i]:
+                    in_tr = False
+            elif setup[i]:
+                in_tr, ent_i = True, i + 1
+        # last bar decisions
+        if in_tr:
+            ent_px = float(o.iloc[ent_i])
+            if above5[-1]:
+                sells.append((t, ent_px, float(c.iloc[-1]), n - ent_i))   # days held incl. today
+            else:
+                holds.append((t, df.index[ent_i], ent_px, float(c.iloc[-1])))
+        elif setup[-1]:
+            buys.append((t, float(c.iloc[-1]), float(rsi.iloc[-1]), float(dv.iloc[-1]) / 1e6))
+    buys.sort(key=lambda x: x[2])
+    return last, buys, holds, sells
+
+
+try:
+    _dip_dfs = globals().get("_samr_dfs")
+    if not _dip_dfs:
+        _dip_dfs = _samr_download(tuple(sorted({t for t in KNOWN_STOCKS if t not in _SAMR_ETFS} | {"SPY", "QQQ"})))
+    _dip_last, _dip_buys, _dip_holds, _dip_sells = _dip_scan(_dip_dfs, _SAMR_ETFS)
+    _dip_chop = globals().get("_mkt_chop")
+    _dip_chop_txt = ("" if not _dip_chop else
+                     ("<span style='color:#ffd600;'>SPY is choppy (box lit): this is the strategy to use</span>"
+                      if _dip_chop["on"] else
+                      "<span style='color:#888;'>SPY is not in a box: breakout strategies are fine, this list is optional</span>"))
+    st.markdown("---")
+    st.markdown("<div style='font-size:1.5rem;font-weight:600;margin:12px 0 4px;'>Choppy market: RSI(2) dip buys "
+                "<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
+                f"{pd.Timestamp(_dip_last).strftime('%d %b %Y')} · close &gt; $20, $vol ≥ $20M, close &gt; 200 SMA, "
+                f"RSI(2) &lt; 10; sell on a close &gt; 5 SMA</span></div>"
+                f"<div style='font-size:14px;margin:0 0 4px;'>{_dip_chop_txt}</div>", unsafe_allow_html=True)
+    with st.container(key="dip_rows"):
+        render_section_header_with_copy(
+            lambda: st.markdown(f"**Buy at tomorrow's open ({len(_dip_buys)})**"), [x[0] for x in _dip_buys])
+        if _dip_buys:
+            st.markdown(_samr_badges([(s, f"RSI2 {r:.0f} · {cl:.2f} · ${dv:,.0f}M") for s, cl, r, dv in _dip_buys],
+                                     "#FFD600", "#3a3200", "#FFEA00"), unsafe_allow_html=True)
+        render_section_header_with_copy(
+            lambda: st.markdown(f"**Sell at tomorrow's open: closed above the 5 SMA ({len(_dip_sells)})**"),
+            [x[0] for x in _dip_sells])
+        if _dip_sells:
+            st.markdown(_samr_badges([(s, f"{(cl / en - 1) * 100:+.1f}% · {d}d") for s, en, cl, d in _dip_sells],
+                                     "#00C853", "#0f2d1a", "#69F0AE"), unsafe_allow_html=True)
+        render_section_header_with_copy(
+            lambda: st.markdown(f"**Holding: not above the 5 SMA yet ({len(_dip_holds)})**"), [x[0] for x in _dip_holds])
+        if _dip_holds:
+            st.markdown(_samr_badges([(s, f"since {pd.Timestamp(d).strftime('%d %b')} · {(cl / en - 1) * 100:+.1f}%")
+                                      for s, d, en, cl in _dip_holds],
+                                     "#90A4AE", "#1e2a30", "#CFD8DC"), unsafe_allow_html=True)
+    st.caption("Index-level test (SPY 2018-2026): 68 % winners, about +0.5 % per trade, in the market about 1 day in 8. "
+               "Positions here are this list's own paper trades (bought at the open after the setup), not your account. "
+               "Prices are not dividend-adjusted, as on TradingView.")
+except Exception as _dip_e:
+    st.warning(f"RSI(2) dip list unavailable right now: {_dip_e}")
 
 # ==============================================================================
 # 🧠 AI MARKET VERDICT — TODAY + WEEK-OVER-WEEK (added 20 Dec 2026)
@@ -28928,87 +29026,6 @@ try:
                "Re-runs once per trading day, or when the Lazy Exposure verdict, Risk Mode score or regime changes.")
 except Exception as _amv_e:
     st.warning(f"AI Market Verdict unavailable right now: {_amv_e}")
-
-# ==============================================================================
-# CHOPPY-MARKET RSI(2) DIP LIST (added 20 Dec 2026)
-# Dip list: stocks in KNOWN_STOCKS (ETFs left out), close > $20, 50-day average volume x close >= $20M,
-#   close > 200 SMA and Wilder RSI(2) < 10 -> buy at the next open; sell at the next open after a close above
-#   the 5 SMA (the backtest engine's chop_rsi2 rule, at stock level). Same unadjusted prices as SetupAlpha MR.
-#   Positions are this list's own paper trades (last 60 sessions), not your account. Display-only and soft-fail.
-# ==============================================================================
-def _dip_scan(dfs, etfs):
-    """-> (last date, buys [(sym, close, rsi2, dvol $M)], holds [(sym, entry date, entry, close)], sells [(sym, entry, close, days)])."""
-    buys, holds, sells, last = [], [], [], None
-    for t, df0 in dfs.items():
-        if t in etfs or t not in KNOWN_STOCKS or df0 is None or len(df0) < 210:
-            continue
-        df = _samr_naive(df0)
-        c, o = df["Close"].astype(float), df["Open"].astype(float)
-        v = df["Volume"].astype(float) if "Volume" in df else pd.Series(np.nan, index=df.index)
-        s200, s5, rsi = c.rolling(200).mean(), c.rolling(5).mean(), _samr_rsi(c, 2)
-        dv = v.rolling(50).mean() * c
-        setup = ((c > s200) & (rsi < 10) & (c > 20) & (dv >= 20e6)).to_numpy()
-        above5 = (c > s5).to_numpy()
-        n = len(c)
-        last = df.index[-1] if last is None or df.index[-1] > last else last
-        in_tr, ent_i = False, None
-        for i in range(max(n - 60, 200), n - 1):     # a close at bar i acts at the open of bar i + 1
-            if in_tr:
-                if i >= ent_i and above5[i]:
-                    in_tr = False
-            elif setup[i]:
-                in_tr, ent_i = True, i + 1
-        # last bar decisions
-        if in_tr:
-            ent_px = float(o.iloc[ent_i])
-            if above5[-1]:
-                sells.append((t, ent_px, float(c.iloc[-1]), n - ent_i))   # days held incl. today
-            else:
-                holds.append((t, df.index[ent_i], ent_px, float(c.iloc[-1])))
-        elif setup[-1]:
-            buys.append((t, float(c.iloc[-1]), float(rsi.iloc[-1]), float(dv.iloc[-1]) / 1e6))
-    buys.sort(key=lambda x: x[2])
-    return last, buys, holds, sells
-
-
-try:
-    _dip_dfs = globals().get("_samr_dfs")
-    if not _dip_dfs:
-        _dip_dfs = _samr_download(tuple(sorted({t for t in KNOWN_STOCKS if t not in _SAMR_ETFS} | {"SPY", "QQQ"})))
-    _dip_last, _dip_buys, _dip_holds, _dip_sells = _dip_scan(_dip_dfs, _SAMR_ETFS)
-    _dip_chop = globals().get("_mkt_chop")
-    _dip_chop_txt = ("" if not _dip_chop else
-                     ("<span style='color:#ffd600;'>SPY is choppy (box lit): this is the strategy to use</span>"
-                      if _dip_chop["on"] else
-                      "<span style='color:#888;'>SPY is not in a box: breakout strategies are fine, this list is optional</span>"))
-    st.markdown("---")
-    st.markdown("<div style='font-size:1.5rem;font-weight:600;margin:12px 0 4px;'>Choppy market: RSI(2) dip buys "
-                "<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
-                f"{pd.Timestamp(_dip_last).strftime('%d %b %Y')} · close &gt; $20, $vol ≥ $20M, close &gt; 200 SMA, "
-                f"RSI(2) &lt; 10; sell on a close &gt; 5 SMA</span></div>"
-                f"<div style='font-size:14px;margin:0 0 4px;'>{_dip_chop_txt}</div>", unsafe_allow_html=True)
-    render_section_header_with_copy(
-        lambda: st.markdown(f"**Buy at tomorrow's open ({len(_dip_buys)})**"), [x[0] for x in _dip_buys])
-    if _dip_buys:
-        st.markdown(_samr_badges([(s, f"RSI2 {r:.0f} · {cl:.2f} · ${dv:,.0f}M") for s, cl, r, dv in _dip_buys],
-                                 "#FFD600", "#3a3200", "#FFEA00"), unsafe_allow_html=True)
-    render_section_header_with_copy(
-        lambda: st.markdown(f"**Sell at tomorrow's open: closed above the 5 SMA ({len(_dip_sells)})**"),
-        [x[0] for x in _dip_sells])
-    if _dip_sells:
-        st.markdown(_samr_badges([(s, f"{(cl / en - 1) * 100:+.1f}% · {d}d") for s, en, cl, d in _dip_sells],
-                                 "#00C853", "#0f2d1a", "#69F0AE"), unsafe_allow_html=True)
-    render_section_header_with_copy(
-        lambda: st.markdown(f"**Holding: not above the 5 SMA yet ({len(_dip_holds)})**"), [x[0] for x in _dip_holds])
-    if _dip_holds:
-        st.markdown(_samr_badges([(s, f"since {pd.Timestamp(d).strftime('%d %b')} · {(cl / en - 1) * 100:+.1f}%")
-                                  for s, d, en, cl in _dip_holds],
-                                 "#90A4AE", "#1e2a30", "#CFD8DC"), unsafe_allow_html=True)
-    st.caption("Index-level test (SPY 2018-2026): 68 % winners, about +0.5 % per trade, in the market about 1 day in 8. "
-               "Positions here are this list's own paper trades (bought at the open after the setup), not your account. "
-               "Prices are not dividend-adjusted, as on TradingView.")
-except Exception as _dip_e:
-    st.warning(f"RSI(2) dip list unavailable right now: {_dip_e}")
 
 # ==============================================================================
 # BREADTH GATES (added 21 Dec 2026): data for 2 trading-bot entry gates + charts.
@@ -30129,8 +30146,12 @@ def _ivx_render():
                 st.caption(f"{m['ticker']}: {'; '.join(reasons) or 'ok'} · cross-check: {xd}")
     elif metrics:
         st.info("No stock is at an extreme IV right now (all four rules must hold). Nearest ones are in the shortlist below.")
+    elif not shortlist:
+        st.info(f"No stock passed the cheap prefilter (0 of {len(stats)} liquid stocks): none has unusually high or suddenly "
+                "higher volatility, so no option chain was requested.")
     else:
-        st.info("No stock passed the cheap prefilter, or no option chain was reachable right now.")
+        st.info(f"{len(shortlist)} stocks passed the cheap prefilter, but no usable option chain came back from Yahoo for any of them "
+                f"(no answer, or no option prices): {', '.join(t for _sc, t, _w in shortlist)}. It is tried again after 30 minutes.")
 
     if metrics:
         with st.expander(f"Shortlist: IV metrics for all {len(metrics)} prefiltered stocks", expanded=not rows_hit):
@@ -30579,7 +30600,7 @@ def _xtk_fig(fig, height, title):
 TML_TOP_GROUPS = 30                    # a "top" group is ranked 1..30 in one of the two industry RS tables
 
 
-def _tml_top_groups():                 # used by this section (red border) and by the TML alert section (blue glow)
+def _tml_top_groups():                 # used by this section (red border) and by the TML alert section (red glow)
     """{ticker: ["group #rank (table)", ...]} for the groups ranked 1..TML_TOP_GROUPS in the main table or the Rank-Then-Blend table."""
     out = {}
     for name, label in (("df_main", "Industry RS"), ("_nrs_df", "Rank-Then-Blend")):
@@ -30663,7 +30684,7 @@ def _xtk_render():
     with c1:
         span = st.radio("Chart period", [14, 28, 60, 90], index=1, horizontal=True, format_func=lambda d: f"{d} days", key="xtk_span")
     with c2:
-        no_index = st.checkbox("Hide index and sector ETFs", value=False, key="xtk_noidx")
+        no_index = st.checkbox("Hide index and sector ETFs", value=True, key="xtk_noidx")
     # posts = best available count; full = all posts (0 when only the image posts were read); img = posts with an image
     df = pd.DataFrame(rows, columns=["day", "who", "ticker", "posts", "full", "img"])
     if no_index:
@@ -30838,7 +30859,7 @@ except Exception as _xtk_e:
 # Reuses ticker_dfs_shared and the _ns4_ functions; no price download.  The full KY values are computed only for stocks that pass the quick checks.
 # ==============================================================================
 TML_RS_LEVELS_URL = "https://raw.githubusercontent.com/Fred6725/rs-log/main/output/RSRATING.csv"
-TML_GLOW = "border:1px solid #378ADD; box-shadow:0 0 5px 2px #378ADD;"       # group in the top TML_TOP_GROUPS: _tml_top_groups(), above
+TML_GLOW = "border:1px solid #FF4B4B; box-shadow:0 0 8px 2px #FF4B4B;"       # group in the top TML_TOP_GROUPS: _tml_top_groups(), above
 
 
 def _tml_parse_levels(text):
@@ -30879,7 +30900,7 @@ def _tml_rating(score, levels):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def compute_tml_alert(stocks_list, data_key, levels, _ticker_dfs, _benchmark_df):
-    """[{ticker, rs, leader, tml}] on the last bar, strongest RS first.  data_key only keys the cache; levels = None -> percentile rating."""
+    """[{ticker, rs, leader, tml}] on the last bar, by ticker A to Z.  data_key only keys the cache; levels = None -> percentile rating."""
     bench = _benchmark_df["Close"].astype(float).ffill()
     if bench.index.tz is not None:
         bench.index = bench.index.tz_localize(None)
@@ -30915,7 +30936,7 @@ def compute_tml_alert(stocks_list, data_key, levels, _ticker_dfs, _benchmark_df)
                 out.append({"ticker": t, "rs": float(rating.iloc[-1]), "leader": bool(k["leader"]), "tml": bool(k["tml"])})
         except Exception:
             continue
-    return sorted(out, key=lambda r: (-r["rs"], r["ticker"]))
+    return sorted(out, key=lambda r: r["ticker"])
 
 
 st.markdown("---")
@@ -30929,8 +30950,8 @@ try:
     _tml_rows = timed("compute_tml_alert", compute_tml_alert, _tml_known, _tml_key, _tml_levels, ticker_dfs_shared, benchmark_df_shared)
     _tml_groups = _tml_top_groups()
     _ns4_header("🎖 TML Alert (TV 1230)", [r["ticker"] for r in _tml_rows],
-                f"Leader or TML with RS 90+, $20+, $50M+ volume, ADR 2.95-8.05%, above 50 & 200 SMA · blue glow = group in the top {TML_TOP_GROUPS} "
-                f"of either industry RS table ({sum(r['ticker'] in _tml_groups for r in _tml_rows)}) · strongest RS first")
+                f"Leader or TML with RS 90+, $20+, $50M+ volume, ADR 2.95-8.05%, above 50 & 200 SMA · red glow = group in the top {TML_TOP_GROUPS} "
+                f"of either industry RS table ({sum(r['ticker'] in _tml_groups for r in _tml_rows)}) · A to Z, hover for the RS")
     if _tml_rows:
         st.markdown('<div style="line-height:2.3;">' + "".join(
             f'<div class="ticker-badge" style="margin:2px 6px;{TML_GLOW if r["ticker"] in _tml_groups else ""}" title="'

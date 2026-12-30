@@ -153,7 +153,7 @@ SECTION_KEYWORDS = [
     "True Market Leader",
     "PPP = Opportunity",
     "Downtrend Line Breakout =",
-    "KY v1 New Strategies",
+    #"KY v1 New Strategies",
     "RS NH B4 Price = Opportunity",
     #"Gapper Earning Drift = Opportunity",
     "Early Bull = buyable",
@@ -190,7 +190,7 @@ SECTION_KEYWORDS = [
     "Lazy Charts",
     "Breakdown of Characters",
     "Stage 2 vs Stage 4",
-    "CurSir Market Monitor — Breadth & Industry Momentum",
+    "CurSir — Market Monitor Breadth & Industry Momentum",
     "Statistically strong",
     #"Secular Bull Bear",
     "Rank-Then-Blend Comp RS",
@@ -199,10 +199,10 @@ SECTION_KEYWORDS = [
     "Gap Tracker",
     "Calm in Turbulence",
     "Risk Mode",
-    "SetupFactor Theme Analysis Terminal",
+    "SetupFactor - Theme Analysis Terminal",
     "Theme to analyse",
-    "SetupFactor Breadth Tiers & Risk-On Ratios",
-    "SetupFactor Regime Score, Dispersion & Titanic Warning",
+    "SetupFactor - Breadth Tiers & Risk-On Ratios",
+    "SetupFactor - Regime Score, Dispersion & Titanic Warning",
     "Correction Tracker",
     "SPY RSI(2)",
     "AI Market Verdict",
@@ -212,8 +212,8 @@ SECTION_KEYWORDS = [
     "Extreme-IV Option-Selling Screener",
     "as one chart",                         # group candle chart (GROUP_CHART_NAME in app.py)
     "Tickers named on X",
-    "Test Time",                          # last section of app.py = the "page fully loaded" signal below; the
-                                            # emoji keeps text such as "latest time" from matching too early
+    "Ticker mentions per day", #TBR
+    "Test Time",
 ]
 
 # The very last section to appear on the page. Its presence anywhere in the
@@ -603,10 +603,11 @@ def capture_and_send_section(page, sidebar_right, keyword):
 # accumulation, leveraged ETF) are left out.
 BADGE_PAGE_CAPTION = "All strategies on one page"
 BADGE_PAGE_START   = "PPP = Opportunity"
-# Sections left off the page. "Long Upper Wick Cluster" is the title right
-# above the pie chart, whose sector-ETF badges have no title of their own.
+# Sections left off the page. "Pie Chart" = the sector-ETF and MAG7 badges
+# under the ETF pie chart, right above Breakout Count.
 BADGE_PAGE_SKIP = [
     "Long Upper Wick Cluster",
+    "Pie Chart",
     "Reddit",
     "Most Mentioned Tickers",
     "Secular Bull Bear",
