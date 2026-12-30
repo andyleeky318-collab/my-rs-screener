@@ -214,6 +214,7 @@ SECTION_KEYWORDS = [
     "Tickers named on X",
     "Ticker mentions per day", #TBR
     "Test Time",
+    "Asia Themes vs Top US Industry Groups",
 ]
 
 # The very last section to appear on the page. Its presence anywhere in the

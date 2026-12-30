@@ -31033,8 +31033,9 @@ except Exception as _tml_e:
     st.warning(f"TML alert section unavailable right now: {type(_tml_e).__name__}: {str(_tml_e)[:150]}")
 
 # ── Timing Summary ───────────────────────────────────────────────────────────
-# Keep this the LAST section of the page: it then covers every timed() call above, and screenshot_and_send.py waits
+# Keep this below every other section: it then covers every timed() call above, and screenshot_and_send.py waits
 # for its title (last entry of SECTION_KEYWORDS) as the sign that the whole page has rendered.
+# Only the Asia themes section comes after it, on purpose (own time, not in this total, not in the screenshots).
 st.markdown("---")
 st.markdown("#### ⏱ Test Time")
 
@@ -31072,3 +31073,363 @@ if _timing_log:
     total_s = total_ms / 1000
     total_str = f"{int(total_s // 60)}m {total_s % 60:.2f}s" if total_s >= 60 else f"{total_s:.2f}s"
     st.caption(f"Total measured wall-clock time: **{total_str}** across {len(_timing_log)} tracked calls")
+
+# ==============================================================================
+# ASIA THEMES vs THE TOP US INDUSTRY GROUPS (added 30 Dec 2026)
+# Korea / China / Japan / Hong Kong / Taiwan stocks by theme: their RS, and whether each theme moves together with the groups ranked in the top 30
+# of the two industry RS tables (df_main, _nrs_df).
+# On purpose BELOW Test Time, so it is not in that total; it shows its own time. Own Yahoo download (cached 2 h); everything else is only read.
+# - RS: the Rank-Then-Blend method. The 3/6/9/12M returns (local currency, same calendar dates) are ranked against that table's own US stocks, so
+#   the number compares directly with it. Theme RS = average of the best "Top N" members, like Group RS.
+# - Correlation: Asia closes before New York opens, so same-day moves miss the link (Memory vs COMPTR-DATA STRGE: 0.49 on 1-day, 0.77 on 3-day and
+#   0.81 on 5-day moves, 30 Dec 2026). Recent = 3-day moves over 42 sessions, medium = 5-day moves over 126 sessions.
+# - "Beyond market": the medium correlation after taking out each stock's own index (US: the benchmark), so a general rally is no link.
+# - US baskets are equal weight without the funds (EWY holds Samsung and SK hynix), and without the US listing of a company in the Asian theme.
+# ==============================================================================
+ASIA_TOP = 30                                  # "strong" US group = ranked 1..30 in one of the two tables
+ASIA_RECENT, ASIA_MEDIUM = (3, 42), (5, 126)   # (days per move, sessions)
+ASIA_STRONG, ASIA_SOME, ASIA_MIN_EX = 0.6, 0.4, 0.3
+ASIA_DOWNLOAD_BUDGET = 40                      # seconds; no new batch is started after that
+ASIA_INDEX = {"KS": "^KS11", "KQ": "^KQ11", "T": "^N225", "HK": "^HSI", "SS": "000001.SS", "SZ": "000001.SS", "TW": "^TWII", "TWO": "^TWII"}
+ASIA_MARKET = {"KS": "🇰🇷 Korea", "KQ": "🇰🇷 Korea", "T": "🇯🇵 Japan", "HK": "🇭🇰 Hong Kong", "SS": "🇨🇳 China", "SZ": "🇨🇳 China",
+               "TW": "🇹🇼 Taiwan", "TWO": "🇹🇼 Taiwan"}
+ASIA_US_LISTING = {"000660.KS": "SKHY", "2330.TW": "TSM", "9988.HK": "BABA", "9888.HK": "BIDU", "7203.T": "TM", "9868.HK": "XPEV", "2015.HK": "LI",
+                   "9866.HK": "NIO"}
+# theme: ([linked INDUSTRIES groups], {Yahoo ticker: name})
+ASIA_THEMES = {
+    "Memory & Storage": (["COMPTR-DATA STRGE"], {
+        "005930.KS": "Samsung Electronics", "000660.KS": "SK hynix", "285A.T": "Kioxia", "688825.SS": "CXMT", "042700.KS": "Hanmi Semiconductor",
+        "603986.SS": "GigaDevice", "2408.TW": "Nanya Technology", "2344.TW": "Winbond", "8299.TWO": "Phison", "3260.TWO": "ADATA",
+        "688008.SS": "Montage Technology", "301308.SZ": "Longsys"}),
+    "AI Models, Cloud & Software": (["COMPTER SFTWR-ENTR", "MAG7", "CHINA"], {
+        "9988.HK": "Alibaba", "2513.HK": "Z.ai (Zhipu)", "0700.HK": "Tencent", "9888.HK": "Baidu", "0020.HK": "SenseTime", "688111.SS": "Kingsoft Office",
+        "002230.SZ": "iFlytek", "9984.T": "SoftBank Group", "0100.HK": "MiniMax", "035420.KS": "NAVER"}),
+    "Semis, Foundry & Equipment": (["ELEC-SEMICNDCTR EQP", "ELEC-SEMICON FNDRY", "ELEC-SEMICON FBLSS"], {
+        "2330.TW": "TSMC", "0981.HK": "SMIC", "8035.T": "Tokyo Electron", "6857.T": "Advantest", "6146.T": "Disco", "6920.T": "Lasertec",
+        "688041.SS": "Hygon", "688256.SS": "Cambricon", "002371.SZ": "Naura", "688012.SS": "AMEC", "2454.TW": "MediaTek",
+        "1347.HK": "Hua Hong", "7735.T": "SCREEN", "3711.TW": "ASE Technology"}),
+    "Robotics & Physical AI": (["ROBOTIC"], {
+        "688836.SS": "Unitree (Yushu)", "9880.HK": "UBTECH", "6954.T": "Fanuc", "6506.T": "Yaskawa", "6861.T": "Keyence", "6273.T": "SMC",
+        "2049.TW": "Hiwin", "300124.SZ": "Inovance", "277810.KQ": "Rainbow Robotics", "6324.T": "Harmonic Drive"}),
+    "Cybersecurity & IT Services": (["COMPTER SFTWR-SCRITY", "CMPTER-TECH SRVCS"], {
+        "6614.TW": "Intl Integrated Systems 資拓宏宇", "2471.TW": "Ares International 資通", "7765.TW": "CHT Security 中華資安",
+        "6697.TWO": "ITTS 東捷資訊", "6751.TWO": "Acer Synergy Tech 智聯服務", "8272.TWO": "Changing Information 全景軟體",
+        "6590.TWO": "Provision Information 普鴻", "6938.TWO": "Neweb Information 藍新資訊", "7819.TWO": "Systex Fintech 精誠金融",
+        "4704.T": "Trend Micro", "300454.SZ": "Sangfor", "688561.SS": "Qi An Xin", "053800.KQ": "AhnLab"}),
+    "AI Hardware & Servers": (["CMP-HRDWRE/PERIP", "ELEC-CONTRACT MFG", "ELEC-PARTS"], {
+        "2317.TW": "Hon Hai (Foxconn)", "2382.TW": "Quanta", "3231.TW": "Wistron", "6669.TW": "Wiwynn", "1810.HK": "Xiaomi",
+        "601138.SS": "Foxconn Industrial Internet", "300308.SZ": "Zhongji Innolight", "300502.SZ": "Eoptolink", "6981.T": "Murata", "6762.T": "TDK",
+        "2308.TW": "Delta Electronics", "3017.TW": "Asia Vital Components"}),
+    "Optical & Fiber": (["TELCOM-FIBR OPTCS"], {
+        "300308.SZ": "Zhongji Innolight", "300502.SZ": "Eoptolink", "300394.SZ": "TFC Optical", "5803.T": "Fujikura", "5801.T": "Furukawa Electric",
+        "5802.T": "Sumitomo Electric", "3081.TWO": "LandMark Opto", "3363.TWO": "FOCI", "6869.HK": "YOFC"}),
+    "PCB & Substrates": (["ELEC-CONTRACT MFG", "ELEC-PARTS"], {
+        "2383.TW": "Elite Material", "3037.TW": "Unimicron", "2368.TW": "Gold Circuit", "4062.T": "Ibiden", "009150.KS": "Samsung Electro-Mechanics",
+        "300476.SZ": "Victory Giant"}),
+    "Power Grid & Electrical": (["ELEC-POWER/EQPMT"], {
+        "267260.KS": "HD Hyundai Electric", "298040.KS": "Hyosung Heavy", "010120.KS": "LS Electric", "6501.T": "Hitachi",
+        "6503.T": "Mitsubishi Electric", "1519.TW": "Fortune Electric", "600406.SS": "NARI Technology"}),
+    "Nuclear": (["Nuclear"], {
+        "034020.KS": "Doosan Enerbility", "052690.KS": "KEPCO E&C", "1816.HK": "CGN Power", "1164.HK": "CGN Mining", "601985.SS": "China National Nuclear"}),
+    "Defense": (["AEROSPACE/DEFENSE", "DRONES"], {
+        "012450.KS": "Hanwha Aerospace", "064350.KS": "Hyundai Rotem", "047810.KS": "Korea Aerospace", "079550.KS": "LIG Defense & Aerospace",
+        "7011.T": "Mitsubishi Heavy", "7012.T": "Kawasaki Heavy", "7013.T": "IHI", "600760.SS": "AVIC Shenyang"}),
+    "Space": (["SPACE"], {
+        "9348.T": "ispace", "186A.T": "Astroscale", "290A.T": "Synspective", "600118.SS": "China Spacesat"}),
+    "Shipbuilding & Shipping": (["TRANSPORTATION-SHIP"], {
+        "009540.KS": "HD Korea Shipbuilding", "329180.KS": "HD Hyundai Heavy", "010140.KS": "Samsung Heavy", "042660.KS": "Hanwha Ocean",
+        "600150.SS": "China CSSC", "2603.TW": "Evergreen Marine", "9101.T": "NYK Line", "1919.HK": "COSCO Shipping"}),
+    "Battery & Lithium": (["LITHIUM"], {
+        "373220.KS": "LG Energy Solution", "006400.KS": "Samsung SDI", "300750.SZ": "CATL", "247540.KQ": "EcoPro BM", "002460.SZ": "Ganfeng Lithium",
+        "002466.SZ": "Tianqi Lithium"}),
+    "Autos & EV": (["AUTO MANUFACTURERS", "CHINA"], {
+        "1211.HK": "BYD", "9868.HK": "XPeng", "2015.HK": "Li Auto", "9866.HK": "NIO", "7203.T": "Toyota", "005380.KS": "Hyundai Motor"}),
+    "Gold & Copper Miners": (["MINING-GLD/SILVR/GMS", "COPPER", "MINING-METAL ORES"], {
+        "2899.HK": "Zijin Mining", "1818.HK": "Zhaojin Mining", "1787.HK": "Shandong Gold", "5713.T": "Sumitomo Metal Mining", "603993.SS": "CMOC",
+        "0358.HK": "Jiangxi Copper"}),
+    "Rare Earth": (["RARE EARTH"], {
+        "600111.SS": "China Northern Rare Earth", "000831.SZ": "China Rare Earth", "300748.SZ": "JL Mag"}),
+    "Solar": (["SOLAR"], {
+        "601012.SS": "LONGi", "300274.SZ": "Sungrow", "600438.SS": "Tongwei"}),
+    "Biotech & Pharma": (["MEDICAL-BIOMED/BTH", "MEDICAL-ETHICAL DRGS"], {
+        "068270.KS": "Celltrion", "207940.KS": "Samsung Biologics", "196170.KQ": "Alteogen", "1801.HK": "Innovent", "6160.HK": "BeOne Medicines",
+        "4568.T": "Daiichi Sankyo", "600276.SS": "Hengrui"}),
+    "Gaming": (["CMP SFTWR-GAMING"], {
+        "7974.T": "Nintendo", "9999.HK": "NetEase", "259960.KS": "Krafton", "9697.T": "Capcom"}),
+    "Banks & Brokers": (["BANKS-MONEY CNTR", "BANKS-FOREIGN", "FIN-INVEST BNK/BKRS"], {
+        "8306.T": "MUFG", "8316.T": "SMFG", "8411.T": "Mizuho", "105560.KS": "KB Financial", "600030.SS": "CITIC Securities", "0388.HK": "HKEX",
+        "8604.T": "Nomura"}),
+}
+
+
+@st.cache_data(ttl=7200, show_spinner=False)
+def _asia_download(symbols):
+    """Daily closes in local currency, about 14 months. Raises (= not cached) when less than 70% of the symbols came back."""
+    t0, frames, todo = time.perf_counter(), [], list(symbols)
+    start = (datetime.date.today() - datetime.timedelta(days=420)).isoformat()
+    for _try in range(2):                                              # the second round only asks for what is missing
+        for i in range(0, len(todo), 40):
+            if time.perf_counter() - t0 > ASIA_DOWNLOAD_BUDGET:
+                break
+            raw = yf.download(todo[i:i + 40], start=start, interval="1d", progress=False, auto_adjust=True, timeout=8)
+            if raw is not None and not raw.empty:
+                frames.append(_tsf_naive(raw["Close"]).dropna(axis=1, how="all"))
+        got = {c for f in frames for c in f.columns}
+        todo = [s for s in symbols if s not in got]
+        if not todo:
+            break
+    if len(todo) > 0.3 * len(symbols):
+        raise ValueError(f"Yahoo returned only {len(symbols) - len(todo)} of {len(symbols)} Asian symbols")
+    return pd.concat(frames, axis=1).sort_index()
+
+
+def _asia_daily(closes, cal):
+    """Daily returns on the US trading days. A local holiday counts as 0 and its move lands on the next open day; > 10 days without a price = no data."""
+    c = closes.reindex(closes.index.union(cal)).ffill(limit=10).reindex(cal)
+    return c.pct_change(fill_method=None)
+
+
+def _asia_moves(r, days, window):
+    """The overlapping `days`-day moves of daily returns over the last `window` sessions, as an array."""
+    return r.iloc[-(window + days):].rolling(days).sum().iloc[-window:].to_numpy(dtype=float)
+
+
+def _asia_corr(x, y):
+    """Correlation of two arrays from _asia_moves; nan when more than 30% of the sessions are missing."""
+    ok = np.isfinite(x) & np.isfinite(y)
+    if ok.sum() < 0.7 * len(x) or x[ok].std() == 0 or y[ok].std() == 0:
+        return float("nan")
+    return float(np.corrcoef(x[ok], y[ok])[0, 1])
+
+
+def _asia_perf(r, n):
+    r = r.iloc[-n:]
+    return float(((1 + r.fillna(0)).prod() - 1) * 100) if r.notna().mean() > 0.7 else float("nan")
+
+
+def _asia_rs(closes, cal, breakdown):
+    """{ticker: RS 1..99}: the Rank-Then-Blend steps, each ranked against the US stocks of that table. Needs 3 months of prices."""
+    us = {k: np.sort(breakdown[k].dropna().values) for k in ("3M %", "6M %", "9M %", "12M %", "Blended")}
+
+    def rank(key, x):
+        v = us[key]
+        return 1 + 98 * (np.searchsorted(v, x, "left") + np.searchsorted(v, x, "right")) / 2 / len(v)
+    out = {}
+    for t in closes:
+        s = closes[t].dropna()
+        num = wsum = 0.0
+        for (n, w), label in zip(RTB_RS_PERIODS, ("3M %", "6M %", "9M %", "12M %")):
+            base = s.asof(cal[-1 - n]) if len(s) and len(cal) > n else float("nan")
+            if base == base:
+                num, wsum = num + w * rank(label, (s.iloc[-1] / base - 1) * 100), wsum + w
+            elif n == RTB_RS_PERIODS[0][0]:
+                break
+        if wsum:
+            out[t] = float(np.clip(round(rank("Blended", num / wsum)), 1, 99))
+    return out
+
+
+def _asia_us_basket(group, theme_tickers):
+    """The US stocks of a group: no funds (same rule as the group candle charts), no US listing of a company that is in the Asian theme."""
+    twins = {ASIA_US_LISTING.get(t) for t in theme_tickers}
+    tickers = [t for t in dict.fromkeys(INDUSTRIES[group]) if t not in twins]
+    stocks = [t for t in tickers if t not in GROUP_CHART_SKIP]
+    return tuple(stocks if len(stocks) >= GROUP_CHART_MIN_STOCKS else tickers)
+
+
+def _asia_grade(m):
+    """("strong" | "some" | "weak", [what is missing for strong])"""
+    miss = []
+    if not m["c_rec"] >= ASIA_STRONG:
+        miss.append("recent link not strong")
+    if not m["c_med"] >= ASIA_STRONG:
+        miss.append("medium link not strong")
+    if not m["c_ex"] >= ASIA_MIN_EX:
+        miss.append("mostly general market")
+    for label, a, b in (("1M", m["a1"], m["u1"]), ("3M", m["a3"], m["u3"])):
+        if a * b < 0 and abs(a - b) > 5:                               # opposite signs and more than 5 points apart
+            miss.append(f"{label} moves opposite")
+    if not miss:
+        return "strong", miss
+    return ("some" if m["c_rec"] >= ASIA_SOME or m["c_med"] >= ASIA_SOME else "weak"), miss
+
+
+def _asia_compute():
+    """-> (theme rows, ticker rows, info). Only reads the page's tables and cached prices."""
+    ranks = {}                                                         # {group: [rank in df_main, rank in _nrs_df]}
+    for i, name in enumerate(("df_main", "_nrs_df")):
+        table = globals().get(name)
+        if table is not None and len(table) and "Current Rank" in table:
+            for g, r in zip(table["Industry"], table["Current Rank"]):
+                ranks.setdefault(g, [None, None])[i] = int(r)
+    if not ranks:
+        raise ValueError("neither industry RS table was built on this run")
+    top = {g for g, rr in ranks.items() if any(r is not None and r <= ASIA_TOP for r in rr)}
+    breakdown, rtb = globals().get("_nrs_breakdown"), globals().get("_nrs_df")
+    has_rs = breakdown is not None and len(breakdown) and rtb is not None and len(rtb)
+
+    symbols = tuple(sorted({t for _l, m in ASIA_THEMES.values() for t in m} | set(ASIA_INDEX.values())))
+    closes = _asia_download(symbols)
+
+    us, bench = {}, _tsf_naive(benchmark_df_shared["Close"].astype(float)).dropna()
+    for g in sorted(top | {g for links, _m in ASIA_THEMES.values() for g in links}):
+        if g in INDUSTRIES:
+            try:
+                c = download_industry_ohlc(tuple(INDUSTRIES[g]))["Close"]             # same key as the industry tables = cache hit
+                us[g] = _tsf_naive(c).astype(float)
+            except Exception:
+                continue
+    cal = bench.index[bench.index >= closes.index[0]]
+    if len(cal) < ASIA_MEDIUM[1] + 10:
+        raise ValueError(f"only {len(cal)} US sessions to compare with")
+    bench_r = _asia_daily(bench.to_frame("b"), cal)["b"]
+    us_r = {g: _asia_daily(c, cal) for g, c in us.items()}
+    asia_r = _asia_daily(closes, cal)
+    local = {t: asia_r[ASIA_INDEX[t.rsplit(".", 1)[1]]] if ASIA_INDEX[t.rsplit(".", 1)[1]] in asia_r else None
+             for _l, m in ASIA_THEMES.values() for t in m}
+    rs = _asia_rs(closes, cal, breakdown) if has_rs else {}
+
+    baskets = {}                                                       # {US tickers: what match() needs}, shared by the themes
+
+    def basket(group, theme_tickers):
+        cols = tuple(t for t in _asia_us_basket(group, theme_tickers) if t in us_r[group] and us_r[group][t].notna().any())
+        if cols and cols not in baskets:
+            u = us_r[group][list(cols)].mean(axis=1)
+            baskets[cols] = {"rec": _asia_moves(u, *ASIA_RECENT), "med": _asia_moves(u, *ASIA_MEDIUM), "ex": _asia_moves(u - bench_r, *ASIA_MEDIUM),
+                             "u1": _asia_perf(u, 21), "u3": _asia_perf(u, 63)}
+        return baskets.get(cols)
+
+    def match(a, group, theme_tickers):
+        u = basket(group, theme_tickers)
+        if u is None:
+            return None
+        m = {"group": group, "c_rec": _asia_corr(a["rec"], u["rec"]), "c_med": _asia_corr(a["med"], u["med"]), "c_ex": _asia_corr(a["ex"], u["ex"]),
+             "a1": a["a1"], "a3": a["a3"], "u1": u["u1"], "u3": u["u3"], "ranks": ranks.get(group, [None, None]), "top": group in top, "u": u}
+        both = [c for c in (m["c_rec"], m["c_med"]) if c == c]
+        m["score"] = sum(both) / len(both) if both else -1.0
+        m["grade"], m["miss"] = _asia_grade(m)
+        return m
+
+    themes, tickers = [], []
+    for theme, (links, members) in ASIA_THEMES.items():
+        have = [t for t in members if t in asia_r and asia_r[t].iloc[-10:].notna().any()]
+        if not have:
+            continue
+        a_r = asia_r[have].mean(axis=1)
+        a_ex = pd.DataFrame({t: asia_r[t] - local[t] for t in have if local[t] is not None}, index=cal).mean(axis=1)
+        a = {"rec": _asia_moves(a_r, *ASIA_RECENT), "med": _asia_moves(a_r, *ASIA_MEDIUM), "ex": _asia_moves(a_ex, *ASIA_MEDIUM),
+             "a1": _asia_perf(a_r, 21), "a3": _asia_perf(a_r, 63)}
+        every = {g: m for g in us_r if (m := match(a, g, members))}
+        linked = sorted((every[g] for g in links if g in every), key=lambda m: (not m["top"], m["grade"] != "strong", -m["score"]))
+        best = max((m for m in every.values() if m["top"]), key=lambda m: (m["grade"] == "strong", m["score"]), default=None)
+        link = linked[0] if linked else None
+        if link and link["top"] and link["grade"] == "strong":
+            verdict, why = "🟢 In sync", ""
+        elif best and best["grade"] == "strong":
+            verdict, why = f"🔵 In sync with another top-{ASIA_TOP} group", ""
+        elif link and link["top"] and link["grade"] == "some":
+            verdict, why = "🟡 Partly in sync", ", ".join(link["miss"])
+        elif link and not link["top"] and link["grade"] != "weak":
+            verdict = f"⚪ Its US group is not in the top {ASIA_TOP}"
+            why = "moves together with it" if link["grade"] == "strong" else "partly moves with it: " + ", ".join(link["miss"])
+        else:
+            verdict, why = "🔴 Not in sync", ", ".join(link["miss"]) if link else "no US data"
+        scores = sorted((rs[t] for t in have if t in rs), reverse=True)[:int(top_n)]
+        t_rs = sum(scores) / len(scores) if scores else float("nan")
+        themes.append({"theme": theme, "n": len(have), "of": len(members), "rs": t_rs,
+                       "rank": int((rtb["Group RS"] > t_rs).sum()) + 1 if scores else None,
+                       "a1": a["a1"], "a3": a["a3"], "link": link, "others": linked[1:], "best": best,
+                       "verdict": verdict, "why": why, "leaders": sorted((t for t in have if t in rs), key=lambda t: -rs[t])[:3]})
+        for t in have:
+            r, idx = asia_r[t], local[t]
+            s = closes[t].dropna()
+            tickers.append({"theme": theme, "ticker": t, "name": members[t], "rs": rs.get(t, float("nan")), "m1": _asia_perf(r, 21), "m3": _asia_perf(r, 63),
+                            "loc3": _asia_perf(r, 63) - _asia_perf(idx, 63) if idx is not None else float("nan"),
+                            "sma50": s.iloc[-1] > s.iloc[-50:].mean() if len(s) >= 50 else None, "last": s.index[-1],
+                            "group": link["group"] if link else "–",
+                            "c_rec": _asia_corr(_asia_moves(r, *ASIA_RECENT), link["u"]["rec"]) if link else float("nan"),
+                            "c_med": _asia_corr(_asia_moves(r, *ASIA_MEDIUM), link["u"]["med"]) if link else float("nan")})
+    order = {"🟢": 0, "🔵": 1, "🟡": 2, "⚪": 3, "🔴": 4}
+    themes.sort(key=lambda r: (order[r["verdict"][0]], -(r["rs"] if r["rs"] == r["rs"] else 0)))
+    info = {"missing": [s for s in symbols if s not in closes], "asia_day": closes.index[-1], "us_day": cal[-1], "has_rs": has_rs, "n_top": len(top),
+            "tables": [n for n, i in (("Industry RS", 0), ("Rank-Then-Blend", 1)) if not any(rr[i] for rr in ranks.values())]}
+    return themes, tickers, info
+
+
+def _asia_render():
+    t0 = time.perf_counter()
+    with st.spinner("Asia themes: prices and correlations..."):
+        themes, tickers, info = _asia_compute()
+    esc = _ivx_html.escape
+
+    def corr_cell(c):
+        if c != c:
+            return "–", "color:#888;"
+        return f"{c:.2f}", f"font-weight:bold;color:{'#00e676' if c >= ASIA_STRONG else '#ffb74d' if c >= ASIA_SOME else '#ff5252'};"
+
+    def pct_cell(v):
+        return ("–", "color:#888;") if v != v else (f"{v:+.1f}%", f"color:{'#00e676' if v >= 0 else '#ff5252'};")
+
+    def rs_cell(v, extra=""):
+        return ("–", "color:#888;") if v != v else (f"<b>{v:.0f}</b>{extra}", f"color:{'#00e676' if v >= 80 else '#ffb74d' if v >= 50 else '#ff5252'};")
+
+    def group_txt(m):
+        r = " / ".join(f"#{x}" if x else "–" for x in m["ranks"])
+        return f"<span style='color:{'#ffd54f' if m['top'] else '#aaa'};'>{esc(m['group'])} {r}</span>"
+
+    small = "font-size:11px;color:#aaa;white-space:normal;text-align:left;min-width:150px;"
+    rows = []
+    for r in themes:
+        link, best = r["link"], r["best"]
+        others = "".join(f"<br><span style='font-size:10px;'>{group_txt(m)} · {m['c_rec']:.2f} / {m['c_med']:.2f}</span>" for m in r["others"])
+        rows.append(([
+            (f"<b>{esc(r['theme'])}</b> <span style='color:#888;font-size:10px;'>({r['n']})</span>", "text-align:left;"),
+            (r["verdict"] + (f"<br><span style='font-size:10px;color:#aaa;'>{esc(r['why'])}</span>" if r["why"] else ""), "text-align:left;white-space:normal;min-width:170px;"),
+            ((group_txt(link) + others) if link else "–", "text-align:left;"),
+            corr_cell(link["c_rec"] if link else float("nan")), corr_cell(link["c_med"] if link else float("nan")),
+            corr_cell(link["c_ex"] if link else float("nan")),
+            rs_cell(r["rs"], f" <span style='font-size:10px;color:#aaa;'>≈ #{r['rank']}</span>" if r["rank"] else ""),
+            pct_cell(r["a1"]), pct_cell(r["a3"]),
+            pct_cell(link["u1"] if link else float("nan")), pct_cell(link["u3"] if link else float("nan")),
+            (f"{group_txt(best)}<br><span style='font-size:10px;color:#aaa;'>{best['c_rec']:.2f} / {best['c_med']:.2f} · beyond market {best['c_ex']:.2f}</span>"
+             if best else "–", "text-align:left;"),
+            (", ".join(f"{esc(ASIA_THEMES[r['theme']][1][t])}" for t in r["leaders"]) or "–", small),
+        ], "#0d2818" if r["verdict"][0] == "🟢" else "#0d1c2b" if r["verdict"][0] == "🔵" else "#1a1a1a"))
+    st.markdown(_ivx_table_html(["Asia theme", "Verdict", "Linked US group<br>(#Industry RS / #Rank-Then-Blend)", "Recent<br>corr", "Medium<br>corr",
+                                 "Beyond<br>market", "RS<br>(≈ rank)", "Asia<br>1M", "Asia<br>3M", "US<br>1M", "US<br>3M",
+                                 f"Best match in the top {ASIA_TOP}<br>(recent / medium)", "Highest RS"], rows, max_height=900),
+                unsafe_allow_html=True)
+    with st.expander(f"All {len({r['ticker'] for r in tickers})} Asian stocks: RS and correlation with the linked US group", expanded=False):
+        place = {r["theme"]: i for i, r in enumerate(themes)}
+        tickers.sort(key=lambda r: (place[r["theme"]], -(r["rs"] if r["rs"] == r["rs"] else 0)))
+        st.markdown(_ivx_table_html(
+            ["Theme", "Ticker", "Name", "Market", "RS", "1M", "3M", "3M vs local index", "Above 50 SMA", "US group", "Recent corr", "Medium corr"],
+            [([(esc(r["theme"]), "text-align:left;color:#aaa;"), (f"<b>{r['ticker']}</b>", ""), (esc(r["name"]), "text-align:left;"),
+               (ASIA_MARKET[r["ticker"].rsplit(".", 1)[1]], "text-align:left;"), rs_cell(r["rs"]), pct_cell(r["m1"]), pct_cell(r["m3"]), pct_cell(r["loc3"]),
+               ("–" if r["sma50"] is None else "🟢" if r["sma50"] else "🔴", ""), (esc(r["group"]), "text-align:left;color:#aaa;"),
+               corr_cell(r["c_rec"]), corr_cell(r["c_med"])], "#1a1a1a") for r in tickers], max_height=620), unsafe_allow_html=True)
+    stale = [f"{r['ticker']} ({r['last']:%d %b})" for r in tickers if (info["asia_day"] - r["last"]).days > 12]
+    st.caption(
+        f"🟢 = the linked US group is in the top {ASIA_TOP} of either industry RS table (gold), recent and medium correlation ≥ {ASIA_STRONG}, beyond market ≥ "
+        f"{ASIA_MIN_EX}, and 1M / 3M not in opposite directions · 🔵 = the same with a top-{ASIA_TOP} group it is not linked to · 🟡 = one correlation ≥ {ASIA_SOME} · "
+        f"⚪ = moves with its US group, but that group is not strong now. "
+        f"Recent = {ASIA_RECENT[0]}-day moves over {ASIA_RECENT[1]} sessions, medium = {ASIA_MEDIUM[0]}-day moves over {ASIA_MEDIUM[1]} sessions (Asia closes before New York "
+        f"opens, so same-day moves would understate the link); green ≥ {ASIA_STRONG}, orange ≥ {ASIA_SOME}. Beyond market = medium, after taking out each stock's local index "
+        f"and the US benchmark. "
+        f"RS 1-99 = ranked against the US stocks of the Rank-Then-Blend table, in local currency; theme RS = average of its best {int(top_n)}; ≈ # = the rank that would be "
+        f"in that table. US baskets leave out funds and the US listing of a company in the theme. Moving together is not a forecast. "
+        f"Prices to {info['asia_day']:%d %b} (Asia) and {info['us_day']:%d %b} (US)."
+        + (" ⚠️ No RS on this run: the Rank-Then-Blend table is missing." if not info["has_rs"] else "")
+        + (f" ⚠️ No ranks on this run from: {', '.join(info['tables'])}." if info["tables"] else "")
+        + (f" No Yahoo prices: {', '.join(info['missing'])}." if info["missing"] else "")
+        + (f" Old prices: {', '.join(dict.fromkeys(stale))}." if stale else "")
+        + f" This section took {time.perf_counter() - t0:.1f} s (not in Test Time).")
+
+
+st.markdown("---")
+st.markdown("#### 🌏 Asia Themes vs Top US Industry Groups <span style='color:#888;font-size:12px;'>Korea · China · Japan · Hong Kong · Taiwan · "
+            f"RS and correlation with the top {ASIA_TOP} of both industry RS tables</span>", unsafe_allow_html=True)
+try:
+    _asia_render()
+except Exception as _asia_e:
+    st.warning(f"Asia themes unavailable right now: {type(_asia_e).__name__}: {str(_asia_e)[:150]}")
