@@ -30237,13 +30237,17 @@ except Exception as _ivx_e:
     st.caption(f"Extreme-IV screener unavailable right now: {type(_ivx_e).__name__}: {str(_ivx_e)[:150]}")
 
 # ==============================================================================
-# GROUP CANDLE CHART — one industry group drawn as a single stock (added 28 Dec 2026)
+# GROUP CANDLE CHARTS — an industry group drawn as a single stock (added 28 Dec 2026)
+# Two charts: the group ranked #1 in the main Industry RS table (df_main) and the one ranked #1 in the
+# Rank-Then-Blend table (_nrs_df). Both are drawn even when it is the same group.
 # No download of its own: download_industry_ohlc() with the industry table's own key = cache hit.
 # Equal weight: each member's open / high / low / close as a ratio of its previous close, averaged over the
 # members with a bar that day, then chained into an index that starts at 100.
 # ==============================================================================
-GROUP_CHART_NAME = "COMPTR-DATA STRGE"      # any INDUSTRIES name
-GROUP_CHART_SKIP = ("DRAM", "EWY")          # funds in the group (EWY = all of South Korea): left out of the average
+# Funds are left out of the average (the group's own stocks only): _SAMR_ETFS + the INDUSTRIES funds it does not list.
+GROUP_CHART_SKIP = _SAMR_ETFS | frozenset((
+    "ARGT BLOK BOAT CNBS EDEN EFNL EIRL ENOR EPOL EWD EWG EWI EWK EWL EWN EWO EWP EWQ EWU IEUR IEV KIE MOO MSOS PPLT WQTM").split())
+GROUP_CHART_MIN_STOCKS = 2                  # fewer stocks than this (EUROPE, PRECIOUS METAL, ...): the funds stay in
 GROUP_CHART_DAYS = 252
 
 
@@ -30262,44 +30266,62 @@ def _grpc_composite(raw, members):
     return out, n[n > 0]
 
 
-try:
-    _grpc_all = list(INDUSTRIES[GROUP_CHART_NAME])
-    _grpc_raw = download_industry_ohlc(tuple(_grpc_all))
-    _grpc_m = [t for t in dict.fromkeys(_grpc_all) if t not in GROUP_CHART_SKIP and t in _grpc_raw["Close"].columns
-               and _grpc_raw["Close"][t].notna().any()]
-    _grpc, _grpc_n = _grpc_composite(_grpc_raw, _grpc_m)
-    if len(_grpc) < 60:
-        raise ValueError(f"only {len(_grpc)} days of prices")
-    _grpc_cl = _grpc["Close"]
-    _grpc_lines = (("21 EMA", _grpc_cl.ewm(span=21, adjust=False).mean(), "#2f81f7", 1),         # blue
-                   ("50 SMA", _grpc_cl.rolling(50).mean(), "#ff69b4", 2),                        # pink
-                   ("200 SMA", _grpc_cl.rolling(200).mean(), "#b07242", 3))                      # brown
-    _grpc_v = _grpc.iloc[-GROUP_CHART_DAYS:]
-    _grpc_chg = (_grpc_cl.iloc[-1] / _grpc_cl.iloc[-2] - 1) * 100
-    _grpc_hi = (_grpc_cl.iloc[-1] / _grpc_v["High"].max() - 1) * 100
-    st.markdown("---")
-    st.markdown(f"#### 🕯️ {GROUP_CHART_NAME} as one chart <span style='color:{'#00e676' if _grpc_chg >= 0 else '#FF6B6B'};'>"
-                f"({_grpc_chg:+.1f}%)</span> <span style='color:#888;font-size:12px;'>equal weight of {', '.join(_grpc_m)} · "
-                f"{_grpc.index[-1].strftime('%d %b %Y')} · {abs(_grpc_hi):.1f}% below the 1-year high</span>", unsafe_allow_html=True)
-    _grpc_fig = go.Figure(go.Candlestick(
-        x=_grpc_v.index, open=_grpc_v["Open"], high=_grpc_v["High"], low=_grpc_v["Low"], close=_grpc_v["Close"], name="Group",
+def _grpc_top_group(table_name):
+    """Name of the group ranked #1 in that table ("df_main" or "_nrs_df")."""
+    table = globals().get(table_name)
+    if table is None or not len(table) or "Current Rank" not in table:
+        raise ValueError("the table was not built on this run")
+    return table.loc[table["Current Rank"] == 1, "Industry"].iloc[0]
+
+
+def _grpc_render(group, label, key):
+    """Draws one group. label = the table it is #1 in, key = the chart's Streamlit key."""
+    tickers = list(dict.fromkeys(INDUSTRIES[group]))
+    raw = download_industry_ohlc(tuple(INDUSTRIES[group]))
+    priced = [t for t in tickers if t in raw["Close"].columns and raw["Close"][t].notna().any()]
+    members = [t for t in priced if t not in GROUP_CHART_SKIP]
+    if len(members) < GROUP_CHART_MIN_STOCKS:
+        members = priced
+    comp, n = _grpc_composite(raw, members)
+    if len(comp) < 60:
+        raise ValueError(f"only {len(comp)} days of prices")
+    cl = comp["Close"]
+    lines = (("21 EMA", cl.ewm(span=21, adjust=False).mean(), "#2f81f7", 1),         # blue
+             ("50 SMA", cl.rolling(50).mean(), "#ff69b4", 2),                        # pink
+             ("200 SMA", cl.rolling(200).mean(), "#b07242", 3))                      # brown
+    v = comp.iloc[-GROUP_CHART_DAYS:]
+    chg = (cl.iloc[-1] / cl.iloc[-2] - 1) * 100
+    hi = (cl.iloc[-1] / v["High"].max() - 1) * 100
+    st.markdown(f"#### 🕯️ {group} as one chart · #1 {label} <span style='color:{'#00e676' if chg >= 0 else '#FF6B6B'};'>"
+                f"({chg:+.1f}%)</span> <span style='color:#888;font-size:12px;'>equal weight of {', '.join(members)} · "
+                f"{comp.index[-1].strftime('%d %b %Y')} · {abs(hi):.1f}% below the 1-year high</span>", unsafe_allow_html=True)
+    fig = go.Figure(go.Candlestick(
+        x=v.index, open=v["Open"], high=v["High"], low=v["Low"], close=v["Close"], name="Group",
         increasing=dict(line=dict(color="#26a641", width=1), fillcolor="#26a641"),
         decreasing=dict(line=dict(color="#f85149", width=1), fillcolor="#f85149"), showlegend=False))
-    for _grpc_l, _grpc_s, _grpc_col, _grpc_w in _grpc_lines:
-        _grpc_fig.add_trace(go.Scatter(x=_grpc_v.index, y=_grpc_s.reindex(_grpc_v.index), name=_grpc_l, mode="lines",
-                                       line=dict(color=_grpc_col, width=_grpc_w)))
-    _grpc_fig = _tsf_layout(_grpc_fig, 480, f"{GROUP_CHART_NAME}, daily, past year")
-    _grpc_gaps = pd.bdate_range(_grpc_v.index[0], _grpc_v.index[-1]).difference(_grpc_v.index)     # holidays
-    _grpc_fig.update_xaxes(rangeslider_visible=False, rangebreaks=[dict(bounds=["sat", "mon"]), dict(values=list(_grpc_gaps))])
-    st.plotly_chart(_grpc_fig, width="stretch", key="grpc_fig")
-    _grpc_first = {t: _tsf_naive(_grpc_raw["Close"])[t].first_valid_index() for t in _grpc_m}
-    _grpc_late = [f"{t} {d.strftime('%d %b %Y')}" for t, d in _grpc_first.items() if d > _grpc.index[0] + pd.Timedelta(days=10)]
-    st.caption(f"Index, start of the 2-year data = 100. {int(_grpc_n.iloc[-1])} of {len(_grpc_m)} members have a bar on the last day."
-               + (f" Joined later, when their prices start: {', '.join(_grpc_late)}." if _grpc_late else "")
-               + f" Left out: {', '.join(t for t in _grpc_all if t not in _grpc_m)}. Highs and lows of the members are averaged, so the "
-                 "wicks are slightly longer than those of a real basket.")
-except Exception as _grpc_e:
-    st.warning(f"{GROUP_CHART_NAME} as one chart unavailable right now: {type(_grpc_e).__name__}: {str(_grpc_e)[:150]}")
+    for name, line, color, width in lines:
+        fig.add_trace(go.Scatter(x=v.index, y=line.reindex(v.index), name=name, mode="lines", line=dict(color=color, width=width)))
+    fig = _tsf_layout(fig, 480, f"{group}, daily, past year")
+    gaps = pd.bdate_range(v.index[0], v.index[-1]).difference(v.index)               # holidays
+    fig.update_xaxes(rangeslider_visible=False, rangebreaks=[dict(bounds=["sat", "mon"]), dict(values=list(gaps))])
+    st.plotly_chart(fig, width="stretch", key=key)
+    closes = _tsf_naive(raw["Close"])
+    first = {t: closes[t].first_valid_index() for t in members}
+    late = [f"{t} {d.strftime('%d %b %Y')}" for t, d in first.items() if d > comp.index[0] + pd.Timedelta(days=10)]
+    left_out = [t for t in tickers if t not in members]
+    st.caption(f"Index, start of the 2-year data = 100. {int(n.iloc[-1])} of {len(members)} members have a bar on the last day."
+               + (f" Joined later, when their prices start: {', '.join(late)}." if late else "")
+               + (f" Left out (funds, or no prices): {', '.join(left_out)}." if left_out else "")
+               + " Highs and lows of the members are averaged, so the wicks are slightly longer than those of a real basket.")
+
+
+for _grpc_table, _grpc_label, _grpc_key in (("df_main", "Industry RS", "grpc_fig_main"),
+                                            ("_nrs_df", "Rank-Then-Blend", "grpc_fig_rtb")):
+    st.markdown("---")
+    try:
+        _grpc_render(_grpc_top_group(_grpc_table), _grpc_label, _grpc_key)
+    except Exception as _grpc_e:
+        st.warning(f"Top group as one chart · #1 {_grpc_label} unavailable right now: {type(_grpc_e).__name__}: {str(_grpc_e)[:150]}")
 
 # ==============================================================================
 # X TICKER TRACKER — which tickers the followed traders name on X (added 29 Dec 2026)
