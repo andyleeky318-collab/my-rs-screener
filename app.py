@@ -25197,7 +25197,7 @@ def render_market_monitor():
     asof = b.index[-1].strftime("%Y-%m-%d")
 
     st.markdown(
-        f"#### 🧭 CurSir — Market Monitor Breadth & Industry Momentum "
+        f"#### 🧭 CurSir — Sector Rotation "
         f"<span style='color:#888;font-size:12px;'>(close {asof} · US common + ADR, no ETF · "
         f"≥&#36;5 · ≥300k sh · sample {int(last['sample']):,})</span>",
         unsafe_allow_html=True,
@@ -27119,7 +27119,7 @@ try:
 
     render_section_header_with_copy(
         lambda: st.markdown(
-            f"<h4>🧘 Calm in Turbulence <span style='font-weight:bold;'>({len(_cit_matches)})</span> "
+            f"<h4>🧘 SetupFactor - Calm in Turbulence <span style='font-weight:bold;'>({len(_cit_matches)})</span> "
             f"<span style='color:#888; font-size:12px; font-weight:normal;'>"
             #f"[KNOWN_STOCKS · price ${LIQ_MIN_PRICE}–${LIQ_MAX_PRICE}, 50-day avg $ vol ≥${LIQ_MIN_DOLLAR_VOL_M}M · "
             f"change today ≥0% · today's ATR ≤{CALM_ATR_MULT}× ATR({CALM_ATR_LEN}) · "
