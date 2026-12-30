@@ -193,6 +193,7 @@ SECTION_KEYWORDS = [
     "CurSir — Market Monitor Breadth & Industry Momentum",
     "Statistically strong",
     #"Secular Bull Bear",
+    "CurSir — Breadth Gates for the Trading Bots",
     "Rank-Then-Blend Comp RS",
     "Leveraged ETF Heat Gauge",
     "Bull vs Bear by Avg $ Volume tier",
@@ -208,7 +209,6 @@ SECTION_KEYWORDS = [
     "AI Market Verdict",
     #"Holding: not above the 5 SMA yet",
     #"KQ condition odds",
-    "Breadth Gates for the Trading Bots",
     "Extreme-IV Option-Selling Screener",
     "as one chart",                         # group candle chart (GROUP_CHART_NAME in app.py)
     "Tickers named on X",
