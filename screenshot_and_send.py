@@ -209,7 +209,7 @@ SECTION_KEYWORDS = [
     "AI Market Verdict",
     #"Holding: not above the 5 SMA yet",
     #"KQ condition odds",
-    "Extreme-IV Option-Selling Screener",
+    #"Extreme-IV Option-Selling Screener",
     "as one chart",                         # group candle chart (GROUP_CHART_NAME in app.py)
     "Tickers named on X",
     "Ticker mentions per day", #TBR
