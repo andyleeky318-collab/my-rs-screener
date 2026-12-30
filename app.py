@@ -1897,6 +1897,190 @@ with st.spinner("Computing market breadth & stage analysis..."):
         stocks_tuple, ticker_dfs_shared, benchmark_df_shared
     )
 
+# ── ARK Funds — Daily / 1 Week / 1 Month (same SVG design as LIME_STOCKS) ──
+#st.markdown("---")
+
+ARK_TICKERS = ['ARKG', 'ARKK', 'ARKQ', 'ARKW', 'ARKF', 'ARKX']
+
+@st.cache_data(ttl=3600)
+def download_ark_stocks_data(tickers_tuple):
+    raw = yf.download(list(tickers_tuple), period="2mo", interval="1d", progress=False, auto_adjust=True)
+    dfs = {}
+    for t in tickers_tuple:
+        try:
+            df = pd.DataFrame({'Close': raw['Close'][t]}).dropna()
+            if not df.empty:
+                dfs[t] = df
+        except Exception:
+            continue
+    return dfs
+
+ark_ticker_dfs = timed("download_ark_stocks_data", download_ark_stocks_data, tuple(ARK_TICKERS))
+
+ark_perf_rows = []
+for sym in ARK_TICKERS:
+    df_sym = ark_ticker_dfs.get(sym)
+    if df_sym is None or len(df_sym) < 2:
+        continue
+    c_today = df_sym['Close'].iloc[-1]
+    c_prev  = df_sym['Close'].iloc[-2]
+    if pd.isna(c_today) or pd.isna(c_prev) or c_prev == 0:
+        continue
+    pct_1d = round((c_today - c_prev) / c_prev * 100, 2)
+
+    c_1w = df_sym['Close'].iloc[-6] if len(df_sym) >= 6 else None
+    pct_1w = round((c_today - c_1w) / c_1w * 100, 2) if (c_1w is not None and not pd.isna(c_1w) and c_1w != 0) else None
+
+    c_1m = df_sym['Close'].iloc[-22] if len(df_sym) >= 22 else None
+    pct_1m = round((c_today - c_1m) / c_1m * 100, 2) if (c_1m is not None and not pd.isna(c_1m) and c_1m != 0) else None
+
+    ark_perf_rows.append({
+        "sym": sym, "pct": pct_1d, "pct_1w": pct_1w, "pct_1m": pct_1m,
+        "is_2m_high": bool(c_today >= df_sym['Close'].max())
+    })
+
+if ark_perf_rows:
+
+    ark_two_month_high_syms = {r["sym"] for r in ark_perf_rows if r.get("is_2m_high")}
+
+    ark_pattern_defs = """
+    <defs>
+    <pattern id="ark-stripe-blue" width="6" height="6" patternTransform="rotate(45)" patternUnits="userSpaceOnUse">
+        <rect width="6" height="6" fill="#9CC4EA"/>
+        <line x1="0" y1="0" x2="0" y2="6" stroke="#378ADD" stroke-width="3"/>
+    </pattern>
+    <pattern id="ark-stripe-pink" width="6" height="6" patternTransform="rotate(45)" patternUnits="userSpaceOnUse">
+        <rect width="6" height="6" fill="#FFC2DE"/>
+        <line x1="0" y1="0" x2="0" y2="6" stroke="#FF69B4" stroke-width="3"/>
+    </pattern>
+    </defs>
+    """
+
+    ARK_BAR_MAX_PX = 175
+
+    ark_rows_1d = sorted(ark_perf_rows, key=lambda x: -x["pct"])
+    ark_rows_1w = sorted([r for r in ark_perf_rows if r["pct_1w"] is not None], key=lambda x: -x["pct_1w"])
+    ark_rows_1m = sorted([r for r in ark_perf_rows if r["pct_1m"] is not None], key=lambda x: -x["pct_1m"])
+
+    ark_max_abs_1d = max(abs(r["pct"])     for r in ark_rows_1d) or 1
+    ark_max_abs_1w = max(abs(r["pct_1w"])  for r in ark_rows_1w) or 1
+    ark_max_abs_1m = max(abs(r["pct_1m"])  for r in ark_rows_1m) or 1
+
+    ARK_ROW_H   = 21
+    ARK_LABEL_W = 120
+    ARK_COL_W   = ARK_LABEL_W + ARK_BAR_MAX_PX
+    ARK_GAP     = 55
+    ARK_PADDING = 13
+    ARK_FS      = 13
+
+    ark_N      = max(len(ark_rows_1d), len(ark_rows_1w), len(ark_rows_1m))
+    ARK_SVG_W  = ARK_COL_W * 3 + ARK_GAP * 2 + ARK_PADDING * 2
+
+    ARK_X0_1d = ARK_PADDING
+    ARK_X0_1w = ARK_PADDING + ARK_COL_W + ARK_GAP
+    ARK_X0_1m = ARK_PADDING + (ARK_COL_W + ARK_GAP) * 2
+
+    ARK_HEADER_H = 20
+    ARK_SVG_H    = ark_N * ARK_ROW_H + ARK_PADDING * 2 + ARK_HEADER_H
+
+    def ark_col_header(col_x, label):
+        center_x = col_x + ARK_LABEL_W // 2 + ARK_BAR_MAX_PX // 2
+        return (
+            f'<text x="{center_x}" y="{ARK_PADDING + 12}" '
+            f'font-size="10" font-family="Source Sans Pro,sans-serif" '
+            f'font-weight="700" fill="#888888" text-anchor="middle" '
+            f'letter-spacing="1">{label}</text>'
+        )
+
+    ark_sgt_now_str = datetime.datetime.now(ZoneInfo("Asia/Singapore")).strftime("%Y-%m-%d %H:%M")
+
+    ark_headers_html = (
+        ark_col_header(ARK_X0_1d, f"DAILY ({ark_sgt_now_str})") +
+        ark_col_header(ARK_X0_1w, "1 WEEK (Developing)") +
+        ark_col_header(ARK_X0_1m, "1 MONTH (Leading Theme)")
+    )
+
+    def ark_row_y(i):
+        return ARK_PADDING + ARK_HEADER_H + i * ARK_ROW_H + ARK_ROW_H
+
+    def ark_bar_end_x(col_x, pct, max_abs):
+        return col_x + ARK_LABEL_W + int(abs(pct) / max_abs * ARK_BAR_MAX_PX)
+
+    def ark_color(pct):
+        return "#378ADD" if pct >= 0 else "#FF69B4"
+
+    def ark_sign(pct):
+        return f"+{pct:.2f}%" if pct >= 0 else f"{pct:.2f}%"
+
+    def ark_build_index(rows, pct_key, max_abs, col_x):
+        return {
+            r["sym"]: (i, ark_bar_end_x(col_x, r[pct_key], max_abs))
+            for i, r in enumerate(rows)
+        }
+
+    ark_idx_1d = ark_build_index(ark_rows_1d, "pct",    ark_max_abs_1d, ARK_X0_1d)
+    ark_idx_1w = ark_build_index(ark_rows_1w, "pct_1w", ark_max_abs_1w, ARK_X0_1w)
+    ark_idx_1m = ark_build_index(ark_rows_1m, "pct_1m", ark_max_abs_1m, ARK_X0_1m)
+
+    def ark_draw_col(rows, pct_key, max_abs, col_x, stripe_syms=None):
+        html = ""
+        for i, r in enumerate(rows):
+            pct   = r[pct_key]
+            sym   = r["sym"]
+            bw    = max(int(abs(pct) / max_abs * ARK_BAR_MAX_PX), 2)
+            c     = ark_color(pct)
+            y     = ark_row_y(i)
+            label = ark_sign(pct)
+
+            bar_fill = c
+            if stripe_syms and sym in stripe_syms:
+                bar_fill = "url(#ark-stripe-blue)" if c == "#378ADD" else "url(#ark-stripe-pink)"
+
+            html += (
+                f'<rect x="{col_x + ARK_LABEL_W}" y="{y - 4}" '
+                f'width="{bw}" height="11" rx="2" fill="{bar_fill}"/>'
+            )
+            html += (
+                f'<text x="{col_x + 58}" y="{y + 4}" '
+                f'font-size="{ARK_FS}" font-family="Source Sans Pro,sans-serif" '
+                f'font-weight="600" fill="{c}" '
+                f'text-anchor="end">{label}</text>'
+            )
+            ticker_color = (
+                "#FFD700" if sym == "SPY"
+                else "#ADFF2F" if sym == "QQQ"
+                else "#FFD700" if sym == "RSP"
+                else "#cccccc"
+            )
+            html += (
+                f'<text x="{col_x + 62}" y="{y + 4}" '
+                f'font-size="{ARK_FS}" font-family="Source Sans Pro,sans-serif" '
+                f'font-weight="600" fill="{ticker_color}" '
+                f'text-anchor="start">{sym}</text>'
+            )
+        return html
+
+    ark_cols_html  = ark_draw_col(ark_rows_1d, "pct",    ark_max_abs_1d, ARK_X0_1d, stripe_syms=ark_two_month_high_syms)
+    ark_cols_html += ark_draw_col(ark_rows_1w, "pct_1w", ark_max_abs_1w, ARK_X0_1w, stripe_syms=ark_two_month_high_syms)
+    ark_cols_html += ark_draw_col(ark_rows_1m, "pct_1m", ark_max_abs_1m, ARK_X0_1m, stripe_syms=ark_two_month_high_syms)
+
+    ark_html_out = f"""
+    <div style="background:#0e1117; border-radius:6px;">
+    <svg xmlns="http://www.w3.org/2000/svg"
+        width="{ARK_SVG_W}" height="{ARK_SVG_H}"
+        style="display:block;">
+        {ark_pattern_defs}
+        {ark_headers_html}
+        {ark_cols_html}
+    </svg>
+    </div>
+    """
+
+    st.components.v1.html(ark_html_out, height=ARK_SVG_H + 24, scrolling=False)
+else:
+    st.info("No ARK Funds performance data available.")
+
+
 if breadth_total > 0:
 
     # ── Helper: one breadth bar (compact, label above, counts below) ──────
@@ -20171,7 +20355,7 @@ VOL_TIERS = [
 # ==============================================================================
 st.markdown("---")
 st.markdown(
-    "### 🌊 Market Internal "
+    "### 🌊 Market Internal - Oversold Rally "
     "<span style='color:#888; font-size:12px;'>(Short term + Long term)</span>",
     unsafe_allow_html=True,
 )
@@ -20339,191 +20523,769 @@ else:
     #     "window, mirroring the normalized MCO/MCSI approach shown in the reference chart."
     # )
 
-# ── ARK Funds — Daily / 1 Week / 1 Month (same SVG design as LIME_STOCKS) ──
-#st.markdown("---")
 
-ARK_TICKERS = ['ARKG', 'ARKK', 'ARKQ', 'ARKW', 'ARKF', 'ARKX']
+# Two small helpers shared with the SetupFactor (_tsf) sections further down; defined here because the Correction Tracker needs them first.
+def _tsf_naive(obj):
+    idx = pd.DatetimeIndex(obj.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    obj = obj.copy()
+    obj.index = idx.normalize()
+    return obj[~obj.index.duplicated(keep="last")]
 
+
+def _tsf_layout(fig, height=280, title=None):
+    fig.update_layout(
+        height=height, margin=dict(l=20, r=20, t=36 if title else 10, b=20),
+        title=dict(text=title, font=dict(size=13, color="#dddddd"), x=0.01) if title else None,
+        plot_bgcolor="rgba(20,22,30,1)", paper_bgcolor="rgba(13,17,23,0)",
+        font=dict(color="#cccccc"), barmode="relative",
+        legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="right", x=1, font=dict(size=10)),
+        xaxis=dict(showgrid=False, tickfont=dict(size=9, color="#888888")),
+        yaxis=dict(showgrid=True, gridcolor="rgba(120,120,120,0.15)", tickfont=dict(color="#888888")),
+    )
+    return fig
+
+
+# ==============================================================================
+# CORRECTION TRACKER — 8 warning signals seen before past 10 % falls (added 28 Dec 2026)
+# Self-contained: one small Yahoo download of its own (cached 1 h), own names (_corr*), touches nothing else.
+# Study: S&P 500 closes, Jul 2007 - Dec 2026, days within 5 % of the high; "chance" = a close 10 % or more below
+# the high within the next 60 sessions (17 % on an average day). Score 5+ was lit before all 8 corrections, but
+# only 10 of its 33 separate alarms were right and the S&P rose 1.2 % on average in the next 40 sessions:
+# a tracker for deciding about a hedge (e.g. a seagull), NOT an automatic hedge signal.
+# ==============================================================================
+_CORR_SYMS = ("^GSPC", "^VIX", "^VIX3M", "HYG", "IEF", "XLY", "XLP", "SMH", "SPY", "RSP")
+# RSP / SPY counts since 29 Dec 2026 (8 signals, levels 4 / 5; before: 7 signals, 3 / 4): 34 % of the days at 5+ were followed by a 10 % fall, against 26 %.
+_CORR_WATCH, _CORR_HEDGE = 4, 5          # score: from 4 = watch, from 5 = consider a hedge
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _corr_download():
+    """-> (closes, S&P 500 volume), 2 years, on the S&P 500's trading days. Raises (= not cached) without the S&P 500."""
+    raw = yf_download_batched(list(_CORR_SYMS), period="2y", interval="1d", progress=False, auto_adjust=True)
+    close, volume = _tsf_naive(raw["Close"]).astype(float), _tsf_naive(raw["Volume"]).astype(float)
+    days = close.index[close["^GSPC"].notna()]
+    if len(days) < 260:
+        raise ValueError(f"only {len(days)} days of S&P 500 prices")
+    return close.reindex(days), volume["^GSPC"].reindex(days)
+
+
+def _corr_signals(close, volume):
+    """-> list of (name, trigger text, chance text, today's value text, daily Series 1 / 0 / NaN = no data)."""
+    def flag(cond, *need):
+        ok = pd.concat(need, axis=1).notna().all(axis=1)
+        return cond.astype(float).where(ok).reindex(close.index)
+
+    def ratio(a, b):
+        r = (close[a] / close[b]).dropna() if a in close and b in close else pd.Series(dtype=float)
+        return r, r.rolling(50).mean()
+
+    def vs(x, ma):
+        d = (x / ma - 1).reindex(close.index).iloc[-1] if len(x) else np.nan
+        return "no data" if pd.isna(d) else f"{d * 100:+.1f}% vs its 50 SMA"
+
+    def num(x, fmt):
+        return "no data" if x is None or pd.isna(x) else fmt.format(x)
+
+    spx = close["^GSPC"]
+    spx50 = spx.rolling(50).mean()
+    dist = ((spx.pct_change(fill_method=None) <= -0.002) & (volume > volume.shift(1))).astype(float).rolling(25).sum()
+    empty = pd.Series(dtype=float)
+    vix = close["^VIX"].dropna() if "^VIX" in close else empty
+    vix50 = vix.rolling(50).mean()
+    vix3 = close["^VIX3M"] if "^VIX3M" in close else empty
+    term = (vix / vix3).dropna()
+    credit, credit50 = ratio("HYG", "IEF")
+    cons, cons50 = ratio("XLY", "XLP")
+    semi, semi50 = ratio("SMH", "SPY")
+    wide, _ = ratio("RSP", "SPY")
+    wide60 = wide.pct_change(60, fill_method=None)
+
+    def last(x):
+        x = x.reindex(close.index)
+        return x.iloc[-1] if len(x) else np.nan
+
+    return [
+        ("S&P 500 below its 50 SMA", "close &lt; 50 SMA", "22%", vs(spx, spx50), flag(spx < spx50, spx, spx50)),
+        ("Distribution days", "6 or more in 25 sessions", "20%", num(last(dist), "{:.0f} in 25"), flag(dist >= 6, dist)),
+        ("VIX jump", "VIX &gt; 1.2 × its 50-day average", "21%", num(last(vix / vix50), "{:.2f} ×"),
+         flag(vix > 1.2 * vix50, vix, vix50)),
+        ("VIX above VIX3M", "ratio &gt; 1", "25%", num(last(term), "{:.2f}"), flag(term > 1, term)),
+        ("Credit: HYG / IEF", "below its 50 SMA", "19%", vs(credit, credit50), flag(credit < credit50, credit, credit50)),
+        ("Consumers: XLY / XLP", "below its 50 SMA", "16%", vs(cons, cons50), flag(cons < cons50, cons, cons50)),
+        ("Chips: SMH / SPY", "below its 50 SMA", "24%", vs(semi, semi50), flag(semi < semi50, semi, semi50)),
+        ("Narrow market: RSP / SPY", "down 2% or more in 60 sessions", "30%",
+         "no data" if pd.isna(last(wide60)) else f"{last(wide60) * 100:+.1f}% in 60 sessions", flag(wide60 <= -0.02, wide60)),
+    ]
+
+
+try:
+    _corr_c, _corr_v = timed("correction_tracker_download", _corr_download)
+    _corr_rows = _corr_signals(_corr_c, _corr_v)
+    _corr_all = pd.concat([r[4] for r in _corr_rows], axis=1)
+    _corr_hist = _corr_all.sum(axis=1).where(_corr_all.notna().any(axis=1)).dropna().iloc[-252:]
+    _corr_score = int(_corr_hist.iloc[-1])
+    _corr_nodata = int(_corr_all.iloc[-1].isna().sum())
+    _corr_spx = _corr_c["^GSPC"]
+    _corr_dd = (_corr_spx.iloc[-1] / _corr_spx.max() - 1) * 100
+    _corr_clr = lambda v: "#FF6B6B" if v >= _CORR_HEDGE else ("#FFD54F" if v >= _CORR_WATCH else "#00e676")
+    _corr_word = ("CONSIDER A HEDGE" if _corr_score >= _CORR_HEDGE else "WATCH" if _corr_score >= _CORR_WATCH else "CALM")
+    st.markdown("---")
+    st.markdown(f"#### 🪂 Correction Tracker <span style='color:{_corr_clr(_corr_score)};'>({_corr_score} of {len(_corr_rows)} · {_corr_word})</span> "
+                f"<span style='color:#888;font-size:12px;'>daily bar of {_corr_spx.index[-1].strftime('%d %b %Y')} · S&P 500 "
+                f"{abs(_corr_dd):.1f}% below its 2-year high"
+                f"{f' · {_corr_nodata} signal(s) without data, counted as off' if _corr_nodata else ''}</span>", unsafe_allow_html=True)
+    _corr_td = "padding:5px 10px;border-bottom:1px solid #333;font-size:13px;"
+    _corr_html = ("<table style='width:100%;border-collapse:collapse;'><thead><tr style='background:#1e1e1e;color:#ccc;'>"
+                  + "".join(f"<th style='{_corr_td}text-align:left;'>{h}</th>" for h in
+                            ("Signal", "Today", "Lit when", "Lit", "Chance of a 10% fall when lit"))
+                  + "</tr></thead><tbody>")
+    for _corr_n, _corr_trig, _corr_ch, _corr_today, _corr_s in _corr_rows:
+        _corr_l = _corr_s.iloc[-1]
+        _corr_m = "—" if pd.isna(_corr_l) else ("🔴 yes" if _corr_l else "🟢 no")
+        _corr_html += (f"<tr><td style='{_corr_td}'>{_corr_n.replace('&', '&amp;')}</td><td style='{_corr_td}'>{_corr_today}</td>"
+                       f"<td style='{_corr_td}'>{_corr_trig}</td><td style='{_corr_td}white-space:nowrap;'>{_corr_m}</td>"
+                       f"<td style='{_corr_td}'>{_corr_ch}</td></tr>")
+    st.markdown(_corr_html + "</tbody></table>", unsafe_allow_html=True)
+    _corr_fig = go.Figure(go.Bar(x=_corr_hist.index, y=_corr_hist, marker_color=[_corr_clr(v) for v in _corr_hist],
+                                 marker_line_width=0, hovertemplate="%{x|%d %b %Y}: %{y:.0f} of 8<extra></extra>"))
+    _corr_fig.add_hline(y=_CORR_HEDGE - 0.5, line=dict(color="#FF6B6B", width=1, dash="dash"))
+    _corr_fig = _tsf_layout(_corr_fig, 230, f"Score, past year (red = {_CORR_HEDGE} or more)")
+    _corr_fig.update_yaxes(range=[0, 8], dtick=1)
+    _corr_fig.update_layout(bargap=0)
+    st.plotly_chart(_corr_fig, width="stretch", key="corr_fig_score")
+    st.caption("A tracker, not a hedge signal. Since 2007 a score of 5+ was lit before all 8 falls of 10% or more, with the S&P 500 "
+               "already 1.3-7.8% off its high, but only 10 of its 33 separate alarms were right, and the S&P 500 rose 1.2% on "
+               "average over the next 40 sessions. Chance = a close 10% or more below the high within 60 sessions, for days within "
+               "5% of the high (2008-2026; 16% on an average day). A seagull (buy a put, sell a lower put, sell a call) gives up the rebound "
+               "above the call and stops protecting below the lower put. During market hours today's bar is not final.")
+except Exception as _corr_e:
+    st.warning(f"Correction Tracker unavailable right now: {type(_corr_e).__name__}: {str(_corr_e)[:150]}")
+
+
+# VIX data for Risk Mode below and for the Lazy Exposure verdict further down.
 @st.cache_data(ttl=3600)
-def download_ark_stocks_data(tickers_tuple):
-    raw = yf.download(list(tickers_tuple), period="2mo", interval="1d", progress=False, auto_adjust=True)
-    dfs = {}
-    for t in tickers_tuple:
-        try:
-            df = pd.DataFrame({'Close': raw['Close'][t]}).dropna()
-            if not df.empty:
-                dfs[t] = df
-        except Exception:
-            continue
-    return dfs
-
-ark_ticker_dfs = timed("download_ark_stocks_data", download_ark_stocks_data, tuple(ARK_TICKERS))
-
-ark_perf_rows = []
-for sym in ARK_TICKERS:
-    df_sym = ark_ticker_dfs.get(sym)
-    if df_sym is None or len(df_sym) < 2:
-        continue
-    c_today = df_sym['Close'].iloc[-1]
-    c_prev  = df_sym['Close'].iloc[-2]
-    if pd.isna(c_today) or pd.isna(c_prev) or c_prev == 0:
-        continue
-    pct_1d = round((c_today - c_prev) / c_prev * 100, 2)
-
-    c_1w = df_sym['Close'].iloc[-6] if len(df_sym) >= 6 else None
-    pct_1w = round((c_today - c_1w) / c_1w * 100, 2) if (c_1w is not None and not pd.isna(c_1w) and c_1w != 0) else None
-
-    c_1m = df_sym['Close'].iloc[-22] if len(df_sym) >= 22 else None
-    pct_1m = round((c_today - c_1m) / c_1m * 100, 2) if (c_1m is not None and not pd.isna(c_1m) and c_1m != 0) else None
-
-    ark_perf_rows.append({
-        "sym": sym, "pct": pct_1d, "pct_1w": pct_1w, "pct_1m": pct_1m,
-        "is_2m_high": bool(c_today >= df_sym['Close'].max())
-    })
-
-if ark_perf_rows:
-
-    ark_two_month_high_syms = {r["sym"] for r in ark_perf_rows if r.get("is_2m_high")}
-
-    ark_pattern_defs = """
-    <defs>
-    <pattern id="ark-stripe-blue" width="6" height="6" patternTransform="rotate(45)" patternUnits="userSpaceOnUse">
-        <rect width="6" height="6" fill="#9CC4EA"/>
-        <line x1="0" y1="0" x2="0" y2="6" stroke="#378ADD" stroke-width="3"/>
-    </pattern>
-    <pattern id="ark-stripe-pink" width="6" height="6" patternTransform="rotate(45)" patternUnits="userSpaceOnUse">
-        <rect width="6" height="6" fill="#FFC2DE"/>
-        <line x1="0" y1="0" x2="0" y2="6" stroke="#FF69B4" stroke-width="3"/>
-    </pattern>
-    </defs>
+def fetch_vix_term_structure_v0(period="6mo"):
     """
+    VIX vs VIX3M. Contango (VIX < VIX3M) = normal/complacent market.
+    Backwardation (VIX >= VIX3M) = near-term fear exceeds medium-term fear,
+    historically a defensive signal.
+    """
+    try:
+        raw = yf.download(["^VIX", "^VIX3M"], period=period, interval="1d",
+                           progress=False, auto_adjust=True)
+        close = raw["Close"] if isinstance(raw.columns, pd.MultiIndex) else raw[["Close"]]
+        close = close.dropna()
+        if close.empty or "^VIX" not in close.columns or "^VIX3M" not in close.columns:
+            return pd.DataFrame()
 
-    ARK_BAR_MAX_PX = 175
+        df = pd.DataFrame({
+            "VIX": close["^VIX"],
+            "VIX3M": close["^VIX3M"],
+        }).dropna()
+        df["Ratio"] = df["VIX"] / df["VIX3M"]  # >= 1.0 = backwardation
+        return df
+    except Exception as e:
+        st.warning(f"VIX term structure fetch error: {e}")
+        return pd.DataFrame()
 
-    ark_rows_1d = sorted(ark_perf_rows, key=lambda x: -x["pct"])
-    ark_rows_1w = sorted([r for r in ark_perf_rows if r["pct_1w"] is not None], key=lambda x: -x["pct_1w"])
-    ark_rows_1m = sorted([r for r in ark_perf_rows if r["pct_1m"] is not None], key=lambda x: -x["pct_1m"])
 
-    ark_max_abs_1d = max(abs(r["pct"])     for r in ark_rows_1d) or 1
-    ark_max_abs_1w = max(abs(r["pct_1w"])  for r in ark_rows_1w) or 1
-    ark_max_abs_1m = max(abs(r["pct_1m"])  for r in ark_rows_1m) or 1
+with st.spinner("Fetching VIX term structure..."):
+    verdict_vix_df = timed("fetch_vix_term_structure_v0", fetch_vix_term_structure_v0)
 
-    ARK_ROW_H   = 21
-    ARK_LABEL_W = 120
-    ARK_COL_W   = ARK_LABEL_W + ARK_BAR_MAX_PX
-    ARK_GAP     = 55
-    ARK_PADDING = 13
-    ARK_FS      = 13
 
-    ark_N      = max(len(ark_rows_1d), len(ark_rows_1w), len(ark_rows_1m))
-    ARK_SVG_W  = ARK_COL_W * 3 + ARK_GAP * 2 + ARK_PADDING * 2
+# ==============================================================================
+# RISK MODE CHECKLIST — 0.25% / 0.5% RISK PER TRADE (added 11 Dec 2026)
+#
+# Eight market checks, each "met" or "not met"; the score is how many are met.
+#   ON  (risk_env.txt "yes") when the score reaches RISK_ENV_ON_SCORE (7 of 8; was 6 until 28 Dec 2026);
+#   once ON it stays ON until the score falls to RISK_ENV_OFF_SCORE (4) or below
+#   (the previous trading day's line in risk_env.txt is the memory).
+# A check whose data is missing counts as NOT met (fail-safe).
+#   1 QQQ/SPY ratio above its 50-day SMA and that SMA higher than 5 days ago
+#   2 KQ cond1 (QQQ 10MA > 20MA, both rising)  — same as KQ Breakout Healthy
+#   3 Distribution: fewer than 3 of SPY/QQQ/SMH/IWM triggered (dist_history no)
+#   4 Market Regime (% above 200 EMA) >= 60%
+#   5 VIX < 20
+#   6 RS Leader + TML counts: average of their 60-day percentiles >= 50 (changed 11 Dec 2026 from
+#     'neither at its 60-day low'; backtest: met 0.205R / not met 0.018R, same 29 Apr 2026 turn-on)
+#   7 Deepvue theme: >= 60% of LIME_STOCKS above their 21 EMA
+#   8 Pine RS table: none of XLV / XLP / XLU in the top 10 (defensive leadership)
+# Watch-only rows (shown, not counted; kept for building history): stall days,
+# Stage 2 vs Stage 4, RS quadrant, Minervini count vs its 50-day average and the
+# 21EMA cloud / wick / 50MA bounce counts.
+# The bots add their own trade check (trailing 4 weeks > 0%) before they use
+# 0.5%: the screener cannot see trades.
+# Backtest 2019 - Nov 2026 (oops / pullback / breakout, bot exits, 3,918
+# trades; analysis 11 Dec 2026): with the bot trade check, return / max
+# drawdown 10.8 vs 7.7 for a fixed 0.25%; first ON 29 Apr 2026 after the
+# 30 Mar 2026 low.
+# risk_env.txt in the PUBLIC repo root (same pattern as dist_history.txt): one
+# line per trading day "YYYY-MM-DD,yes|no", today's line upserted, lazy write,
+# soft-fail; never affects any other section.
+# ==============================================================================
+RISK_ENV_PUBLIC_FILEPATH = "risk_env.txt"
+RISK_ENV_ON_SCORE = 7
+RISK_ENV_OFF_SCORE = 4
+RISK_ENV_REGIME_MIN = 60.0
+RISK_ENV_VIX_MAX = 20.0
+RISK_ENV_LEAD_PCT_MIN = 50          # check 6: average 60-day percentile of the RS Leader + TML counts
+RISK_ENV_THEME_MIN = 60.0
+RISK_ENV_DEFENSIVE = ("XLV", "XLP", "XLU")
+_RISK_ENV_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}),(yes|no)$")
 
-    ARK_X0_1d = ARK_PADDING
-    ARK_X0_1w = ARK_PADDING + ARK_COL_W + ARK_GAP
-    ARK_X0_1m = ARK_PADDING + (ARK_COL_W + ARK_GAP) * 2
 
-    ARK_HEADER_H = 20
-    ARK_SVG_H    = ark_N * ARK_ROW_H + ARK_PADDING * 2 + ARK_HEADER_H
+@st.cache_resource(show_spinner=False)
+def _risk_env_memo():
+    """Process-wide memo: 'rows' (last known file content), 'last' (date, value) saved."""
+    return {}
 
-    def ark_col_header(col_x, label):
-        center_x = col_x + ARK_LABEL_W // 2 + ARK_BAR_MAX_PX // 2
-        return (
-            f'<text x="{center_x}" y="{ARK_PADDING + 12}" '
-            f'font-size="10" font-family="Source Sans Pro,sans-serif" '
-            f'font-weight="700" fill="#888888" text-anchor="middle" '
-            f'letter-spacing="1">{label}</text>'
-        )
 
-    ark_sgt_now_str = datetime.datetime.now(ZoneInfo("Asia/Singapore")).strftime("%Y-%m-%d %H:%M")
+def _risk_env_fetch():
+    """-> (sha, rows) of risk_env.txt in the public repo; (None, {}) when the file does not exist yet.
+    Raises on any other error (the caller soft-fails)."""
+    repo = st.secrets.get("GITHUB_PUBLIC_REPO")
+    branch = st.secrets.get("GITHUB_PUBLIC_BRANCH", "main")
+    if not repo or not (st.secrets.get("GITHUB_PUBLIC_TOKEN") or st.secrets.get("GITHUB_TOKEN")):
+        raise RuntimeError("GitHub public repo / token not configured")
+    url = f"{GITHUB_API}/repos/{repo}/contents/{RISK_ENV_PUBLIC_FILEPATH}"
+    resp = requests.get(url, headers=_github_public_headers(), params={"ref": branch}, timeout=10)
+    if resp.status_code == 404:
+        return None, {}
+    resp.raise_for_status()
+    data = resp.json()
+    rows = {}
+    for line in base64.b64decode(data["content"]).decode().splitlines():
+        m = _RISK_ENV_LINE_RE.match(line.strip())
+        if m:
+            rows[m.group(1)] = m.group(2)
+    return data.get("sha"), rows
 
-    ark_headers_html = (
-        ark_col_header(ARK_X0_1d, f"DAILY ({ark_sgt_now_str})") +
-        ark_col_header(ARK_X0_1w, "1 WEEK (Developing)") +
-        ark_col_header(ARK_X0_1m, "1 MONTH (Leading Theme)")
+
+def save_risk_env_to_public_repo(date_str, value):
+    """Upsert 'date_str,value' into risk_env.txt. True on success (also 'already up to date')."""
+    repo = st.secrets.get("GITHUB_PUBLIC_REPO")
+    branch = st.secrets.get("GITHUB_PUBLIC_BRANCH", "main")
+    sha, rows = _risk_env_fetch()
+    if rows.get(date_str) == value:
+        _risk_env_memo()["rows"] = rows
+        return True
+    rows[date_str] = value
+    content_str = "\n".join(f"{d},{rows[d]}" for d in sorted(rows))
+    payload = {
+        "message": f"Update Risk Mode history — {date_str},{value}",
+        "content": base64.b64encode(content_str.encode()).decode(),
+        "branch": branch,
+    }
+    if sha:
+        payload["sha"] = sha
+    url = f"{GITHUB_API}/repos/{repo}/contents/{RISK_ENV_PUBLIC_FILEPATH}"
+    put_resp = requests.put(url, headers=_github_public_headers(), json=payload, timeout=10)
+    ok = put_resp.status_code in (200, 201)
+    if ok:
+        _risk_env_memo()["rows"] = rows
+    return ok
+
+
+def _risk_env_trading_date():
+    # Trading date of the data used (latest SPY bar), like dist_history.txt.
+    _spy_df = ticker_dfs_shared.get("SPY") if isinstance(ticker_dfs_shared, dict) else None
+    _spy_close = _spy_df["Close"].dropna() if _spy_df is not None and "Close" in _spy_df else None
+    if _spy_close is not None and len(_spy_close):
+        return pd.Timestamp(_spy_close.index[-1]).date().isoformat()
+    return datetime.datetime.now(ZoneInfo("America/New_York")).date().isoformat()
+
+
+def _risk_env_close(sym):
+    """Daily closes of sym from the shared 2y download, else the 2-month Lime download (None if neither)."""
+    for src in (globals().get("ticker_dfs_shared"), globals().get("lime_ticker_dfs")):
+        if isinstance(src, dict) and src.get(sym) is not None and "Close" in src[sym]:
+            s = src[sym]["Close"].dropna()
+            if len(s):
+                return s
+    return None
+
+
+def compute_risk_env_checklist():
+    """-> (rows, score).  rows: dicts Metric / Today / Healthy / Met (True, False or None = no data) /
+    Counts (True = one of the 8 scored checks) / Backtest (lift text from the 11 Dec 2026 study)."""
+    rows = []
+
+    def add(metric, today, healthy, met, counts=True, backtest=""):
+        rows.append({"Metric": metric, "Today": today, "Healthy": healthy, "Met": met, "Counts": counts, "Backtest": backtest})
+
+    # 1. QQQ / SPY ratio vs its rising 50-day SMA
+    try:
+        q, s = _risk_env_close("QQQ"), _risk_env_close("SPY")
+        ratio = (q / s).dropna()
+        ma = ratio.rolling(50).mean()
+        if len(ratio) < 56 or pd.isna(ma.iloc[-6]):
+            raise ValueError("not enough data")
+        r_now, ma_now, ma_5 = float(ratio.iloc[-1]), float(ma.iloc[-1]), float(ma.iloc[-6])
+        add("QQQ / SPY ratio", f"{r_now:.4f} vs 50d {ma_now:.4f} ({'rising' if ma_now > ma_5 else 'falling'})",
+            "above its 50-day SMA, SMA higher than 5 days ago", bool(r_now > ma_now and ma_now > ma_5), backtest="+0.11R")
+    except Exception as _e:
+        add("QQQ / SPY ratio", f"no data ({_e})", "above its 50-day SMA, SMA higher than 5 days ago", None, backtest="+0.11R")
+
+    # 2. KQ cond1
+    try:
+        kq = _bh_kq_condition(_risk_env_close("QQQ"))
+        add("KQ (QQQ 10MA / 20MA)", kq or "no data", "cond1: 10MA > 20MA, both rising", (kq == "cond1") if kq else None, backtest="+0.04R")
+    except Exception as _e:
+        add("KQ (QQQ 10MA / 20MA)", f"no data ({_e})", "cond1: 10MA > 20MA, both rising", None, backtest="+0.04R")
+
+    # 3. Distribution days (same rule as dist_history.txt)
+    try:
+        _trig = {"SPY": spy_triggered, "QQQ": qqq_triggered, "SMH": smh_triggered, "IWM": iwm_triggered}
+        _cnt = {"SPY": spy_dist_count, "QQQ": qqq_dist_count, "SMH": smh_dist_count, "IWM": iwm_dist_count}
+        n_trig = sum(bool(v) for v in _trig.values())
+        if n_trig < 3 <= n_trig + sum(v is None for v in _cnt.values()):
+            raise ValueError("no prices for " + ", ".join(k for k, v in _cnt.items() if v is None))
+        add("Distribution days", f"{n_trig} of 4 triggered (" + ", ".join(f"{k} {v}" for k, v in _cnt.items()) + ")",
+            "fewer than 3 of 4 indexes with 5+ (dist_history = no)", n_trig < 3, backtest="+0.01R")
+    except Exception as _e:
+        add("Distribution days", f"no data ({_e})", "fewer than 3 of 4 indexes with 5+ (dist_history = no)", None, backtest="+0.01R")
+
+    # 4. Market regime
+    _reg = globals().get("pct_above_ema200")
+    add("Market Regime (% above 200 EMA)", f"{_reg:.1f}%" if _reg is not None else "no data", f">= {RISK_ENV_REGIME_MIN:g}%",
+        (_reg >= RISK_ENV_REGIME_MIN) if _reg is not None else None, backtest="+0.02R (below 50%: trades lose)")
+
+    # 5. VIX
+    _vix = None
+    try:
+        _vdf = globals().get("verdict_vix_df")
+        if isinstance(_vdf, pd.DataFrame) and not _vdf.empty and "VIX" in _vdf:
+            _vix = float(_vdf["VIX"].dropna().iloc[-1])
+    except Exception:
+        _vix = None
+    add("VIX", f"{_vix:.1f}" if _vix is not None else "no data", f"< {RISK_ENV_VIX_MAX:g}",
+        (_vix < RISK_ENV_VIX_MAX) if _vix is not None else None, backtest="+0.05R")
+
+    # 6. RS Leader and TML counts: average of their 60-day percentiles (today's count vs the last 60 rows: % of rows <= today)
+    _c6_healthy = f"average 60-day percentile >= {RISK_ENV_LEAD_PCT_MIN:g}"
+    try:
+        _lh = globals().get("leader_hist"); _th = globals().get("tml_hist")
+        lc = _lh["Leader Count"].astype(float).dropna().tail(60); tc = _th["TML Count"].astype(float).dropna().tail(60)
+        if lc.empty or tc.empty:
+            raise ValueError("no history")
+        l_pct = float((lc <= lc.iloc[-1]).mean() * 100); t_pct = float((tc <= tc.iloc[-1]).mean() * 100)
+        avg_pct = (l_pct + t_pct) / 2
+        add("RS Leader + TML counts", f"avg percentile {avg_pct:.0f} · Leaders {lc.iloc[-1]:.0f} (p{l_pct:.0f}) · TML {tc.iloc[-1]:.0f} (p{t_pct:.0f})",
+            _c6_healthy, bool(avg_pct >= RISK_ENV_LEAD_PCT_MIN), backtest="+0.19R")
+    except Exception as _e:
+        add("RS Leader + TML counts", f"no data ({_e})", _c6_healthy, None, backtest="+0.19R")
+
+    # 7. Deepvue theme breadth
+    try:
+        above = total = 0
+        for sym in LIME_STOCKS:
+            c = _risk_env_close(sym)
+            if c is None or len(c) < 22:
+                continue
+            total += 1
+            above += int(c.iloc[-1] > c.ewm(span=21, adjust=False).mean().iloc[-1])
+        if not total:
+            raise ValueError("no data")
+        pct = above / total * 100
+        add("Deepvue theme (Lime ETFs)", f"{above}/{total} above 21 EMA ({pct:.0f}%)", f">= {RISK_ENV_THEME_MIN:g}% above their 21 EMA",
+            pct >= RISK_ENV_THEME_MIN, backtest="+0.04R")
+    except Exception as _e:
+        add("Deepvue theme (Lime ETFs)", f"no data ({_e})", f">= {RISK_ENV_THEME_MIN:g}% above their 21 EMA", None, backtest="+0.04R")
+
+    # 8. Pine RS table: no defensive sector ETF in the top 10
+    try:
+        _prs = globals().get("pine_rs_rows") or compute_pine_rs_table(tuple(PINE_RS_TICKERS))
+        top10 = [r["Ticker"] for r in _prs[:10]]
+        if not top10:
+            raise ValueError("no rows")
+        defs = [t for t in RISK_ENV_DEFENSIVE if t in top10]
+        add("Pine RS table top 10", ("defensive in top 10: " + ", ".join(f"{t} #{top10.index(t) + 1}" for t in defs)) if defs else "no XLV / XLP / XLU in top 10",
+            "none of XLV / XLP / XLU in the top 10", not defs, backtest="+0.04R")
+    except Exception as _e:
+        add("Pine RS table top 10", f"no data ({_e})", "none of XLV / XLP / XLU in the top 10", None, backtest="+0.04R")
+
+    # ---- watch-only rows (not counted) ----
+    try:
+        _st = {"SPY": spy_stall_triggered, "QQQ": qqq_stall_triggered, "SMH": smh_stall_triggered, "IWM": iwm_stall_triggered}
+        _n = sum(bool(v) for v in _st.values())
+        add("Stall days", f"{_n} of 4 triggered", "fewer than 3 of 4 with 3+ (stall_history = no)", _n < 3, counts=False,
+            backtest="never triggered 2019-2026")
+    except Exception:
+        add("Stall days", "no data", "fewer than 3 of 4 with 3+", None, counts=False, backtest="never triggered 2019-2026")
+    # Label is not "Stage 2 vs Stage 4": screenshot_and_send.py looks for that text to find the chart further down.
+    try:
+        _sc = globals().get("stage_counts") or {}
+        add("Stage 2 / Stage 4", f"S2 {_sc.get(2, 0)} · S4 {_sc.get(4, 0)}", "S2 > S4", _sc.get(2, 0) > _sc.get(4, 0), counts=False,
+            backtest="no edge (S2 > S4 only 22% of days)")
+    except Exception:
+        add("Stage 2 / Stage 4", "no data", "S2 > S4", None, counts=False, backtest="no edge")
+    try:
+        _qp = globals().get("quad_points") or []
+        _si = sum(1 for p in _qp if p["weekly_rs"] >= 50)
+        _pct = _si / len(_qp) * 100 if _qp else None
+        add("RS quadrant (industries)", f"{_si}/{len(_qp)} Strong + Improving ({_pct:.0f}%)" if _pct is not None else "no data",
+            ">= 50% Strong + Improving", (_pct >= 50) if _pct is not None else None, counts=False, backtest="-0.03R (worked against)")
+    except Exception:
+        add("RS quadrant (industries)", "no data", ">= 50% Strong + Improving", None, counts=False, backtest="-0.03R")
+    try:
+        _hd = globals().get("historical_df")
+        mc = _hd["Minervini Count"].astype(float)
+        m50 = mc.tail(50).mean()
+        add("Minervini count vs 50-day avg", f"{mc.iloc[-1]:.0f} vs {m50:.0f}", "count above its 50-day average", bool(mc.iloc[-1] > m50),
+            counts=False, backtest="+0.10R (candidate)")
+    except Exception:
+        add("Minervini count vs 50-day avg", "no data", "count above its 50-day average", None, counts=False, backtest="+0.10R (candidate)")
+    try:
+        _c21, _cw, _mb = (len(globals().get(n) or ()) for n in ("cloud21ema_all", "cloudwick_all", "ma50bounce_all"))
+        add("21EMA cloud / wick / 50MA bounce", f"{_c21} / {_cw} / {_mb}", "level to be set once history is logged", None, counts=False,
+            backtest="proxy +0.11R (candidate)")
+    except Exception:
+        add("21EMA cloud / wick / 50MA bounce", "no data", "level to be set once history is logged", None, counts=False, backtest="candidate")
+    add("Bot trade results", "checked by each bot", "PAST 4 WEEKS > 0% (8+ trades) or last 10 trades net > 0%", None, counts=False,
+        backtest="+0.18R; required by the bots")
+
+    score = sum(1 for r in rows if r["Counts"] and r["Met"] is True)
+    return rows, score
+
+
+st.markdown("---")
+try:
+    _re_rows, _re_score = compute_risk_env_checklist()
+    _re_date = _risk_env_trading_date()
+    _re_memo = _risk_env_memo()
+    _re_prev, _re_err = None, None
+    try:
+        if "rows" not in _re_memo:
+            _re_memo["rows"] = _risk_env_fetch()[1]
+        _older = [d for d in _re_memo["rows"] if d < _re_date]
+        _re_prev = _re_memo["rows"][max(_older)] if _older else None
+    except Exception as _e:
+        _re_err = f"{type(_e).__name__}: {str(_e)[:120]}"
+    _re_on = (_re_score > RISK_ENV_OFF_SCORE) if _re_prev == "yes" else (_re_score >= RISK_ENV_ON_SCORE)
+    _re_value = "yes" if _re_on else "no"
+
+    _re_col = "#00e676" if _re_on else "#FF6B6B"
+    st.markdown(
+        f"<h4>🎚️ Risk Mode <span style='color:{_re_col};font-weight:bold;'>({_re_score}/8 · "
+        f"{'0.5% ALLOWED' if _re_on else '0.25%'})</span> "
+        f"<span style='color:#888;font-size:12px;'>(ON at {RISK_ENV_ON_SCORE}+ of 8, stays ON until {RISK_ENV_OFF_SCORE} or fewer · "
+        f"previous day: {_re_prev or 'none'} · risk_env.txt {_re_date},{_re_value})</span></h4>",
+        unsafe_allow_html=True,
+    )
+    _cell = "padding:5px 10px;border-bottom:1px solid #333;font-size:13px;"
+    _html = ("<table style='width:100%;border-collapse:collapse;'><thead><tr style='background:#1e1e1e;color:#ccc;'>"
+             + "".join(f"<th style='{_cell}text-align:left;{'border-right:none;' if h == 'Backtest lift' else ''}'>{h}</th>" for h in ("#", "Metric", "Today", "Healthy level", "Met", "Backtest lift"))
+             + "</tr></thead><tbody>")
+    _n = 0
+    for _r in _re_rows:
+        if _r["Counts"]:
+            _n += 1
+            _idx = str(_n)
+        else:
+            _idx = "watch"
+        _met = _r["Met"]
+        _mtxt = "✅" if _met is True else ("❌" if _met is False else "—")
+        _style = "" if _r["Counts"] else "color:#888;"
+        _c = _cell + ("border-bottom:3px solid #fff;" if _r["Counts"] and _n == 8 else "")
+        _html += (f"<tr style='{_style}'><td style='{_c}'>{_idx}</td><td style='{_c}'>{_r['Metric']}</td>"
+                  f"<td style='{_c}'>{_r['Today']}</td><td style='{_c}'>{_r['Healthy']}</td>"
+                  f"<td style='{_c}text-align:center;'>{_mtxt}</td><td style='{_c}border-right:none;'>{_r['Backtest']}</td></tr>")
+    _html += "</tbody></table>"
+    st.markdown(_html, unsafe_allow_html=True)
+    st.caption(
+        "Rows 1-8 count toward the score; grey 'watch' rows are shown only. A check with no data counts as not met. "
+        "The bots use 0.5% only when risk_env.txt says yes AND their own PAST 4 WEEKS result is positive (8+ trades) or the last 10 "
+        "closed trades are net positive; otherwise 0.25%. Backtest lift = average R per trade when the check was met minus when it "
+        "was not (2019 - Nov 2026, 3,918 backtest trades)."
+        + (f" History read failed ({_re_err}): treated as no previous day." if _re_err else "")
     )
 
-    def ark_row_y(i):
-        return ARK_PADDING + ARK_HEADER_H + i * ARK_ROW_H + ARK_ROW_H
-
-    def ark_bar_end_x(col_x, pct, max_abs):
-        return col_x + ARK_LABEL_W + int(abs(pct) / max_abs * ARK_BAR_MAX_PX)
-
-    def ark_color(pct):
-        return "#378ADD" if pct >= 0 else "#FF69B4"
-
-    def ark_sign(pct):
-        return f"+{pct:.2f}%" if pct >= 0 else f"{pct:.2f}%"
-
-    def ark_build_index(rows, pct_key, max_abs, col_x):
-        return {
-            r["sym"]: (i, ark_bar_end_x(col_x, r[pct_key], max_abs))
-            for i, r in enumerate(rows)
-        }
-
-    ark_idx_1d = ark_build_index(ark_rows_1d, "pct",    ark_max_abs_1d, ARK_X0_1d)
-    ark_idx_1w = ark_build_index(ark_rows_1w, "pct_1w", ark_max_abs_1w, ARK_X0_1w)
-    ark_idx_1m = ark_build_index(ark_rows_1m, "pct_1m", ark_max_abs_1m, ARK_X0_1m)
-
-    def ark_draw_col(rows, pct_key, max_abs, col_x, stripe_syms=None):
-        html = ""
-        for i, r in enumerate(rows):
-            pct   = r[pct_key]
-            sym   = r["sym"]
-            bw    = max(int(abs(pct) / max_abs * ARK_BAR_MAX_PX), 2)
-            c     = ark_color(pct)
-            y     = ark_row_y(i)
-            label = ark_sign(pct)
-
-            bar_fill = c
-            if stripe_syms and sym in stripe_syms:
-                bar_fill = "url(#ark-stripe-blue)" if c == "#378ADD" else "url(#ark-stripe-pink)"
-
-            html += (
-                f'<rect x="{col_x + ARK_LABEL_W}" y="{y - 4}" '
-                f'width="{bw}" height="11" rx="2" fill="{bar_fill}"/>'
-            )
-            html += (
-                f'<text x="{col_x + 58}" y="{y + 4}" '
-                f'font-size="{ARK_FS}" font-family="Source Sans Pro,sans-serif" '
-                f'font-weight="600" fill="{c}" '
-                f'text-anchor="end">{label}</text>'
-            )
-            ticker_color = (
-                "#FFD700" if sym == "SPY"
-                else "#ADFF2F" if sym == "QQQ"
-                else "#FFD700" if sym == "RSP"
-                else "#cccccc"
-            )
-            html += (
-                f'<text x="{col_x + 62}" y="{y + 4}" '
-                f'font-size="{ARK_FS}" font-family="Source Sans Pro,sans-serif" '
-                f'font-weight="600" fill="{ticker_color}" '
-                f'text-anchor="start">{sym}</text>'
-            )
-        return html
-
-    ark_cols_html  = ark_draw_col(ark_rows_1d, "pct",    ark_max_abs_1d, ARK_X0_1d, stripe_syms=ark_two_month_high_syms)
-    ark_cols_html += ark_draw_col(ark_rows_1w, "pct_1w", ark_max_abs_1w, ARK_X0_1w, stripe_syms=ark_two_month_high_syms)
-    ark_cols_html += ark_draw_col(ark_rows_1m, "pct_1m", ark_max_abs_1m, ARK_X0_1m, stripe_syms=ark_two_month_high_syms)
-
-    ark_html_out = f"""
-    <div style="background:#0e1117; border-radius:6px;">
-    <svg xmlns="http://www.w3.org/2000/svg"
-        width="{ARK_SVG_W}" height="{ARK_SVG_H}"
-        style="display:block;">
-        {ark_pattern_defs}
-        {ark_headers_html}
-        {ark_cols_html}
-    </svg>
-    </div>
-    """
-
-    st.components.v1.html(ark_html_out, height=ARK_SVG_H + 24, scrolling=False)
-else:
-    st.info("No ARK Funds performance data available.")
+    if _re_memo.get("last") != (_re_date, _re_value):
+        try:
+            _ok = save_risk_env_to_public_repo(_re_date, _re_value)
+        except Exception as _exc:
+            _ok = False
+            notify_github_push_failure("risk_env.txt", _exc)
+        else:
+            if not _ok:
+                notify_github_push_failure("risk_env.txt", "GitHub error or config missing")
+        if _ok:
+            _re_memo["last"] = (_re_date, _re_value)
+except Exception as _re_e:
+    st.warning(f"Risk Mode checklist unavailable right now: {_re_e}")
 
 
+# ==========================================================================
+# INDUSTRY RS TABLE — RANK-THEN-BLEND COMP RS (after Market Internal)
+# Same columns as the main industry table; only the RS numbers differ (see
+# compute_rank_then_blend_rs). Setup columns (21ema_Valid / Cloud / Wick /
+# 50ma_Bounce) reuse the lists already computed for the main table, and the
+# prices come from the main table's cached download — nothing is re-fetched.
+# Everything here is read-only w.r.t. the rest of the page and wrapped in a
+# try/except so it can never break the sections above.
+# ==========================================================================
+st.markdown("---")
+NRS_OVERLAP_TOP = 30        # title bracket: how many of this table's top 30 groups are also in the main Industry RS table's top 30
 
+
+def _nrs_title(slot, overlap=None):
+    """The section title; with overlap known: "... Comp RS (n/30)" and what the bracket means."""
+    slot.markdown(
+        "#### 🧮 Industry RS — Rank-Then-Blend Comp RS " + (f"({overlap}/{NRS_OVERLAP_TOP}) " if overlap is not None else "") +
+        "<span style='font-size:12px;font-weight:normal;color:#888;'>"
+        "(rank 3M / 6M / 9M / 12M returns across the universe, blend the ranks 40/20/20/20, re-rank)"
+        + (f" · {overlap} of its top {NRS_OVERLAP_TOP} groups are also in the top {NRS_OVERLAP_TOP} of the first Industry RS table"
+           if overlap is not None else "") + "</span>",
+        unsafe_allow_html=True,
+    )
+
+
+_nrs_title_slot = st.empty()
+_nrs_title(_nrs_title_slot)
+try:
+    if not all_data:
+        st.info("Industry data not available.")
+    else:
+        _nrs_comp, _nrs_breakdown = timed(
+            "compute_rank_then_blend_rs",
+            compute_rank_then_blend_rs,
+            tuple(tuple(INDUSTRIES[_it["Industry"]]) for _it in all_data if _it["Industry"] in INDUSTRIES),
+        )
+        if _nrs_comp is None or len(_nrs_comp) < 22:
+            st.info("Not enough price history to compute Rank-Then-Blend RS.")
+        else:
+            _nrs_top_n = int(top_n)
+
+            def _nrs_top_n_mean(values):
+                vals = sorted((v for v in values if pd.notna(v)), reverse=True)[:_nrs_top_n]
+                return sum(vals) / len(vals) if vals else float("nan")
+
+            _nrs_rows = []
+            _nrs_item_map = {}
+            _nrs_trend_map = {}
+            for _it in all_data:
+                _ind = _it["Industry"]
+                # Same ticker set as the main table: tickers that had valid
+                # data there, priced > $20.
+                _valid = [t for t, p in (_it.get("Prices") or {}).items()
+                          if pd.notna(p) and p > 20 and t in _nrs_comp.columns]
+                _sub = _nrs_comp[_valid]
+                _today = _sub.iloc[-1].dropna()
+                _df_t = (pd.DataFrame({"Ticker": list(_today.index), "RS Score": [int(v) for v in _today.values]})
+                         .sort_values("RS Score", ascending=False))
+                _nrs_item_map[_ind] = _df_t
+
+                def _grp_at(pos, _s=_sub):
+                    return _nrs_top_n_mean(_s.iloc[pos].values)
+
+                _g, _g_1w, _g_1m, _g_3d = _grp_at(-1), _grp_at(-6), _grp_at(-22), _grp_at(-4)
+                _nrs_rows.append({
+                    "Industry": _ind,
+                    "Group RS": _g,
+                    "Group RS Prev": _g if pd.isna(_g_1w) else _g_1w,
+                    "Group RS 1M": _g if pd.isna(_g_1m) else _g_1m,
+                    "Group RS 3D": _g if pd.isna(_g_3d) else _g_3d,
+                })
+
+                # Trend: EMA21 of the daily group RS sampled 20/15/10/5/0 bars
+                # ago — same rule as the main table's Trend column.
+                if _valid:
+                    _grp_series = pd.Series(
+                        [_nrs_top_n_mean(r) for r in _sub.values], index=_sub.index
+                    ).dropna()
+                    if len(_grp_series) >= 21:
+                        _ema = _grp_series.ewm(span=21, adjust=False).mean()
+                        _v20, _v15, _v10, _v5, _v0 = (_ema.iloc[-21], _ema.iloc[-16], _ema.iloc[-11],
+                                                      _ema.iloc[-6], _ema.iloc[-1])
+                        _nrs_trend_map[_ind] = "".join("🟢" if b > a else "🔴" for a, b in
+                                                       ((_v20, _v15), (_v15, _v10), (_v10, _v5), (_v5, _v0)))
+
+            _nrs_df = pd.DataFrame(_nrs_rows).sort_values("Group RS", ascending=False, na_position="last")
+            _nrs_df["Current Rank"] = range(1, len(_nrs_df) + 1)
+            _nrs_title(_nrs_title_slot, len(set(_nrs_df.head(NRS_OVERLAP_TOP)["Industry"]) & set(df_main.head(NRS_OVERLAP_TOP)["Industry"])))
+            _nrs_prev_rank = dict(zip(
+                _nrs_df.sort_values("Group RS Prev", ascending=False, na_position="last")["Industry"],
+                range(1, len(_nrs_df) + 1)))
+            _nrs_1m_rank = dict(zip(
+                _nrs_df.sort_values("Group RS 1M", ascending=False, na_position="last")["Industry"],
+                range(1, len(_nrs_df) + 1)))
+            _nrs_df["Prev Rank"] = _nrs_df["Industry"].map(_nrs_prev_rank)
+            _nrs_df["1M Rank"] = _nrs_df["Industry"].map(_nrs_1m_rank)
+            _nrs_df["ROC"] = (0.6 * _nrs_df["Group RS"] + 0.4 * _nrs_df["Group RS 1M"]
+                              + 0.1 * (_nrs_df["Group RS"] - _nrs_df["Group RS 3D"]))
+
+            # Highlight sets built by the main table (read-only reuse).
+            _nrs_engulf_set = globals().get("_engulf_today_set", set())
+            _nrs_botak_set = globals().get("_botak_today_set", set())
+            _nrs_vol_flag = set(globals().get("vol_flagged_industries", set()) or set())
+            _nrs_vol_tickers = globals().get("industry_vol_tickers", {}) or {}
+            _nrs_volume_tickers = globals().get("industry_volume_tickers", {}) or {}
+
+            # Known-stock badge look per column, mirroring the main table:
+            # (opening div attributes, ticker-name color, rs-number color)
+            _NRS_KNOWN_STYLE = {
+                "tickers": ('class="ticker-badge new-pattern-badge" style="{glow}"', "#111111", "#004d26"),
+                "valid":   ('class="ticker-badge" style="background-color:#FF69B4; border:1px solid #C71585;{glow}"', "#111111", "#4B0026"),
+                "cloud":   ('class="ticker-badge purple-badge" style="{glow}"', "#000000", "#7e22ce"),
+                "wick":    ('class="ticker-badge aqua-badge" style="{glow}"', "#000000", "#0f766e"),
+                "bounce":  ('class="ticker-badge orange-badge" style="{glow}"', "#111111", "#004d26"),
+            }
+
+            def _nrs_badge(sym, score, col, glow=""):
+                if sym in LIME_STOCKS1:
+                    return (f'<div class="ticker-badge lime-badge" style="{glow}">'
+                            f'<span class="ticker-name" style="color: #000000; font-weight: bold;">{sym}</span>'
+                            f'<span class="ticker-rs" style="color: #000000; font-weight: bold; margin-left: 5px;">{score:.0f}</span></div>')
+                # Main table: the Tickers column only uses the gold known-stock
+                # badge in old style; setup columns always color known stocks.
+                if sym in KNOWN_STOCKS and not (col == "tickers" and new_style_industry_table):
+                    attrs, name_c, rs_c = _NRS_KNOWN_STYLE[col]
+                    return (f'<div {attrs.format(glow=glow)}>'
+                            f'<span class="ticker-name" style="color: {name_c}; font-weight: bold;">{sym}</span>'
+                            f'<span class="ticker-rs" style="color: {rs_c}; font-weight: bold;">{score:.0f}</span></div>')
+                return (f'<div class="ticker-badge" style="{glow}"><span class="ticker-name">{sym}</span>'
+                        f'<span class="ticker-rs">{score:.0f}</span></div>')
+
+            def _nrs_shift_html(shift, circle=False):
+                if shift > 0:
+                    if circle:
+                        return (f'<span style="color: #00FF00; font-weight: bold; border: 2px solid #00FF00; '
+                                f'border-radius: 50%; display: inline-flex; align-items: center; '
+                                f'justify-content: center; width: 32px; height: 32px;">+{shift}</span>')
+                    return f'<span style="color: #00FF00; font-weight: bold;">+{shift}</span>'
+                if shift < 0:
+                    return f'<span style="color: #FF7F7F; font-weight: bold;">{shift}</span>'
+                return '<span style="color: #aaaaaa;">0</span>'
+
+            if traffic_light_mode:
+                _nrs_metric_headers = ('<th style="text-align: center; width: 40px;">△T</th>'
+                                       '<th style="text-align: center; width: 60px;">Trend</th>')
+            else:
+                _nrs_metric_headers = ('<th style="text-align: center; width: 40px;">1W</th>'
+                                       '<th style="text-align: center; width: 40px;">1M</th>'
+                                       '<th style="text-align: center; width: 40px;">△T</th>')
+
+            _nrs_html = f"""<table>
+            <thead><tr>
+            <th style="text-align: center; width: 30px;">#</th>
+            <th style="text-align: center;">Industry</th>
+            <th style="text-align: center; width: 40px;">RS</th>
+            {_nrs_metric_headers}
+            <th style="text-align: center; width: 400px;">Tickers (RS > 80)</th>
+            <th style="text-align: center; width: 250px;">21ema_Valid</th>
+            <th style="text-align: center; width: 170px;">21ema_Cloud</th>
+            <th style="text-align: center; width: 170px;">21ema_Wick</th>
+            <th style="text-align: center; width: 170px;">50ma_Bounce</th>
+            <th style="text-align: center; width: 50px;">Stage</th>
+            </tr></thead><tbody>"""
+
+            # Same cached result the main industry table used (no recompute).
+            try:
+                _nrs_stage_map = compute_industry_group_stage(
+                    tuple((d["Industry"], tuple(INDUSTRIES[d["Industry"]])) for d in all_data if d["Industry"] in INDUSTRIES),
+                    benchmark, benchmark_df_shared,
+                )
+            except Exception:
+                _nrs_stage_map = {}
+
+            _nrs_all_items = {d["Industry"]: d for d in all_data}
+            for _row_num, (_, _row) in enumerate(_nrs_df.iterrows(), start=1):
+                _ind = _row["Industry"]
+                _it = _nrs_all_items[_ind]
+                _df_t = _nrs_item_map[_ind]
+                _rs_lookup = dict(zip(_df_t["Ticker"], _df_t["RS Score"]))
+                _cur_r = int(_row["Current Rank"])
+                _rank_str = _nrs_shift_html(int(_row["Prev Rank"]) - _cur_r)
+                _shift_1m = int(_row["1M Rank"]) - _cur_r
+                _rank_str_1m = _nrs_shift_html(_shift_1m, circle=(_shift_1m >= 20 and _row_num <= 20))
+                _roc = _row["ROC"]
+                if pd.isna(_roc):
+                    _roc_str = "–"
+                elif _roc > 90:
+                    _roc_str = (f'<span style="border: 2px solid #32CD32; color: inherit; font-weight: bold; '
+                                f'padding: 1px 6px; border-radius: 3px; display: inline-block;">{_roc:.1f}</span>')
+                else:
+                    _roc_str = f"{_roc:.1f}"
+
+                _engulf_cnt = sum(1 for t in _df_t["Ticker"] if t in _nrs_engulf_set)
+                _botak_cnt = sum(1 for t in _df_t["Ticker"] if t in _nrs_botak_set)
+
+                _ticker_html = ""
+                for _sym, _score in zip(_df_t["Ticker"], _df_t["RS Score"]):
+                    if new_style_industry_table and _sym not in KNOWN_STOCKS:
+                        continue
+                    if _sym in _nrs_vol_tickers.get(_ind, []):
+                        _glow = "box-shadow:0 0 6px 2px #FF4B4B;"
+                    elif _engulf_cnt > 1 and _sym in _nrs_engulf_set:
+                        _glow = "box-shadow:0 0 6px 2px #FFFF00;"
+                    elif _botak_cnt > 2 and _sym in _nrs_botak_set:
+                        _glow = "box-shadow:0 0 6px 2px #00FF00;"
+                    else:
+                        _glow = ""
+                    _thr = 70 if _sym in LIME_STOCKS1 else 80
+                    if show_all_rs or _score >= _thr:   # _df_t already holds only > $20 tickers
+                        _ticker_html += _nrs_badge(_sym, _score, "tickers", _glow)
+
+                def _nrs_setup_html(syms, col, _lk=_rs_lookup):
+                    syms = sorted(syms or [], key=lambda s: _lk.get(s, 0), reverse=True)
+                    if new_style_industry_table:
+                        syms = [s for s in syms if s in KNOWN_STOCKS]
+                    if not show_all_setups:
+                        syms = syms[:5]
+                    return "".join(_nrs_badge(s, _lk.get(s, 0), col) for s in syms)
+
+                _valid_html = _nrs_setup_html(_it.get("Cloud"), "valid")
+                _cloud_html = _nrs_setup_html(_it.get("Cloud21EMA"), "cloud")
+                _wick_html = _nrs_setup_html(_it.get("CloudWick"), "wick")
+                _bounce_html = _nrs_setup_html(_it.get("MA50Bounce"), "bounce")
+
+                _trend_html = _nrs_trend_map.get(_ind, "")
+                if _trend_html == "🟢🟢🟢🟢":
+                    _trend_html = (f'<span style="border: 2px solid #32CD32; color: inherit; font-weight: bold; '
+                                   f'padding: 1px 6px; border-radius: 3px; display: inline-block;">{_trend_html}</span>')
+
+                _bg = "#262730" if _row_num % 2 == 0 else "#0e1117"
+                _num_color = "#FF4B4B" if _ind in _nrs_vol_flag else "#888888"
+                _name_color = (
+                    "#FF4B4B" if _ind in _nrs_vol_flag
+                    else "#FFFF00" if _engulf_cnt > 1
+                    else "#00FF00" if _botak_cnt > 2
+                    else "#B266FF" if len(_nrs_volume_tickers.get(_ind, [])) > 2
+                    else "#ffffff"
+                )
+                if traffic_light_mode:
+                    _metric_cells = (f'<td style="text-align: center; vertical-align: middle;">{_roc_str}</td>'
+                                     f'<td style="text-align: center; white-space:nowrap;">{_trend_html}</td>')
+                else:
+                    _metric_cells = (f'<td style="text-align: center; vertical-align: middle;">{_rank_str}</td>'
+                                     f'<td style="text-align: center; vertical-align: middle;">{_rank_str_1m}</td>'
+                                     f'<td style="text-align: center; vertical-align: middle;">{_roc_str}</td>')
+                _grs = _row["Group RS"]
+                _grs_str = "–" if pd.isna(_grs) else f"{_grs:.1f}"
+
+                _nrs_html += f"""<tr style="background-color: {_bg};">
+                <td style="text-align: center; color: {_num_color}; font-weight: bold;">{_row_num}</td>
+                <td style="font-weight: bold; color: {_name_color};">{_ind}</td>
+                <td style="text-align: center; color: #4ecdc4; font-weight: bold;">{_grs_str}</td>
+                {_metric_cells}
+                <td>{_ticker_html}</td>
+                <td>{_valid_html}</td>
+                <td>{_cloud_html}</td>
+                <td>{_wick_html}</td>
+                <td>{_bounce_html}</td>
+                <td style="text-align: center; vertical-align: middle;">{group_stage_cell_html(_nrs_stage_map.get(_ind))}</td></tr>"""
+
+            _nrs_html += "</tbody></table>"
+            st.markdown(_nrs_html, unsafe_allow_html=True)
+
+            with st.expander(f"🔍 Rank-Then-Blend breakdown per ticker ({len(_nrs_breakdown)} tickers)", expanded=False):
+                st.caption("Return % and universe percentile rank (1–99) for each window on the latest bar; "
+                           "Blended = 40/20/20/20 of the ranks; Comp RS = Blended re-ranked across the universe.")
+                st.dataframe(_nrs_breakdown, use_container_width=True)
+except Exception as _nrs_e:
+    st.warning(f"Rank-Then-Blend RS table unavailable right now: {_nrs_e}")
 
 
 def _github_filepath_lazy_exposure():
@@ -20847,32 +21609,6 @@ with st.spinner("Scanning 2nd-Pivot-Break breakouts..."):
     )
 
 @st.cache_data(ttl=3600)
-def fetch_vix_term_structure_v0(period="6mo"):
-    """
-    VIX vs VIX3M. Contango (VIX < VIX3M) = normal/complacent market.
-    Backwardation (VIX >= VIX3M) = near-term fear exceeds medium-term fear,
-    historically a defensive signal.
-    """
-    try:
-        raw = yf.download(["^VIX", "^VIX3M"], period=period, interval="1d",
-                           progress=False, auto_adjust=True)
-        close = raw["Close"] if isinstance(raw.columns, pd.MultiIndex) else raw[["Close"]]
-        close = close.dropna()
-        if close.empty or "^VIX" not in close.columns or "^VIX3M" not in close.columns:
-            return pd.DataFrame()
-
-        df = pd.DataFrame({
-            "VIX": close["^VIX"],
-            "VIX3M": close["^VIX3M"],
-        }).dropna()
-        df["Ratio"] = df["VIX"] / df["VIX3M"]  # >= 1.0 = backwardation
-        return df
-    except Exception as e:
-        st.warning(f"VIX term structure fetch error: {e}")
-        return pd.DataFrame()
-
-
-@st.cache_data(ttl=3600)
 def fetch_credit_spread_ratio_v0(period="6mo"):
     """
     HYG (junk bonds) / LQD (investment grade). A rolling decline in this
@@ -21073,8 +21809,7 @@ def fetch_index_valuation_v0():
     return result
 
 
-with st.spinner("Fetching VIX term structure, credit spread, equity risk premium and index valuation..."):
-    verdict_vix_df = timed("fetch_vix_term_structure_v0", fetch_vix_term_structure_v0)
+with st.spinner("Fetching credit spread, equity risk premium and index valuation..."):   # verdict_vix_df: fetched above Risk Mode
     verdict_credit_df = timed("fetch_credit_spread_ratio_v0", fetch_credit_spread_ratio_v0)
     verdict_erp = timed("fetch_equity_risk_premium_v0", fetch_equity_risk_premium_v0)
     verdict_index_val = timed("fetch_index_valuation_v0", fetch_index_valuation_v0)
@@ -25038,277 +25773,6 @@ st.caption("Saved daily as 'date,value' lines to nh_nl_history.txt and leader_vs
            "here, including today's unfinished one; the bots use completed days only (lines dated before today).")
 
 
-# ==========================================================================
-# INDUSTRY RS TABLE — RANK-THEN-BLEND COMP RS (bottom of page)
-# Same columns as the main industry table; only the RS numbers differ (see
-# compute_rank_then_blend_rs). Setup columns (21ema_Valid / Cloud / Wick /
-# 50ma_Bounce) reuse the lists already computed for the main table, and the
-# prices come from the main table's cached download — nothing is re-fetched.
-# Everything here is read-only w.r.t. the rest of the page and wrapped in a
-# try/except so it can never break the sections above.
-# ==========================================================================
-st.markdown("---")
-NRS_OVERLAP_TOP = 30        # title bracket: how many of this table's top 30 groups are also in the main Industry RS table's top 30
-
-
-def _nrs_title(slot, overlap=None):
-    """The section title; with overlap known: "... Comp RS (n/30)" and what the bracket means."""
-    slot.markdown(
-        "#### 🧮 Industry RS — Rank-Then-Blend Comp RS " + (f"({overlap}/{NRS_OVERLAP_TOP}) " if overlap is not None else "") +
-        "<span style='font-size:12px;font-weight:normal;color:#888;'>"
-        "(rank 3M / 6M / 9M / 12M returns across the universe, blend the ranks 40/20/20/20, re-rank)"
-        + (f" · {overlap} of its top {NRS_OVERLAP_TOP} groups are also in the top {NRS_OVERLAP_TOP} of the first Industry RS table"
-           if overlap is not None else "") + "</span>",
-        unsafe_allow_html=True,
-    )
-
-
-_nrs_title_slot = st.empty()
-_nrs_title(_nrs_title_slot)
-try:
-    if not all_data:
-        st.info("Industry data not available.")
-    else:
-        _nrs_comp, _nrs_breakdown = timed(
-            "compute_rank_then_blend_rs",
-            compute_rank_then_blend_rs,
-            tuple(tuple(INDUSTRIES[_it["Industry"]]) for _it in all_data if _it["Industry"] in INDUSTRIES),
-        )
-        if _nrs_comp is None or len(_nrs_comp) < 22:
-            st.info("Not enough price history to compute Rank-Then-Blend RS.")
-        else:
-            _nrs_top_n = int(top_n)
-
-            def _nrs_top_n_mean(values):
-                vals = sorted((v for v in values if pd.notna(v)), reverse=True)[:_nrs_top_n]
-                return sum(vals) / len(vals) if vals else float("nan")
-
-            _nrs_rows = []
-            _nrs_item_map = {}
-            _nrs_trend_map = {}
-            for _it in all_data:
-                _ind = _it["Industry"]
-                # Same ticker set as the main table: tickers that had valid
-                # data there, priced > $20.
-                _valid = [t for t, p in (_it.get("Prices") or {}).items()
-                          if pd.notna(p) and p > 20 and t in _nrs_comp.columns]
-                _sub = _nrs_comp[_valid]
-                _today = _sub.iloc[-1].dropna()
-                _df_t = (pd.DataFrame({"Ticker": list(_today.index), "RS Score": [int(v) for v in _today.values]})
-                         .sort_values("RS Score", ascending=False))
-                _nrs_item_map[_ind] = _df_t
-
-                def _grp_at(pos, _s=_sub):
-                    return _nrs_top_n_mean(_s.iloc[pos].values)
-
-                _g, _g_1w, _g_1m, _g_3d = _grp_at(-1), _grp_at(-6), _grp_at(-22), _grp_at(-4)
-                _nrs_rows.append({
-                    "Industry": _ind,
-                    "Group RS": _g,
-                    "Group RS Prev": _g if pd.isna(_g_1w) else _g_1w,
-                    "Group RS 1M": _g if pd.isna(_g_1m) else _g_1m,
-                    "Group RS 3D": _g if pd.isna(_g_3d) else _g_3d,
-                })
-
-                # Trend: EMA21 of the daily group RS sampled 20/15/10/5/0 bars
-                # ago — same rule as the main table's Trend column.
-                if _valid:
-                    _grp_series = pd.Series(
-                        [_nrs_top_n_mean(r) for r in _sub.values], index=_sub.index
-                    ).dropna()
-                    if len(_grp_series) >= 21:
-                        _ema = _grp_series.ewm(span=21, adjust=False).mean()
-                        _v20, _v15, _v10, _v5, _v0 = (_ema.iloc[-21], _ema.iloc[-16], _ema.iloc[-11],
-                                                      _ema.iloc[-6], _ema.iloc[-1])
-                        _nrs_trend_map[_ind] = "".join("🟢" if b > a else "🔴" for a, b in
-                                                       ((_v20, _v15), (_v15, _v10), (_v10, _v5), (_v5, _v0)))
-
-            _nrs_df = pd.DataFrame(_nrs_rows).sort_values("Group RS", ascending=False, na_position="last")
-            _nrs_df["Current Rank"] = range(1, len(_nrs_df) + 1)
-            _nrs_title(_nrs_title_slot, len(set(_nrs_df.head(NRS_OVERLAP_TOP)["Industry"]) & set(df_main.head(NRS_OVERLAP_TOP)["Industry"])))
-            _nrs_prev_rank = dict(zip(
-                _nrs_df.sort_values("Group RS Prev", ascending=False, na_position="last")["Industry"],
-                range(1, len(_nrs_df) + 1)))
-            _nrs_1m_rank = dict(zip(
-                _nrs_df.sort_values("Group RS 1M", ascending=False, na_position="last")["Industry"],
-                range(1, len(_nrs_df) + 1)))
-            _nrs_df["Prev Rank"] = _nrs_df["Industry"].map(_nrs_prev_rank)
-            _nrs_df["1M Rank"] = _nrs_df["Industry"].map(_nrs_1m_rank)
-            _nrs_df["ROC"] = (0.6 * _nrs_df["Group RS"] + 0.4 * _nrs_df["Group RS 1M"]
-                              + 0.1 * (_nrs_df["Group RS"] - _nrs_df["Group RS 3D"]))
-
-            # Highlight sets built by the main table (read-only reuse).
-            _nrs_engulf_set = globals().get("_engulf_today_set", set())
-            _nrs_botak_set = globals().get("_botak_today_set", set())
-            _nrs_vol_flag = set(globals().get("vol_flagged_industries", set()) or set())
-            _nrs_vol_tickers = globals().get("industry_vol_tickers", {}) or {}
-            _nrs_volume_tickers = globals().get("industry_volume_tickers", {}) or {}
-
-            # Known-stock badge look per column, mirroring the main table:
-            # (opening div attributes, ticker-name color, rs-number color)
-            _NRS_KNOWN_STYLE = {
-                "tickers": ('class="ticker-badge new-pattern-badge" style="{glow}"', "#111111", "#004d26"),
-                "valid":   ('class="ticker-badge" style="background-color:#FF69B4; border:1px solid #C71585;{glow}"', "#111111", "#4B0026"),
-                "cloud":   ('class="ticker-badge purple-badge" style="{glow}"', "#000000", "#7e22ce"),
-                "wick":    ('class="ticker-badge aqua-badge" style="{glow}"', "#000000", "#0f766e"),
-                "bounce":  ('class="ticker-badge orange-badge" style="{glow}"', "#111111", "#004d26"),
-            }
-
-            def _nrs_badge(sym, score, col, glow=""):
-                if sym in LIME_STOCKS1:
-                    return (f'<div class="ticker-badge lime-badge" style="{glow}">'
-                            f'<span class="ticker-name" style="color: #000000; font-weight: bold;">{sym}</span>'
-                            f'<span class="ticker-rs" style="color: #000000; font-weight: bold; margin-left: 5px;">{score:.0f}</span></div>')
-                # Main table: the Tickers column only uses the gold known-stock
-                # badge in old style; setup columns always color known stocks.
-                if sym in KNOWN_STOCKS and not (col == "tickers" and new_style_industry_table):
-                    attrs, name_c, rs_c = _NRS_KNOWN_STYLE[col]
-                    return (f'<div {attrs.format(glow=glow)}>'
-                            f'<span class="ticker-name" style="color: {name_c}; font-weight: bold;">{sym}</span>'
-                            f'<span class="ticker-rs" style="color: {rs_c}; font-weight: bold;">{score:.0f}</span></div>')
-                return (f'<div class="ticker-badge" style="{glow}"><span class="ticker-name">{sym}</span>'
-                        f'<span class="ticker-rs">{score:.0f}</span></div>')
-
-            def _nrs_shift_html(shift, circle=False):
-                if shift > 0:
-                    if circle:
-                        return (f'<span style="color: #00FF00; font-weight: bold; border: 2px solid #00FF00; '
-                                f'border-radius: 50%; display: inline-flex; align-items: center; '
-                                f'justify-content: center; width: 32px; height: 32px;">+{shift}</span>')
-                    return f'<span style="color: #00FF00; font-weight: bold;">+{shift}</span>'
-                if shift < 0:
-                    return f'<span style="color: #FF7F7F; font-weight: bold;">{shift}</span>'
-                return '<span style="color: #aaaaaa;">0</span>'
-
-            if traffic_light_mode:
-                _nrs_metric_headers = ('<th style="text-align: center; width: 40px;">△T</th>'
-                                       '<th style="text-align: center; width: 60px;">Trend</th>')
-            else:
-                _nrs_metric_headers = ('<th style="text-align: center; width: 40px;">1W</th>'
-                                       '<th style="text-align: center; width: 40px;">1M</th>'
-                                       '<th style="text-align: center; width: 40px;">△T</th>')
-
-            _nrs_html = f"""<table>
-            <thead><tr>
-            <th style="text-align: center; width: 30px;">#</th>
-            <th style="text-align: center;">Industry</th>
-            <th style="text-align: center; width: 40px;">RS</th>
-            {_nrs_metric_headers}
-            <th style="text-align: center; width: 400px;">Tickers (RS > 80)</th>
-            <th style="text-align: center; width: 250px;">21ema_Valid</th>
-            <th style="text-align: center; width: 170px;">21ema_Cloud</th>
-            <th style="text-align: center; width: 170px;">21ema_Wick</th>
-            <th style="text-align: center; width: 170px;">50ma_Bounce</th>
-            <th style="text-align: center; width: 50px;">Stage</th>
-            </tr></thead><tbody>"""
-
-            # Same cached result the main industry table used (no recompute).
-            try:
-                _nrs_stage_map = compute_industry_group_stage(
-                    tuple((d["Industry"], tuple(INDUSTRIES[d["Industry"]])) for d in all_data if d["Industry"] in INDUSTRIES),
-                    benchmark, benchmark_df_shared,
-                )
-            except Exception:
-                _nrs_stage_map = {}
-
-            _nrs_all_items = {d["Industry"]: d for d in all_data}
-            for _row_num, (_, _row) in enumerate(_nrs_df.iterrows(), start=1):
-                _ind = _row["Industry"]
-                _it = _nrs_all_items[_ind]
-                _df_t = _nrs_item_map[_ind]
-                _rs_lookup = dict(zip(_df_t["Ticker"], _df_t["RS Score"]))
-                _cur_r = int(_row["Current Rank"])
-                _rank_str = _nrs_shift_html(int(_row["Prev Rank"]) - _cur_r)
-                _shift_1m = int(_row["1M Rank"]) - _cur_r
-                _rank_str_1m = _nrs_shift_html(_shift_1m, circle=(_shift_1m >= 20 and _row_num <= 20))
-                _roc = _row["ROC"]
-                if pd.isna(_roc):
-                    _roc_str = "–"
-                elif _roc > 90:
-                    _roc_str = (f'<span style="border: 2px solid #32CD32; color: inherit; font-weight: bold; '
-                                f'padding: 1px 6px; border-radius: 3px; display: inline-block;">{_roc:.1f}</span>')
-                else:
-                    _roc_str = f"{_roc:.1f}"
-
-                _engulf_cnt = sum(1 for t in _df_t["Ticker"] if t in _nrs_engulf_set)
-                _botak_cnt = sum(1 for t in _df_t["Ticker"] if t in _nrs_botak_set)
-
-                _ticker_html = ""
-                for _sym, _score in zip(_df_t["Ticker"], _df_t["RS Score"]):
-                    if new_style_industry_table and _sym not in KNOWN_STOCKS:
-                        continue
-                    if _sym in _nrs_vol_tickers.get(_ind, []):
-                        _glow = "box-shadow:0 0 6px 2px #FF4B4B;"
-                    elif _engulf_cnt > 1 and _sym in _nrs_engulf_set:
-                        _glow = "box-shadow:0 0 6px 2px #FFFF00;"
-                    elif _botak_cnt > 2 and _sym in _nrs_botak_set:
-                        _glow = "box-shadow:0 0 6px 2px #00FF00;"
-                    else:
-                        _glow = ""
-                    _thr = 70 if _sym in LIME_STOCKS1 else 80
-                    if show_all_rs or _score >= _thr:   # _df_t already holds only > $20 tickers
-                        _ticker_html += _nrs_badge(_sym, _score, "tickers", _glow)
-
-                def _nrs_setup_html(syms, col, _lk=_rs_lookup):
-                    syms = sorted(syms or [], key=lambda s: _lk.get(s, 0), reverse=True)
-                    if new_style_industry_table:
-                        syms = [s for s in syms if s in KNOWN_STOCKS]
-                    if not show_all_setups:
-                        syms = syms[:5]
-                    return "".join(_nrs_badge(s, _lk.get(s, 0), col) for s in syms)
-
-                _valid_html = _nrs_setup_html(_it.get("Cloud"), "valid")
-                _cloud_html = _nrs_setup_html(_it.get("Cloud21EMA"), "cloud")
-                _wick_html = _nrs_setup_html(_it.get("CloudWick"), "wick")
-                _bounce_html = _nrs_setup_html(_it.get("MA50Bounce"), "bounce")
-
-                _trend_html = _nrs_trend_map.get(_ind, "")
-                if _trend_html == "🟢🟢🟢🟢":
-                    _trend_html = (f'<span style="border: 2px solid #32CD32; color: inherit; font-weight: bold; '
-                                   f'padding: 1px 6px; border-radius: 3px; display: inline-block;">{_trend_html}</span>')
-
-                _bg = "#262730" if _row_num % 2 == 0 else "#0e1117"
-                _num_color = "#FF4B4B" if _ind in _nrs_vol_flag else "#888888"
-                _name_color = (
-                    "#FF4B4B" if _ind in _nrs_vol_flag
-                    else "#FFFF00" if _engulf_cnt > 1
-                    else "#00FF00" if _botak_cnt > 2
-                    else "#B266FF" if len(_nrs_volume_tickers.get(_ind, [])) > 2
-                    else "#ffffff"
-                )
-                if traffic_light_mode:
-                    _metric_cells = (f'<td style="text-align: center; vertical-align: middle;">{_roc_str}</td>'
-                                     f'<td style="text-align: center; white-space:nowrap;">{_trend_html}</td>')
-                else:
-                    _metric_cells = (f'<td style="text-align: center; vertical-align: middle;">{_rank_str}</td>'
-                                     f'<td style="text-align: center; vertical-align: middle;">{_rank_str_1m}</td>'
-                                     f'<td style="text-align: center; vertical-align: middle;">{_roc_str}</td>')
-                _grs = _row["Group RS"]
-                _grs_str = "–" if pd.isna(_grs) else f"{_grs:.1f}"
-
-                _nrs_html += f"""<tr style="background-color: {_bg};">
-                <td style="text-align: center; color: {_num_color}; font-weight: bold;">{_row_num}</td>
-                <td style="font-weight: bold; color: {_name_color};">{_ind}</td>
-                <td style="text-align: center; color: #4ecdc4; font-weight: bold;">{_grs_str}</td>
-                {_metric_cells}
-                <td>{_ticker_html}</td>
-                <td>{_valid_html}</td>
-                <td>{_cloud_html}</td>
-                <td>{_wick_html}</td>
-                <td>{_bounce_html}</td>
-                <td style="text-align: center; vertical-align: middle;">{group_stage_cell_html(_nrs_stage_map.get(_ind))}</td></tr>"""
-
-            _nrs_html += "</tbody></table>"
-            st.markdown(_nrs_html, unsafe_allow_html=True)
-
-            with st.expander(f"🔍 Rank-Then-Blend breakdown per ticker ({len(_nrs_breakdown)} tickers)", expanded=False):
-                st.caption("Return % and universe percentile rank (1–99) for each window on the latest bar; "
-                           "Blended = 40/20/20/20 of the ranks; Comp RS = Blended re-ranked across the universe.")
-                st.dataframe(_nrs_breakdown, use_container_width=True)
-except Exception as _nrs_e:
-    st.warning(f"Rank-Then-Blend RS table unavailable right now: {_nrs_e}")
-
-
 # ==============================================================================
 # RS GROUP RANK EXPORT (added 28 Nov 2026) — two JSON files in the PUBLIC repo
 # root (GITHUB_PUBLIC_REPO), read by the TradingBot bots:
@@ -26798,327 +27262,6 @@ except Exception as _sdh_e:
 
 
 # ==============================================================================
-# RISK MODE CHECKLIST — 0.25% / 0.5% RISK PER TRADE (added 11 Dec 2026)
-#
-# Eight market checks, each "met" or "not met"; the score is how many are met.
-#   ON  (risk_env.txt "yes") when the score reaches RISK_ENV_ON_SCORE (7 of 8; was 6 until 28 Dec 2026);
-#   once ON it stays ON until the score falls to RISK_ENV_OFF_SCORE (4) or below
-#   (the previous trading day's line in risk_env.txt is the memory).
-# A check whose data is missing counts as NOT met (fail-safe).
-#   1 QQQ/SPY ratio above its 50-day SMA and that SMA higher than 5 days ago
-#   2 KQ cond1 (QQQ 10MA > 20MA, both rising)  — same as KQ Breakout Healthy
-#   3 Distribution: fewer than 3 of SPY/QQQ/SMH/IWM triggered (dist_history no)
-#   4 Market Regime (% above 200 EMA) >= 60%
-#   5 VIX < 20
-#   6 RS Leader + TML counts: average of their 60-day percentiles >= 50 (changed 11 Dec 2026 from
-#     'neither at its 60-day low'; backtest: met 0.205R / not met 0.018R, same 29 Apr 2026 turn-on)
-#   7 Deepvue theme: >= 60% of LIME_STOCKS above their 21 EMA
-#   8 Pine RS table: none of XLV / XLP / XLU in the top 10 (defensive leadership)
-# Watch-only rows (shown, not counted; kept for building history): stall days,
-# Stage 2 vs Stage 4, RS quadrant, Minervini count vs its 50-day average and the
-# 21EMA cloud / wick / 50MA bounce counts.
-# The bots add their own trade check (trailing 4 weeks > 0%) before they use
-# 0.5%: the screener cannot see trades.
-# Backtest 2019 - Nov 2026 (oops / pullback / breakout, bot exits, 3,918
-# trades; analysis 11 Dec 2026): with the bot trade check, return / max
-# drawdown 10.8 vs 7.7 for a fixed 0.25%; first ON 29 Apr 2026 after the
-# 30 Mar 2026 low.
-# risk_env.txt in the PUBLIC repo root (same pattern as dist_history.txt): one
-# line per trading day "YYYY-MM-DD,yes|no", today's line upserted, lazy write,
-# soft-fail; never affects any other section.
-# ==============================================================================
-RISK_ENV_PUBLIC_FILEPATH = "risk_env.txt"
-RISK_ENV_ON_SCORE = 7
-RISK_ENV_OFF_SCORE = 4
-RISK_ENV_REGIME_MIN = 60.0
-RISK_ENV_VIX_MAX = 20.0
-RISK_ENV_LEAD_PCT_MIN = 50          # check 6: average 60-day percentile of the RS Leader + TML counts
-RISK_ENV_THEME_MIN = 60.0
-RISK_ENV_DEFENSIVE = ("XLV", "XLP", "XLU")
-_RISK_ENV_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}),(yes|no)$")
-
-
-@st.cache_resource(show_spinner=False)
-def _risk_env_memo():
-    """Process-wide memo: 'rows' (last known file content), 'last' (date, value) saved."""
-    return {}
-
-
-def _risk_env_fetch():
-    """-> (sha, rows) of risk_env.txt in the public repo; (None, {}) when the file does not exist yet.
-    Raises on any other error (the caller soft-fails)."""
-    repo = st.secrets.get("GITHUB_PUBLIC_REPO")
-    branch = st.secrets.get("GITHUB_PUBLIC_BRANCH", "main")
-    if not repo or not (st.secrets.get("GITHUB_PUBLIC_TOKEN") or st.secrets.get("GITHUB_TOKEN")):
-        raise RuntimeError("GitHub public repo / token not configured")
-    url = f"{GITHUB_API}/repos/{repo}/contents/{RISK_ENV_PUBLIC_FILEPATH}"
-    resp = requests.get(url, headers=_github_public_headers(), params={"ref": branch}, timeout=10)
-    if resp.status_code == 404:
-        return None, {}
-    resp.raise_for_status()
-    data = resp.json()
-    rows = {}
-    for line in base64.b64decode(data["content"]).decode().splitlines():
-        m = _RISK_ENV_LINE_RE.match(line.strip())
-        if m:
-            rows[m.group(1)] = m.group(2)
-    return data.get("sha"), rows
-
-
-def save_risk_env_to_public_repo(date_str, value):
-    """Upsert 'date_str,value' into risk_env.txt. True on success (also 'already up to date')."""
-    repo = st.secrets.get("GITHUB_PUBLIC_REPO")
-    branch = st.secrets.get("GITHUB_PUBLIC_BRANCH", "main")
-    sha, rows = _risk_env_fetch()
-    if rows.get(date_str) == value:
-        _risk_env_memo()["rows"] = rows
-        return True
-    rows[date_str] = value
-    content_str = "\n".join(f"{d},{rows[d]}" for d in sorted(rows))
-    payload = {
-        "message": f"Update Risk Mode history — {date_str},{value}",
-        "content": base64.b64encode(content_str.encode()).decode(),
-        "branch": branch,
-    }
-    if sha:
-        payload["sha"] = sha
-    url = f"{GITHUB_API}/repos/{repo}/contents/{RISK_ENV_PUBLIC_FILEPATH}"
-    put_resp = requests.put(url, headers=_github_public_headers(), json=payload, timeout=10)
-    ok = put_resp.status_code in (200, 201)
-    if ok:
-        _risk_env_memo()["rows"] = rows
-    return ok
-
-
-def _risk_env_trading_date():
-    # Trading date of the data used (latest SPY bar), like dist_history.txt.
-    _spy_df = ticker_dfs_shared.get("SPY") if isinstance(ticker_dfs_shared, dict) else None
-    _spy_close = _spy_df["Close"].dropna() if _spy_df is not None and "Close" in _spy_df else None
-    if _spy_close is not None and len(_spy_close):
-        return pd.Timestamp(_spy_close.index[-1]).date().isoformat()
-    return datetime.datetime.now(ZoneInfo("America/New_York")).date().isoformat()
-
-
-def _risk_env_close(sym):
-    """Daily closes of sym from the shared 2y download, else the 2-month Lime download (None if neither)."""
-    for src in (globals().get("ticker_dfs_shared"), globals().get("lime_ticker_dfs")):
-        if isinstance(src, dict) and src.get(sym) is not None and "Close" in src[sym]:
-            s = src[sym]["Close"].dropna()
-            if len(s):
-                return s
-    return None
-
-
-def compute_risk_env_checklist():
-    """-> (rows, score).  rows: dicts Metric / Today / Healthy / Met (True, False or None = no data) /
-    Counts (True = one of the 8 scored checks) / Backtest (lift text from the 11 Dec 2026 study)."""
-    rows = []
-
-    def add(metric, today, healthy, met, counts=True, backtest=""):
-        rows.append({"Metric": metric, "Today": today, "Healthy": healthy, "Met": met, "Counts": counts, "Backtest": backtest})
-
-    # 1. QQQ / SPY ratio vs its rising 50-day SMA
-    try:
-        q, s = _risk_env_close("QQQ"), _risk_env_close("SPY")
-        ratio = (q / s).dropna()
-        ma = ratio.rolling(50).mean()
-        if len(ratio) < 56 or pd.isna(ma.iloc[-6]):
-            raise ValueError("not enough data")
-        r_now, ma_now, ma_5 = float(ratio.iloc[-1]), float(ma.iloc[-1]), float(ma.iloc[-6])
-        add("QQQ / SPY ratio", f"{r_now:.4f} vs 50d {ma_now:.4f} ({'rising' if ma_now > ma_5 else 'falling'})",
-            "above its 50-day SMA, SMA higher than 5 days ago", bool(r_now > ma_now and ma_now > ma_5), backtest="+0.11R")
-    except Exception as _e:
-        add("QQQ / SPY ratio", f"no data ({_e})", "above its 50-day SMA, SMA higher than 5 days ago", None, backtest="+0.11R")
-
-    # 2. KQ cond1
-    try:
-        kq = _bh_kq_condition(_risk_env_close("QQQ"))
-        add("KQ (QQQ 10MA / 20MA)", kq or "no data", "cond1: 10MA > 20MA, both rising", (kq == "cond1") if kq else None, backtest="+0.04R")
-    except Exception as _e:
-        add("KQ (QQQ 10MA / 20MA)", f"no data ({_e})", "cond1: 10MA > 20MA, both rising", None, backtest="+0.04R")
-
-    # 3. Distribution days (same rule as dist_history.txt)
-    try:
-        _trig = {"SPY": spy_triggered, "QQQ": qqq_triggered, "SMH": smh_triggered, "IWM": iwm_triggered}
-        _cnt = {"SPY": spy_dist_count, "QQQ": qqq_dist_count, "SMH": smh_dist_count, "IWM": iwm_dist_count}
-        n_trig = sum(bool(v) for v in _trig.values())
-        if n_trig < 3 <= n_trig + sum(v is None for v in _cnt.values()):
-            raise ValueError("no prices for " + ", ".join(k for k, v in _cnt.items() if v is None))
-        add("Distribution days", f"{n_trig} of 4 triggered (" + ", ".join(f"{k} {v}" for k, v in _cnt.items()) + ")",
-            "fewer than 3 of 4 indexes with 5+ (dist_history = no)", n_trig < 3, backtest="+0.01R")
-    except Exception as _e:
-        add("Distribution days", f"no data ({_e})", "fewer than 3 of 4 indexes with 5+ (dist_history = no)", None, backtest="+0.01R")
-
-    # 4. Market regime
-    _reg = globals().get("pct_above_ema200")
-    add("Market Regime (% above 200 EMA)", f"{_reg:.1f}%" if _reg is not None else "no data", f">= {RISK_ENV_REGIME_MIN:g}%",
-        (_reg >= RISK_ENV_REGIME_MIN) if _reg is not None else None, backtest="+0.02R (below 50%: trades lose)")
-
-    # 5. VIX
-    _vix = None
-    try:
-        _vdf = globals().get("verdict_vix_df")
-        if isinstance(_vdf, pd.DataFrame) and not _vdf.empty and "VIX" in _vdf:
-            _vix = float(_vdf["VIX"].dropna().iloc[-1])
-    except Exception:
-        _vix = None
-    add("VIX", f"{_vix:.1f}" if _vix is not None else "no data", f"< {RISK_ENV_VIX_MAX:g}",
-        (_vix < RISK_ENV_VIX_MAX) if _vix is not None else None, backtest="+0.05R")
-
-    # 6. RS Leader and TML counts: average of their 60-day percentiles (today's count vs the last 60 rows: % of rows <= today)
-    _c6_healthy = f"average 60-day percentile >= {RISK_ENV_LEAD_PCT_MIN:g}"
-    try:
-        _lh = globals().get("leader_hist"); _th = globals().get("tml_hist")
-        lc = _lh["Leader Count"].astype(float).dropna().tail(60); tc = _th["TML Count"].astype(float).dropna().tail(60)
-        if lc.empty or tc.empty:
-            raise ValueError("no history")
-        l_pct = float((lc <= lc.iloc[-1]).mean() * 100); t_pct = float((tc <= tc.iloc[-1]).mean() * 100)
-        avg_pct = (l_pct + t_pct) / 2
-        add("RS Leader + TML counts", f"avg percentile {avg_pct:.0f} · Leaders {lc.iloc[-1]:.0f} (p{l_pct:.0f}) · TML {tc.iloc[-1]:.0f} (p{t_pct:.0f})",
-            _c6_healthy, bool(avg_pct >= RISK_ENV_LEAD_PCT_MIN), backtest="+0.19R")
-    except Exception as _e:
-        add("RS Leader + TML counts", f"no data ({_e})", _c6_healthy, None, backtest="+0.19R")
-
-    # 7. Deepvue theme breadth
-    try:
-        above = total = 0
-        for sym in LIME_STOCKS:
-            c = _risk_env_close(sym)
-            if c is None or len(c) < 22:
-                continue
-            total += 1
-            above += int(c.iloc[-1] > c.ewm(span=21, adjust=False).mean().iloc[-1])
-        if not total:
-            raise ValueError("no data")
-        pct = above / total * 100
-        add("Deepvue theme (Lime ETFs)", f"{above}/{total} above 21 EMA ({pct:.0f}%)", f">= {RISK_ENV_THEME_MIN:g}% above their 21 EMA",
-            pct >= RISK_ENV_THEME_MIN, backtest="+0.04R")
-    except Exception as _e:
-        add("Deepvue theme (Lime ETFs)", f"no data ({_e})", f">= {RISK_ENV_THEME_MIN:g}% above their 21 EMA", None, backtest="+0.04R")
-
-    # 8. Pine RS table: no defensive sector ETF in the top 10
-    try:
-        _prs = globals().get("pine_rs_rows") or compute_pine_rs_table(tuple(PINE_RS_TICKERS))
-        top10 = [r["Ticker"] for r in _prs[:10]]
-        if not top10:
-            raise ValueError("no rows")
-        defs = [t for t in RISK_ENV_DEFENSIVE if t in top10]
-        add("Pine RS table top 10", ("defensive in top 10: " + ", ".join(f"{t} #{top10.index(t) + 1}" for t in defs)) if defs else "no XLV / XLP / XLU in top 10",
-            "none of XLV / XLP / XLU in the top 10", not defs, backtest="+0.04R")
-    except Exception as _e:
-        add("Pine RS table top 10", f"no data ({_e})", "none of XLV / XLP / XLU in the top 10", None, backtest="+0.04R")
-
-    # ---- watch-only rows (not counted) ----
-    try:
-        _st = {"SPY": spy_stall_triggered, "QQQ": qqq_stall_triggered, "SMH": smh_stall_triggered, "IWM": iwm_stall_triggered}
-        _n = sum(bool(v) for v in _st.values())
-        add("Stall days", f"{_n} of 4 triggered", "fewer than 3 of 4 with 3+ (stall_history = no)", _n < 3, counts=False,
-            backtest="never triggered 2019-2026")
-    except Exception:
-        add("Stall days", "no data", "fewer than 3 of 4 with 3+", None, counts=False, backtest="never triggered 2019-2026")
-    try:
-        _sc = globals().get("stage_counts") or {}
-        add("Stage 2 vs Stage 4", f"S2 {_sc.get(2, 0)} · S4 {_sc.get(4, 0)}", "S2 > S4", _sc.get(2, 0) > _sc.get(4, 0), counts=False,
-            backtest="no edge (S2 > S4 only 22% of days)")
-    except Exception:
-        add("Stage 2 vs Stage 4", "no data", "S2 > S4", None, counts=False, backtest="no edge")
-    try:
-        _qp = globals().get("quad_points") or []
-        _si = sum(1 for p in _qp if p["weekly_rs"] >= 50)
-        _pct = _si / len(_qp) * 100 if _qp else None
-        add("RS quadrant (industries)", f"{_si}/{len(_qp)} Strong + Improving ({_pct:.0f}%)" if _pct is not None else "no data",
-            ">= 50% Strong + Improving", (_pct >= 50) if _pct is not None else None, counts=False, backtest="-0.03R (worked against)")
-    except Exception:
-        add("RS quadrant (industries)", "no data", ">= 50% Strong + Improving", None, counts=False, backtest="-0.03R")
-    try:
-        _hd = globals().get("historical_df")
-        mc = _hd["Minervini Count"].astype(float)
-        m50 = mc.tail(50).mean()
-        add("Minervini count vs 50-day avg", f"{mc.iloc[-1]:.0f} vs {m50:.0f}", "count above its 50-day average", bool(mc.iloc[-1] > m50),
-            counts=False, backtest="+0.10R (candidate)")
-    except Exception:
-        add("Minervini count vs 50-day avg", "no data", "count above its 50-day average", None, counts=False, backtest="+0.10R (candidate)")
-    try:
-        _c21, _cw, _mb = (len(globals().get(n) or ()) for n in ("cloud21ema_all", "cloudwick_all", "ma50bounce_all"))
-        add("21EMA cloud / wick / 50MA bounce", f"{_c21} / {_cw} / {_mb}", "level to be set once history is logged", None, counts=False,
-            backtest="proxy +0.11R (candidate)")
-    except Exception:
-        add("21EMA cloud / wick / 50MA bounce", "no data", "level to be set once history is logged", None, counts=False, backtest="candidate")
-    add("Bot trade results", "checked by each bot", "PAST 4 WEEKS > 0% (8+ trades) or last 10 trades net > 0%", None, counts=False,
-        backtest="+0.18R; required by the bots")
-
-    score = sum(1 for r in rows if r["Counts"] and r["Met"] is True)
-    return rows, score
-
-
-st.markdown("---")
-try:
-    _re_rows, _re_score = compute_risk_env_checklist()
-    _re_date = _risk_env_trading_date()
-    _re_memo = _risk_env_memo()
-    _re_prev, _re_err = None, None
-    try:
-        if "rows" not in _re_memo:
-            _re_memo["rows"] = _risk_env_fetch()[1]
-        _older = [d for d in _re_memo["rows"] if d < _re_date]
-        _re_prev = _re_memo["rows"][max(_older)] if _older else None
-    except Exception as _e:
-        _re_err = f"{type(_e).__name__}: {str(_e)[:120]}"
-    _re_on = (_re_score > RISK_ENV_OFF_SCORE) if _re_prev == "yes" else (_re_score >= RISK_ENV_ON_SCORE)
-    _re_value = "yes" if _re_on else "no"
-
-    _re_col = "#00e676" if _re_on else "#FF6B6B"
-    st.markdown(
-        f"<h4>🎚️ Risk Mode <span style='color:{_re_col};font-weight:bold;'>({_re_score}/8 · "
-        f"{'0.5% ALLOWED' if _re_on else '0.25%'})</span> "
-        f"<span style='color:#888;font-size:12px;'>(ON at {RISK_ENV_ON_SCORE}+ of 8, stays ON until {RISK_ENV_OFF_SCORE} or fewer · "
-        f"previous day: {_re_prev or 'none'} · risk_env.txt {_re_date},{_re_value})</span></h4>",
-        unsafe_allow_html=True,
-    )
-    _cell = "padding:5px 10px;border-bottom:1px solid #333;font-size:13px;"
-    _html = ("<table style='width:100%;border-collapse:collapse;'><thead><tr style='background:#1e1e1e;color:#ccc;'>"
-             + "".join(f"<th style='{_cell}text-align:left;{'border-right:none;' if h == 'Backtest lift' else ''}'>{h}</th>" for h in ("#", "Metric", "Today", "Healthy level", "Met", "Backtest lift"))
-             + "</tr></thead><tbody>")
-    _n = 0
-    for _r in _re_rows:
-        if _r["Counts"]:
-            _n += 1
-            _idx = str(_n)
-        else:
-            _idx = "watch"
-        _met = _r["Met"]
-        _mtxt = "✅" if _met is True else ("❌" if _met is False else "—")
-        _style = "" if _r["Counts"] else "color:#888;"
-        _c = _cell + ("border-bottom:3px solid #fff;" if _r["Counts"] and _n == 8 else "")
-        _html += (f"<tr style='{_style}'><td style='{_c}'>{_idx}</td><td style='{_c}'>{_r['Metric']}</td>"
-                  f"<td style='{_c}'>{_r['Today']}</td><td style='{_c}'>{_r['Healthy']}</td>"
-                  f"<td style='{_c}text-align:center;'>{_mtxt}</td><td style='{_c}border-right:none;'>{_r['Backtest']}</td></tr>")
-    _html += "</tbody></table>"
-    st.markdown(_html, unsafe_allow_html=True)
-    st.caption(
-        "Rows 1-8 count toward the score; grey 'watch' rows are shown only. A check with no data counts as not met. "
-        "The bots use 0.5% only when risk_env.txt says yes AND their own PAST 4 WEEKS result is positive (8+ trades) or the last 10 "
-        "closed trades are net positive; otherwise 0.25%. Backtest lift = average R per trade when the check was met minus when it "
-        "was not (2019 - Nov 2026, 3,918 backtest trades)."
-        + (f" History read failed ({_re_err}): treated as no previous day." if _re_err else "")
-    )
-
-    if _re_memo.get("last") != (_re_date, _re_value):
-        try:
-            _ok = save_risk_env_to_public_repo(_re_date, _re_value)
-        except Exception as _exc:
-            _ok = False
-            notify_github_push_failure("risk_env.txt", _exc)
-        else:
-            if not _ok:
-                notify_github_push_failure("risk_env.txt", "GitHub error or config missing")
-        if _ok:
-            _re_memo["last"] = (_re_date, _re_value)
-except Exception as _re_e:
-    st.warning(f"Risk Mode checklist unavailable right now: {_re_e}")
-
-
-# ==============================================================================
 # KQ CONDITION MIX — YTD (added 11 Dec 2026)
 # Share of this year's trading days in KQ cond1 / cond2 / cond3, using the same
 # rule as _bh_kq_condition (QQQ 10MA / 20MA, rounded to 2 decimals, slope =
@@ -27286,15 +27429,6 @@ _TSF_ALT_BUCKETS = (
     ("Deeper than 35%", "#c62828"),
 )
 _TSF_BROAD = "Broad Market (all KNOWN_STOCKS)"
-
-
-def _tsf_naive(obj):
-    idx = pd.DatetimeIndex(obj.index)
-    if idx.tz is not None:
-        idx = idx.tz_localize(None)
-    obj = obj.copy()
-    obj.index = idx.normalize()
-    return obj[~obj.index.duplicated(keep="last")]
 
 
 def _tsf_theme_frames(raw, tickers):
@@ -27568,19 +27702,6 @@ def _tsf_two_humps(x):
             if best is None or min(sm[i], sm[j]) > best[0]:
                 best = (min(sm[i], sm[j]), lo_g, hi_g)
     return None if best is None else (best[1], best[2])
-
-
-def _tsf_layout(fig, height=280, title=None):
-    fig.update_layout(
-        height=height, margin=dict(l=20, r=20, t=36 if title else 10, b=20),
-        title=dict(text=title, font=dict(size=13, color="#dddddd"), x=0.01) if title else None,
-        plot_bgcolor="rgba(20,22,30,1)", paper_bgcolor="rgba(13,17,23,0)",
-        font=dict(color="#cccccc"), barmode="relative",
-        legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="right", x=1, font=dict(size=10)),
-        xaxis=dict(showgrid=False, tickfont=dict(size=9, color="#888888")),
-        yaxis=dict(showgrid=True, gridcolor="rgba(120,120,120,0.15)", tickfont=dict(color="#888888")),
-    )
-    return fig
 
 
 st.markdown("---")
@@ -28546,122 +28667,6 @@ try:
                "more new lows than new highs with 1%+ at new lows. Computed on KNOWN_STOCKS, not the NYSE, so it is an approximation.")
 except Exception as _ti_e:
     st.warning(f"Titanic-style warning unavailable right now: {_ti_e}")
-
-# ==============================================================================
-# CORRECTION TRACKER — 8 warning signals seen before past 10 % falls (added 28 Dec 2026)
-# Self-contained: one small Yahoo download of its own (cached 1 h), own names (_corr*), touches nothing else.
-# Study: S&P 500 closes, Jul 2007 - Dec 2026, days within 5 % of the high; "chance" = a close 10 % or more below
-# the high within the next 60 sessions (17 % on an average day). Score 5+ was lit before all 8 corrections, but
-# only 10 of its 33 separate alarms were right and the S&P rose 1.2 % on average in the next 40 sessions:
-# a tracker for deciding about a hedge (e.g. a seagull), NOT an automatic hedge signal.
-# ==============================================================================
-_CORR_SYMS = ("^GSPC", "^VIX", "^VIX3M", "HYG", "IEF", "XLY", "XLP", "SMH", "SPY", "RSP")
-# RSP / SPY counts since 29 Dec 2026 (8 signals, levels 4 / 5; before: 7 signals, 3 / 4): 34 % of the days at 5+ were followed by a 10 % fall, against 26 %.
-_CORR_WATCH, _CORR_HEDGE = 4, 5          # score: from 4 = watch, from 5 = consider a hedge
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def _corr_download():
-    """-> (closes, S&P 500 volume), 2 years, on the S&P 500's trading days. Raises (= not cached) without the S&P 500."""
-    raw = yf_download_batched(list(_CORR_SYMS), period="2y", interval="1d", progress=False, auto_adjust=True)
-    close, volume = _tsf_naive(raw["Close"]).astype(float), _tsf_naive(raw["Volume"]).astype(float)
-    days = close.index[close["^GSPC"].notna()]
-    if len(days) < 260:
-        raise ValueError(f"only {len(days)} days of S&P 500 prices")
-    return close.reindex(days), volume["^GSPC"].reindex(days)
-
-
-def _corr_signals(close, volume):
-    """-> list of (name, trigger text, chance text, today's value text, daily Series 1 / 0 / NaN = no data)."""
-    def flag(cond, *need):
-        ok = pd.concat(need, axis=1).notna().all(axis=1)
-        return cond.astype(float).where(ok).reindex(close.index)
-
-    def ratio(a, b):
-        r = (close[a] / close[b]).dropna() if a in close and b in close else pd.Series(dtype=float)
-        return r, r.rolling(50).mean()
-
-    def vs(x, ma):
-        d = (x / ma - 1).reindex(close.index).iloc[-1] if len(x) else np.nan
-        return "no data" if pd.isna(d) else f"{d * 100:+.1f}% vs its 50 SMA"
-
-    def num(x, fmt):
-        return "no data" if x is None or pd.isna(x) else fmt.format(x)
-
-    spx = close["^GSPC"]
-    spx50 = spx.rolling(50).mean()
-    dist = ((spx.pct_change(fill_method=None) <= -0.002) & (volume > volume.shift(1))).astype(float).rolling(25).sum()
-    empty = pd.Series(dtype=float)
-    vix = close["^VIX"].dropna() if "^VIX" in close else empty
-    vix50 = vix.rolling(50).mean()
-    vix3 = close["^VIX3M"] if "^VIX3M" in close else empty
-    term = (vix / vix3).dropna()
-    credit, credit50 = ratio("HYG", "IEF")
-    cons, cons50 = ratio("XLY", "XLP")
-    semi, semi50 = ratio("SMH", "SPY")
-    wide, _ = ratio("RSP", "SPY")
-    wide60 = wide.pct_change(60, fill_method=None)
-
-    def last(x):
-        x = x.reindex(close.index)
-        return x.iloc[-1] if len(x) else np.nan
-
-    return [
-        ("S&P 500 below its 50 SMA", "close &lt; 50 SMA", "22%", vs(spx, spx50), flag(spx < spx50, spx, spx50)),
-        ("Distribution days", "6 or more in 25 sessions", "20%", num(last(dist), "{:.0f} in 25"), flag(dist >= 6, dist)),
-        ("VIX jump", "VIX &gt; 1.2 × its 50-day average", "21%", num(last(vix / vix50), "{:.2f} ×"),
-         flag(vix > 1.2 * vix50, vix, vix50)),
-        ("VIX above VIX3M", "ratio &gt; 1", "25%", num(last(term), "{:.2f}"), flag(term > 1, term)),
-        ("Credit: HYG / IEF", "below its 50 SMA", "19%", vs(credit, credit50), flag(credit < credit50, credit, credit50)),
-        ("Consumers: XLY / XLP", "below its 50 SMA", "16%", vs(cons, cons50), flag(cons < cons50, cons, cons50)),
-        ("Chips: SMH / SPY", "below its 50 SMA", "24%", vs(semi, semi50), flag(semi < semi50, semi, semi50)),
-        ("Narrow market: RSP / SPY", "down 2% or more in 60 sessions", "30%",
-         "no data" if pd.isna(last(wide60)) else f"{last(wide60) * 100:+.1f}% in 60 sessions", flag(wide60 <= -0.02, wide60)),
-    ]
-
-
-try:
-    _corr_c, _corr_v = timed("correction_tracker_download", _corr_download)
-    _corr_rows = _corr_signals(_corr_c, _corr_v)
-    _corr_all = pd.concat([r[4] for r in _corr_rows], axis=1)
-    _corr_hist = _corr_all.sum(axis=1).where(_corr_all.notna().any(axis=1)).dropna().iloc[-252:]
-    _corr_score = int(_corr_hist.iloc[-1])
-    _corr_nodata = int(_corr_all.iloc[-1].isna().sum())
-    _corr_spx = _corr_c["^GSPC"]
-    _corr_dd = (_corr_spx.iloc[-1] / _corr_spx.max() - 1) * 100
-    _corr_clr = lambda v: "#FF6B6B" if v >= _CORR_HEDGE else ("#FFD54F" if v >= _CORR_WATCH else "#00e676")
-    _corr_word = ("CONSIDER A HEDGE" if _corr_score >= _CORR_HEDGE else "WATCH" if _corr_score >= _CORR_WATCH else "CALM")
-    st.markdown("---")
-    st.markdown(f"#### 🪂 Correction Tracker <span style='color:{_corr_clr(_corr_score)};'>({_corr_score} of {len(_corr_rows)} · {_corr_word})</span> "
-                f"<span style='color:#888;font-size:12px;'>daily bar of {_corr_spx.index[-1].strftime('%d %b %Y')} · S&P 500 "
-                f"{abs(_corr_dd):.1f}% below its 2-year high"
-                f"{f' · {_corr_nodata} signal(s) without data, counted as off' if _corr_nodata else ''}</span>", unsafe_allow_html=True)
-    _corr_td = "padding:5px 10px;border-bottom:1px solid #333;font-size:13px;"
-    _corr_html = ("<table style='width:100%;border-collapse:collapse;'><thead><tr style='background:#1e1e1e;color:#ccc;'>"
-                  + "".join(f"<th style='{_corr_td}text-align:left;'>{h}</th>" for h in
-                            ("Signal", "Today", "Lit when", "Lit", "Chance of a 10% fall when lit"))
-                  + "</tr></thead><tbody>")
-    for _corr_n, _corr_trig, _corr_ch, _corr_today, _corr_s in _corr_rows:
-        _corr_l = _corr_s.iloc[-1]
-        _corr_m = "—" if pd.isna(_corr_l) else ("🔴 yes" if _corr_l else "🟢 no")
-        _corr_html += (f"<tr><td style='{_corr_td}'>{_corr_n.replace('&', '&amp;')}</td><td style='{_corr_td}'>{_corr_today}</td>"
-                       f"<td style='{_corr_td}'>{_corr_trig}</td><td style='{_corr_td}white-space:nowrap;'>{_corr_m}</td>"
-                       f"<td style='{_corr_td}'>{_corr_ch}</td></tr>")
-    st.markdown(_corr_html + "</tbody></table>", unsafe_allow_html=True)
-    _corr_fig = go.Figure(go.Bar(x=_corr_hist.index, y=_corr_hist, marker_color=[_corr_clr(v) for v in _corr_hist],
-                                 marker_line_width=0, hovertemplate="%{x|%d %b %Y}: %{y:.0f} of 8<extra></extra>"))
-    _corr_fig.add_hline(y=_CORR_HEDGE - 0.5, line=dict(color="#FF6B6B", width=1, dash="dash"))
-    _corr_fig = _tsf_layout(_corr_fig, 230, f"Score, past year (red = {_CORR_HEDGE} or more)")
-    _corr_fig.update_yaxes(range=[0, 8], dtick=1)
-    _corr_fig.update_layout(bargap=0)
-    st.plotly_chart(_corr_fig, width="stretch", key="corr_fig_score")
-    st.caption("A tracker, not a hedge signal. Since 2007 a score of 5+ was lit before all 8 falls of 10% or more, with the S&P 500 "
-               "already 1.3-7.8% off its high, but only 10 of its 33 separate alarms were right, and the S&P 500 rose 1.2% on "
-               "average over the next 40 sessions. Chance = a close 10% or more below the high within 60 sessions, for days within "
-               "5% of the high (2008-2026; 16% on an average day). A seagull (buy a put, sell a lower put, sell a call) gives up the rebound "
-               "above the call and stops protecting below the lower put. During market hours today's bar is not final.")
-except Exception as _corr_e:
-    st.warning(f"Correction Tracker unavailable right now: {type(_corr_e).__name__}: {str(_corr_e)[:150]}")
 
 # ==============================================================================
 # SPY RSI(2) — last 60 trading days, boundary at 50
