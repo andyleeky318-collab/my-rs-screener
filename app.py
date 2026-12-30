@@ -9814,6 +9814,104 @@ try:
 except Exception as _spc_e:
     st.warning(f"Short Candidate (Parabolic Short) unavailable right now: {_spc_e}")
 
+# ============================================================
+# SHORT CANDIDATE - EXTENDED GROUPS (added 30 Dec 2026)
+#   Adds whole groups to the Parabolic Short list above: an INDUSTRIES group where many stocks are far above their
+#   50-day SMA at the same time.
+#   ATR multiple = (% above the 50 SMA) / (ATR14 as % of price), the same formula as PowerTrend and the ATR Multiple boxes.
+#   Counted stocks: basic filter (price $20..$3000, 50d avg $ volume >= $20M), funds left out (GROUP_CHART_SKIP).
+#   A group is listed when at least SHORT_GRP_MIN_STOCKS of them, and at least SHORT_GRP_MIN_SHARE % of them, are
+#   >= SHORT_GRP_MIN_ATR x ATR above the 50 SMA.
+#   Checked on 44 groups, 2022-2026: listed groups still rose +2.1 % on average over the next 10 sessions (all stocks
+#   +0.7 %), so this is a watch list, not a short signal by itself. No new download (cache hit on the RS table's prices).
+# ============================================================
+SHORT_GRP_MIN_ATR = 7.0
+SHORT_GRP_MIN_STOCKS = 3
+SHORT_GRP_MIN_SHARE = 33.0
+
+# Stocks only: the ETFs in KNOWN_STOCKS (moved up from the Choppy / Oversold boxes; the SetupAlpha MR section uses it too).
+_SAMR_ETFS = frozenset((
+    "ARKF ARKG ARKK ARKQ ARKW ARKX BETZ BITO BOTZ BUG CIBR CLOU COPX DRAM EEM ETHA EUV EWJ EWY FOTO GDX GLD GRID GXC HACK "
+    "HBMX HYDR IAI IAT IBB IBIT ICLN IGV IHF IHI IPAY IPO ITA ITB IWM IYT IYZ JETS KBE KBWB KRE KWEB LIT LYTE MAGS MJ NASA "
+    "NCLD NLR PALL PBW PEJ PICK PLTM QQQ QTUM REMX RSP SHLD SIL SLV SLX SMH SOLT SOXX SPHB SPMO SPY TAN TLT TQQQ UFO URA "
+    "USO VTV VUG WGMI XAR XBI XHB XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY XMAG XME XOP XRT XTL XTN XXRP").split())
+# _SAMR_ETFS + the INDUSTRIES funds it does not list (moved up from the group candle charts, which use it too).
+GROUP_CHART_SKIP = _SAMR_ETFS | frozenset((
+    "ARGT BLOK BOAT CNBS EDEN EFNL EIRL ENOR EPOL EWD EWG EWI EWK EWL EWN EWO EWP EWQ EWU IEUR IEV KIE MOO MSOS PPLT WQTM").split())
+
+
+def _short_grp_scan(raw, tickers):
+    """-> (number of counted stocks, [(ticker, ATR multiple, day %, red reversal today), ...] of the extended ones)."""
+    raw = raw.iloc[-60:]
+    px = {k: raw[k] for k in ("Open", "High", "Low", "Close", "Volume")}
+    cols = [t for t in dict.fromkeys(tickers) if t not in GROUP_CHART_SKIP and t in px["Close"].columns]
+    if len(cols) < SHORT_GRP_MIN_STOCKS or len(raw) < 51:
+        return 0, []
+    o, h, l, c, v = (px[k][cols].to_numpy(dtype=float, copy=True) for k in px)
+    for a in (o, h, l, c, v):                  # a missing newest bar uses the one before it, like the RS table
+        a[-1] = np.where(np.isnan(a[-1]), a[-2], a[-1])
+    last, prev = c[-1], c[-2]
+    sma50 = c[-50:].mean(axis=0)
+    tr = np.maximum(h[1:] - l[1:], np.maximum(np.abs(h[1:] - c[:-1]), np.abs(l[1:] - c[:-1])))
+    atr_pct = tr[-14:].mean(axis=0) / last * 100
+    with np.errstate(divide="ignore", invalid="ignore"):
+        mult = np.where(atr_pct > 0, (last - sma50) / sma50 * 100 / atr_pct, np.nan)
+    ok = ((last >= LIQ_MIN_PRICE) & (last < LIQ_MAX_PRICE) & ~np.isnan(mult)
+          & (v[-50:].mean(axis=0) * last / 1e6 >= LIQ_MIN_DOLLAR_VOL_M))
+    red = (last < o[-1]) & (last < prev)
+    ext = [(t, float(mult[i]), float((last[i] / prev[i] - 1) * 100), bool(red[i]))
+           for i, t in enumerate(cols) if ok[i] and mult[i] >= SHORT_GRP_MIN_ATR]
+    return int(ok.sum()), sorted(ext, key=lambda e: -e[1])
+
+
+def _short_grp_find():
+    """-> listed groups, largest share of extended stocks first: [(group, counted stocks, extended stocks), ...]."""
+    found = []
+    for name, tickers in INDUSTRIES.items():
+        try:
+            n, ext = _short_grp_scan(download_industry_ohlc(tuple(tickers)), tickers)
+        except Exception:                      # no prices for this group on this run
+            continue
+        if len(ext) >= SHORT_GRP_MIN_STOCKS and len(ext) / n * 100 >= SHORT_GRP_MIN_SHARE:
+            found.append((name, n, ext))
+    return sorted(found, key=lambda g: (-len(g[2]) / g[1], -len(g[2]), g[0]))
+
+
+st.markdown("---")
+try:
+    _sgr_groups = timed("short_extended_groups", _short_grp_find)
+    _sgr_tickers = list(dict.fromkeys(e[0] for _, _, ext in _sgr_groups for e in ext))
+    render_section_header_with_copy(
+        lambda: st.markdown(
+            f"<h4>🎢 Short Candidate (Extended Groups) <span style='font-weight:bold;'>({len(_sgr_groups)})</span> "
+            f"<span style='color:#888; font-size:12px; font-weight:normal;'>"
+            f"[≥{SHORT_GRP_MIN_STOCKS} stocks and ≥{SHORT_GRP_MIN_SHARE:.0f}% of the group at ≥{SHORT_GRP_MIN_ATR:g}x ATR "
+            f"above the 50MA · suffix = ATR multiple, 🔻 = closed red today]</span></h4>",
+            unsafe_allow_html=True,
+        ),
+        _sgr_tickers,
+    )
+    if _sgr_groups:
+        for _sgr_name, _sgr_n, _sgr_ext in _sgr_groups:
+            _sgr_red = sum(e[3] for e in _sgr_ext)
+            st.markdown(
+                f"<div style='margin:6px 0 2px;'><b>{_sgr_name.replace('&', '&amp;')}</b> "
+                f"<span style='color:#ffa726; font-weight:bold;'>{len(_sgr_ext)} of {_sgr_n} stocks extended</span> "
+                f"<span style='color:#888; font-size:12px;'>median {np.median([e[1] for e in _sgr_ext]):.1f}x ATR · "
+                f"today {np.mean([e[2] for e in _sgr_ext]):+.1f}% on average · {_sgr_red} closed red</span></div>"
+                + "".join(setup_badge(t, extra_suffix=f"{m:.1f}x{' 🔻' if red else ''}") for t, m, _, red in _sgr_ext),
+                unsafe_allow_html=True,
+            )
+        st.caption(
+            "Watch list, not a short signal by itself: in a 2022–2026 check, groups this extended still rose about 2% on "
+            "average over the next 10 sessions. 🔻 = below today's open and the prior close, the same Reversal rule as above. "
+            "Funds and stocks below the basic price / volume filter are not counted."
+        )
+    else:
+        st.info("None")
+except Exception as _sgr_e:
+    st.warning(f"Short Candidate (Extended Groups) unavailable right now: {_sgr_e}")
+
 
 # ==============================================================================
 # 4 NEW STRATEGIES (KY Indicator v1, 9 Dec 2026)  (bottom of page)
@@ -19023,12 +19121,7 @@ with below50_col1:
 # Stocks only (the ETFs in KNOWN_STOCKS are left out). Display-only and soft-fail.
 # ==============================================================================
 _MKT_BOX_N, _MKT_BOX_W, _MKT_BOX_ER = 40, 0.10, 0.25
-# Stocks only: the ETFs in KNOWN_STOCKS (moved up from the SetupAlpha MR section, which uses it too).
-_SAMR_ETFS = frozenset((
-    "ARKF ARKG ARKK ARKQ ARKW ARKX BETZ BITO BOTZ BUG CIBR CLOU COPX DRAM EEM ETHA EUV EWJ EWY FOTO GDX GLD GRID GXC HACK "
-    "HBMX HYDR IAI IAT IBB IBIT ICLN IGV IHF IHI IPAY IPO ITA ITB IWM IYT IYZ JETS KBE KBWB KRE KWEB LIT LYTE MAGS MJ NASA "
-    "NCLD NLR PALL PBW PEJ PICK PLTM QQQ QTUM REMX RSP SHLD SIL SLV SLX SMH SOLT SOXX SPHB SPMO SPY TAN TLT TQQQ UFO URA "
-    "USO VTV VUG WGMI XAR XBI XHB XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY XMAG XME XOP XRT XTL XTN XXRP").split())
+# _SAMR_ETFS is defined further up (Short Candidate - Extended Groups).
 
 
 def _mkt_chop_state(spy_df):
@@ -30249,9 +30342,8 @@ except Exception as _ivx_e:
 # Equal weight: each member's open / high / low / close as a ratio of its previous close, averaged over the
 # members with a bar that day, then chained into an index that starts at 100.
 # ==============================================================================
-# Funds are left out of the average (the group's own stocks only): _SAMR_ETFS + the INDUSTRIES funds it does not list.
-GROUP_CHART_SKIP = _SAMR_ETFS | frozenset((
-    "ARGT BLOK BOAT CNBS EDEN EFNL EIRL ENOR EPOL EWD EWG EWI EWK EWL EWN EWO EWP EWQ EWU IEUR IEV KIE MOO MSOS PPLT WQTM").split())
+# Funds are left out of the average (the group's own stocks only): GROUP_CHART_SKIP, defined further up
+# (Short Candidate - Extended Groups).
 GROUP_CHART_MIN_STOCKS = 2                  # fewer stocks than this (EUROPE, PRECIOUS METAL, ...): the funds stay in
 GROUP_CHART_DAYS = 252
 
