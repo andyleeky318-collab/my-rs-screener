@@ -30652,6 +30652,18 @@ def _xtk_badge(ticker, text=None):
             f"padding:1px 6px;white-space:nowrap;'>{text}</span>")
 
 
+def _xtk_photo_row(names):
+    """The top tickers as .ticker-badge elements, not shown on the page: the charts here have none, and screenshot_and_send.py builds its photo
+    "All strategies on one page" from them. The bold text becomes the row's title there."""
+    html = ""
+    for t in names:
+        look = _xtk_look(t)
+        style = "background:{};color:{};border:{w}px solid {e};".format(*look[0], e=look[1][0], w=look[1][1]) if look else ""
+        html += f'<div class="ticker-badge" style="{style}">{t}</div>'
+    st.markdown(f'<div style="display:none;"><b>🐦 Tickers named on X, top {len(names)} (gold = not in KNOWN_STOCKS)</b>{html}</div>',
+                unsafe_allow_html=True)
+
+
 def _xtk_badge_axis(fig, names):
     """The same badges on the ticker axis of a chart. The label below a badge stays, invisible, so that the margin still fits."""
     looks = {t: _xtk_look(t) for t in names}
@@ -30768,6 +30780,7 @@ def _xtk_render():
         st.caption(f"Gold background = not in KNOWN_STOCKS · red border = its industry group is in the top {TML_TOP_GROUPS} of either industry RS table"
                    + (f" (⚠️ no ranks on this run from: {', '.join(no_rank)})" if no_rank else ""))
         st.plotly_chart(fig, width="stretch", key="xtk_top")
+        _xtk_photo_row(list(top["ticker"].head(25)))           # most named first
     elif len(read_any) >= 0.8 * n_acc:
         st.info(f"No ticker was named by {XTK_MIN_PEOPLE} or more people in the last 7 days.")
     else:
