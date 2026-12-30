@@ -30368,6 +30368,7 @@ XTK_DEADLINE_S = 600            # a run stops here; what is missing is read by t
 XTK_FOLDER = "x_ticker_history"
 XTK_HEAT_PCT = 15               # total mentions +/- this % against the week before = heating / cooling
 XTK_BLUE, XTK_INK, XTK_INK2, XTK_GRID = "#338ced", "#efefef", "#9c9c9c", "#303030"
+XTK_HEAT = "#ff9f1c"            # the word "Heating" after a bar
 XTK_RAMP = [[0, "#1757ac"], [0.5, "#338ced"], [1, "#cce3fd"]]     # one hue; on the dark page, brighter = more
 _XTK_ET = ZoneInfo("America/New_York")
 _XTK_CASH = re.compile(r"(?<![\w$])\$([A-Za-z]{1,5}(?:[.\-][ABab])?)(?!\w)")
@@ -30810,7 +30811,8 @@ def _xtk_render():
         show = top.head(25).iloc[::-1]
         fig = go.Figure(go.Bar(
             x=show["people"], y=show["ticker"], orientation="h", marker=dict(color=XTK_BLUE, cornerradius=4),
-            text=[f"{p}  {s}" for p, s in zip(show["people"], show["status"])],
+            text=[f"{p}  " + (f'<b><span style="color:{XTK_HEAT}">{s}</span></b>' if "Heating" in s else s)
+                  for p, s in zip(show["people"], show["status"])],
             textposition="outside", textfont=dict(color=XTK_INK), cliponaxis=False, customdata=show["posts"],
             hovertemplate="<b>%{y}</b><br>%{x} people, %{customdata} posts<extra></extra>"))
         fig = _xtk_fig(fig, 90 + 22 * len(show), f"Most named tickers, last 7 days: number of people (top {len(show)} of {len(top)})")
