@@ -20027,7 +20027,6 @@ LEVERAGED_ETF_MAP = {
     "UGL":  ("GLD", "bull"),  "DGP": ("GLD", "bull"),
     "SHNY": ("GLD", "bull"),
     "URAA": ("URA", "bull"),
-    "LITX": ("LIT", "bull"),
     "TMF":  ("TLT", "bull"),  "TMV":  ("TLT", "bear"),  "UBT": ("TLT", "bull"),
     "TYD":  ("TLT", "bull"),
     "YINN": ("KWEB", "bull"), "YANG": ("KWEB", "bear"),
@@ -20103,10 +20102,12 @@ LEVERAGED_ETF_MAP = {
     "WDCX": ("WDC", "bull"),
     "IONX": ("IONQ", "bull"), "IONL": ("IONQ", "bull"),
     "ASTX": ("ASTS", "bull"),
-    "CRDU": ("CRWV", "bull"), "CWVX": ("CRWV", "bull"),
+    "CWVX": ("CRWV", "bull"),
+    "CRDU": ("CRDO", "bull"),
+    "LITX": ("LITE", "bull"),
     "CRCG": ("CRCL", "bull"), "CRCA": ("CRCL", "bull"), "CCUP": ("CRCL", "bull"),
     "NBIL": ("NBIS", "bull"), "NEBX": ("NBIS", "bull"), "NBIG": ("NBIS", "bull"),
-    "HIMZ": ("HIMS", "bear"),
+    "HIMZ": ("HIMS", "bull"),
     "SNXX": ("SNDK", "bull"), "SNDU": ("SNDK", "bull"), "SNDG": ("SNDK", "bull"),
     "BMNU": ("BMNR", "bull"), "BMNG": ("BMNR", "bull"),
     "SPCH": ("SPCX", "bull"), "LOFF": ("SPCX", "bull"), "SPCU": ("SPCX", "bull"), "SPAL": ("SPCX", "bull"),
@@ -25463,7 +25464,7 @@ LEV_HEAT_MIN_RESOLVED = 0.70  # a download needs 70% of all tickers to be used
 # Long-volatility ETFs sit on the table's "bull" side (bull VIXY), but buying
 # them is a fear trade, so the gauge counts them as bear.
 LEV_HEAT_FEAR_TICKERS = {"UVIX"}
-# HIMZ is a 2x LONG HIMS ETF although the table lists it under "bear".
+# HIMZ is a 2x LONG HIMS ETF; the table now lists it under "bull" too.
 LEV_HEAT_GREED_TICKERS = {"HIMZ"}
 # date, 4 totals, then bull + bear for each volume tier
 _LEV_VOL_LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}),((?:\d+,){%d}\d+)$" % (3 + 2 * len(VOL_TIERS)))
