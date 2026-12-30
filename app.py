@@ -24774,12 +24774,23 @@ except Exception as _sbb_e:
 # try/except so it can never break the sections above.
 # ==========================================================================
 st.markdown("---")
-st.markdown(
-    "#### 🧮 Industry RS — Rank-Then-Blend Comp RS "
-    "<span style='font-size:12px;font-weight:normal;color:#888;'>"
-    "(rank 3M / 6M / 9M / 12M returns across the universe, blend the ranks 40/20/20/20, re-rank)</span>",
-    unsafe_allow_html=True,
-)
+NRS_OVERLAP_TOP = 30        # title bracket: how many of this table's top 30 groups are also in the main Industry RS table's top 30
+
+
+def _nrs_title(slot, overlap=None):
+    """The section title; with overlap known: "... Comp RS (n/30)" and what the bracket means."""
+    slot.markdown(
+        "#### 🧮 Industry RS — Rank-Then-Blend Comp RS " + (f"({overlap}/{NRS_OVERLAP_TOP}) " if overlap is not None else "") +
+        "<span style='font-size:12px;font-weight:normal;color:#888;'>"
+        "(rank 3M / 6M / 9M / 12M returns across the universe, blend the ranks 40/20/20/20, re-rank)"
+        + (f" · {overlap} of its top {NRS_OVERLAP_TOP} groups are also in the top {NRS_OVERLAP_TOP} of the first Industry RS table"
+           if overlap is not None else "") + "</span>",
+        unsafe_allow_html=True,
+    )
+
+
+_nrs_title_slot = st.empty()
+_nrs_title(_nrs_title_slot)
 try:
     if not all_data:
         st.info("Industry data not available.")
@@ -24840,6 +24851,7 @@ try:
 
             _nrs_df = pd.DataFrame(_nrs_rows).sort_values("Group RS", ascending=False, na_position="last")
             _nrs_df["Current Rank"] = range(1, len(_nrs_df) + 1)
+            _nrs_title(_nrs_title_slot, len(set(_nrs_df.head(NRS_OVERLAP_TOP)["Industry"]) & set(df_main.head(NRS_OVERLAP_TOP)["Industry"])))
             _nrs_prev_rank = dict(zip(
                 _nrs_df.sort_values("Group RS Prev", ascending=False, na_position="last")["Industry"],
                 range(1, len(_nrs_df) + 1)))
