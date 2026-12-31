@@ -702,7 +702,8 @@ INDUSTRIES = {
 }
 
 KNOWN_STOCKS = [
-    'SAIL', 'CVLT', 'YOU', 'CHYM', 'PCOR', 'GTLB', 'NAVN', 'HNGE', 'PCTY', 'RAL', 'DUOL', 'ATI', 'THC', 'GKOS', 'BTSG', 'BAH', 'MOH', 'LTH', 'BRKR', 'VSAT', 'AGLT', 'CHTR', 'ECHO', 'FOX', 'FOXA', 'LYV', 'NWS', 'NWSA', 'OMC', 'SKYD', 'T', 'TKO', 'TMUS', 'TTWO', 'APTV', 'DECK', 'GPC', 'GRMN', 'HAS', 'LVS',
+    'SAIL', 'CVLT', 'YOU', 'CHYM', 'PCOR', 'GTLB', 'NAVN', 'HNGE', 'PCTY', 'RAL', 'DUOL', 'ATI', 'THC', 'GKOS', 'BTSG', 'BAH', 'MOH', 'LTH', 'BRKR', 'VSAT', 
+    'AGLT', 'CHTR', 'ECHO', 'FOX', 'FOXA', 'LYV', 'NWS', 'NWSA', 'OMC', 'SKYD', 'T', 'TKO', 'TMUS', 'TTWO', 'APTV', 'DECK', 'GPC', 'GRMN', 'HAS', 'LVS',
     'MGM', 'NVR', 'PHM', 'ROST', 'TJX', 'TPR', 'TSCO', 'WSM', 'WYNN', 'ADM', 'BG', 'CASY', 'CHD', 'GIS', 'HRL', 'KDP', 'KMB', 'KR', 'MDLZ',
     'MKC', 'MO', 'SJM', 'STZ', 'SYY', 'TSN', 'VYLR', 'APA', 'BKR', 'COP', 'DVN', 'EOG', 'EQT', 'EXE', 'HAL', 'MPC', 'OKE', 'PSX', 'SLB', 'TPL',
     'TRGP', 'ACGL', 'AFL', 'AIZ', 'AJG', 'ALL', 'AMP', 'AON', 'ARES', 'BEN', 'BNY', 'BRO', 'CB', 'CFG', 'CINF', 'COF', 'CPAY', 'EG', 'ERIE', 'FIS',
