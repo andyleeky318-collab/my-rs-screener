@@ -10634,8 +10634,9 @@ if gapper_list or gapper_yest:
             "box-shadow:0 0 8px 2px #FF4B4B; border:1px solid #FF4B4B;"
             if is_top20_industry else ""
         )
-        quality_style = "background:#378ADD;" if sym in gapper_quality_pass else ""  # NEW
-        html_g += setup_badge(sym, is_new=(sym not in gapper_yest), extra_style=glow_style + quality_style)
+        quality_style = "background:#B5E48C;" if sym in gapper_quality_pass else ""  # light green = buyable now (blue until 31 Dec 2026)
+        html_g += setup_badge(sym, is_new=(sym not in gapper_yest), extra_style=glow_style + quality_style,
+                              extra_text_color="#111111" if quality_style else None)
 
     st.markdown(html_g, unsafe_allow_html=True)
 
@@ -11355,9 +11356,9 @@ if early_bull_no_filter_list:
             "box-shadow:0 0 8px 2px #FF4B4B; border:1px solid #FF4B4B;"
             if is_top20_industry else ""
         )
-        badge_style = "background:#378ADD;" if sym in early_bull_set else ""
+        badge_style = "background:#B5E48C;" if sym in early_bull_set else ""   # light green = buyable now (blue until 31 Dec 2026)
 
-        html_eb_nf += setup_badge(sym, extra_style=glow_style + badge_style)
+        html_eb_nf += setup_badge(sym, extra_style=glow_style + badge_style, extra_text_color="#111111" if badge_style else None)
 
     st.markdown(html_eb_nf, unsafe_allow_html=True)
 
