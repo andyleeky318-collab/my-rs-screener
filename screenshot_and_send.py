@@ -200,11 +200,11 @@ SECTION_KEYWORDS = [
     "Leveraged ETF Heat Gauge",
     "Bull vs Bear by Avg $ Volume tier",
     "Gap Tracker",
-    "SetupFactor - Calm in Turbulence",
-    "SetupFactor - Theme Analysis Terminal",
+    "SetupFactory - Calm in Turbulence",
+    "SetupFactory - Theme Analysis Terminal",
     "Theme to analyse",
-    "SetupFactor - Breadth Tiers & Risk-On Ratios",
-    "SetupFactor - Regime Score, Dispersion & Titanic Warning",
+    "SetupFactory - Breadth Tiers & Risk-On Ratios",
+    "SetupFactory - Regime Score, Dispersion & Titanic Warning",
     "SPY RSI(2)",
     "AI Market Verdict",
     #"Holding: not above the 5 SMA yet",
@@ -213,8 +213,10 @@ SECTION_KEYWORDS = [
     "as one chart",                         # group candle chart (GROUP_CHART_NAME in app.py)
     "Tickers named on X",
     "Ticker mentions per day", #TBR
+    "TML Alert (TV 1230)",
     "Test Time",
     "Asia Themes vs Top US Industry Groups",
+    "New Highs / New Lows by Theme",
 ]
 
 # The very last section to appear on the page. Its presence anywhere in the
@@ -597,16 +599,17 @@ def capture_and_send_section(page, sidebar_right, keyword):
 
 # ── One-page summary: every strategy's ticker badges ─────────────────────────
 # Extra photo on top of the per-section ones. It copies the badges already
-# rendered in the app (same colours / glow / strikethrough), from the PPP
+# rendered in the app (same colours / glow / strikethrough), from the RS Leader
 # section down to the last one, onto a separate blank page: one row per
 # strategy, in page order. New sections that use the app's .ticker-badge
 # style are picked up automatically. Badges inside tables (industry RS,
 # accumulation, leveraged ETF) are left out.
 BADGE_PAGE_CAPTION = "All strategies on one page"
-BADGE_PAGE_START   = "PPP = Opportunity"
+BADGE_PAGE_START   = "RS Leader = Long Term"      # RS Leader and True Market Leader above PPP since 31 Dec 2026
 # Sections left off the page. "Pie Chart" = the sector-ETF and MAG7 badges
 # under the ETF pie chart, right above Breakout Count.
 BADGE_PAGE_SKIP = [
+    "Dropped from 2+ Leader Lists",
     "Long Upper Wick Cluster",
     "Pie Chart",
     "Reddit",
@@ -615,7 +618,7 @@ BADGE_PAGE_SKIP = [
     "Calm in Turbulence",
 ]
 # Titles with a count but never any ticker badges (chart / calendar / table only):
-# not listed as "No tickers today" when their count is 0.
+# not listed as an empty row when their count is 0.
 BADGE_PAGE_NO_TICKERS = [
     "Long Bottom Wick Cluster",
     "Pullback Setup Quality",
@@ -666,6 +669,7 @@ COLLECT_BADGES_JS = r"""
     }
     const text = clean(el);
     if (!text) continue;
+    if (text.includes('Blue Dot = Short term')) continue;   // a count only: the badges below it are the RS Leaders
     if (!started) {
       if (!text.includes(startText)) continue;
       started = true;
@@ -702,7 +706,7 @@ def collect_strategy_badges(page):
     return None
 
 
-EMPTY_ROW = '<span class="e">No tickers today</span>'
+EMPTY_ROW = ""          # a strategy without tickers today: title only, the row stays blank
 
 
 def build_badge_page_html(data):
@@ -721,7 +725,6 @@ h1 {{ font-size:20px; margin:0 0 8px; }}
 .t {{ font-size:14px; font-weight:600; line-height:1.25; padding-right:12px; overflow-wrap:anywhere; }}
 .b {{ display:flex; flex-wrap:wrap; gap:5px 6px; align-content:flex-start; }}
 .b > div {{ margin:0 !important; font-size:13px !important; }}
-.e {{ font-size:13px; color:#9aa0a6; }}
 </style></head><body>
 <h1>{BADGE_PAGE_CAPTION} — {date.today().strftime('%d %b %Y')}</h1>
 <div class="g">{rows}</div>

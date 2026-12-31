@@ -11994,7 +11994,7 @@ value_trap_count_color = _title_count_color(len(vt_list), value_trap_hist, "Valu
 render_section_header_with_copy(
     lambda: st.markdown(
         f"<h4>⚠️ Value Trap = MAG7 & MOAT <span style='color:{value_trap_count_color}; font-weight:bold;'>({len(vt_list)})</span> "
-        f"<span style='color:#888; font-size:12px; font-weight:normal;'>[Green = Stopped Bleeding , Red = Strong Moat]</span></h4>",
+        f"<span style='color:#888; font-size:12px; font-weight:normal;'>[Green border = Stopped Bleeding , Purple = Strong Moat , Red glow = Top 20 industry]</span></h4>",
         unsafe_allow_html=True
     ),
     vt_list
@@ -12004,6 +12004,8 @@ if vt_list or vt_yest:
     html_vt = ""
     vt_yest_set = set(vt_yest)
     current_vt_tickers = {item[0] if isinstance(item, tuple) else item for item in vt_list}
+
+    vt_ticker_industry = build_leader_industry_map(sorted(current_vt_tickers), INDUSTRIES)[1]
 
     # NEW: check wide-moat status for today's Value Trap tickers only
     vt_syms_for_moat = tuple(sorted(current_vt_tickers))
@@ -12060,13 +12062,15 @@ if vt_list or vt_yest:
                     return (abs(c - h) < 0.05 and c > o) or (c > o and ((c - o) / (h - o if h != o else 0.001)) > 0.9)
                 is_two_botak = _is_botak(_o, _h, _c) and _is_botak(_po, _ph, _pc)
 
-        moat_glow = (
-            "box-shadow:0 0 8px 2px #FF0000; border:1px solid #FF0000;"
-            if sym in wide_moat_tickers else ""
-        )
+        # 31 Dec 2026: red glow = top-20 industry, as everywhere on the page; strong moat = purple background (was red)
+        is_moat = sym in wide_moat_tickers
+        is_top20_vt = any(industry_rank_map.get(ind, 999) <= 20 for ind in vt_ticker_industry.get(sym, []))
         stopped_bleeding = is_wick_or_doji or is_doji or is_stabilized_3d or is_bullish_engulf or is_two_botak
-        wick_glow = "box-shadow:0 0 8px 2px #00FF00; border:1px solid #00FF00;" if stopped_bleeding else ""
-        html_vt += setup_badge(sym, is_new=(sym not in vt_yest_set), extra_suffix=suffix, extra_style=moat_glow or wick_glow)
+        vt_style = ("background:#7B2FBE;" if is_moat else "") + (
+            f"box-shadow:0 0 8px 2px {'#FF4B4B' if is_top20_vt else '#00FF00'}; border:{'2' if is_top20_vt and stopped_bleeding else '1'}px solid "
+            f"{'#00FF00' if stopped_bleeding else '#FF4B4B'};" if stopped_bleeding or is_top20_vt else "")
+        html_vt += setup_badge(sym, is_new=(sym not in vt_yest_set), extra_suffix=suffix, extra_style=vt_style,
+                               extra_text_color="#FFFFFF" if is_moat else None, extra_suffix_color="#DDDDDD" if is_moat else "#888888")
     
     # Process and append removed stocks
     removed_vt = [sym for sym in vt_yest if sym not in current_vt_tickers]
@@ -20617,7 +20621,7 @@ else:
     # )
 
 
-# Two small helpers shared with the SetupFactor (_tsf) sections further down; defined here because the Correction Tracker needs them first.
+# Two small helpers shared with the SetupFactory (_tsf) sections further down; defined here because the Correction Tracker needs them first.
 def _tsf_naive(obj):
     idx = pd.DatetimeIndex(obj.index)
     if idx.tz is not None:
@@ -21110,6 +21114,63 @@ except Exception as _re_e:
     st.warning(f"Risk Mode checklist unavailable right now: {_re_e}")
 
 
+# ==============================================================================
+# KQ CONDITION MIX — YTD (added 11 Dec 2026, moved here from above the KQ odds 31 Dec 2026)
+# Share of this year's trading days in KQ cond1 / cond2 / cond3, using the same
+# rule as _bh_kq_condition (QQQ 10MA / 20MA, rounded to 2 decimals, slope =
+# today vs yesterday) applied to every day. Every day falls in exactly one
+# cond, so the three add up to 100%. Display-only and soft-fail.
+# ==============================================================================
+def _kq_condition_series(qqq_close):
+    s = pd.Series(qqq_close, dtype=float).dropna()
+    ma10 = s.rolling(10).mean().round(2)
+    ma20 = s.rolling(20).mean().round(2)
+    m10p, m20p = ma10.shift(1), ma20.shift(1)
+    valid = ma20.notna() & m20p.notna()   # mirrors the >= 21 closes requirement
+    c3 = (ma10 <= ma20) | ((ma10 < m10p) & (ma20 < m20p))
+    c1 = ~c3 & (ma10 > m10p) & (ma20 > m20p)
+    out = pd.Series("cond2", index=s.index)
+    out[c1] = "cond1"
+    out[c3] = "cond3"
+    return out[valid]
+
+
+st.markdown("---")
+try:
+    _kqy_close = _risk_env_close("QQQ")
+    if _kqy_close is None:
+        raise ValueError("QQQ data unavailable")
+    _kqy_all = _kq_condition_series(_kqy_close)
+    _kqy_year = datetime.datetime.now(ZoneInfo("America/New_York")).year
+    _kqy = _kqy_all[pd.DatetimeIndex(_kqy_all.index).year == _kqy_year]
+    if _kqy.empty:
+        raise ValueError(f"no {_kqy_year} trading days in the QQQ data")
+    _kqy_n = len(_kqy)
+    _kqy_counts = _kqy.value_counts()
+    st.markdown(f"#### 📊 KQ Condition Mix — YTD {_kqy_year} "
+                f"<span style='color:#888;font-size:12px;'>({_kqy_n} trading days, "
+                f"{_kqy.index[0]:%d %b} – {_kqy.index[-1]:%d %b})</span>",
+                unsafe_allow_html=True)
+    _kqy_cols = st.columns(3)
+    for _col, (_c, _lbl, _clr) in zip(_kqy_cols, (
+        ("cond1", "10MA > 20MA, both rising", "#00e676"),
+        ("cond2", "10MA > 20MA, one flat / down", "#FFD54F"),
+        ("cond3", "10MA ≤ 20MA, or both down", "#FF6B6B"),
+    )):
+        _k = int(_kqy_counts.get(_c, 0))
+        _col.markdown(
+            f"<div style='border:1px solid {_clr if _k == _kqy_counts.max() else '#333'};border-radius:8px;padding:10px;text-align:center;'>"
+            f"<div style='color:{_clr};font-size:28px;font-weight:bold;'>{_k / _kqy_n * 100:.1f}%</div>"
+            f"<div style='font-size:14px;'>{_c} · {_k} days</div>"
+            f"<div style='color:#888;font-size:12px;'>{_lbl}</div></div>",
+            unsafe_allow_html=True,
+        )
+    st.caption(f"Today: {_kqy.iloc[-1]}. Same QQQ 10MA / 20MA rule as KQ Breakout Healthy, applied to each trading day this year; "
+               "every day is exactly one cond, so the three add up to 100%.")
+except Exception as _kqy_e:
+    st.warning(f"KQ Condition Mix unavailable right now: {_kqy_e}")
+
+
 # ==========================================================================
 # INDUSTRY RS TABLE — RANK-THEN-BLEND COMP RS (after Market Internal)
 # Same columns as the main industry table; only the RS numbers differ (see
@@ -21124,13 +21185,12 @@ NRS_OVERLAP_TOP = 30        # title bracket: how many of this table's top 30 gro
 
 
 def _nrs_title(slot, overlap=None):
-    """The section title; with overlap known: "... Comp RS (n/30)" and what the bracket means."""
+    """The section title; with overlap known: "... Comp RS (n/30)", explained when the mouse is over the bracket."""
+    tip = f"{overlap} of its top {NRS_OVERLAP_TOP} groups are also in the top {NRS_OVERLAP_TOP} of the first Industry RS table"
     slot.markdown(
-        "#### 🧮 Industry RS — Rank-Then-Blend Comp RS " + (f"({overlap}/{NRS_OVERLAP_TOP}) " if overlap is not None else "") +
-        "<span style='font-size:12px;font-weight:normal;color:#888;'>"
-        "(rank 3M / 6M / 9M / 12M returns across the universe, blend the ranks 40/20/20/20, re-rank)"
-        + (f" · {overlap} of its top {NRS_OVERLAP_TOP} groups are also in the top {NRS_OVERLAP_TOP} of the first Industry RS table"
-           if overlap is not None else "") + "</span>",
+        "#### 🧮 Industry RS — Rank-Then-Blend Comp RS "
+        + (f"<span title='{tip}'>({overlap}/{NRS_OVERLAP_TOP})</span> " if overlap is not None else "")
+        + "<span style='font-size:12px;font-weight:normal;color:#888;'>(3 / 6 / 9 / 12M return ranks, blended 40/20/20/20)</span>",
         unsafe_allow_html=True,
     )
 
@@ -27212,7 +27272,7 @@ try:
 
     render_section_header_with_copy(
         lambda: st.markdown(
-            f"<h4>🧘 SetupFactor - Calm in Turbulence <span style='font-weight:bold;'>({len(_cit_matches)})</span> "
+            f"<h4>🧘 SetupFactory - Calm in Turbulence <span style='font-weight:bold;'>({len(_cit_matches)})</span> "
             f"<span style='color:#888; font-size:12px; font-weight:normal;'>"
             #f"[KNOWN_STOCKS · price ${LIQ_MIN_PRICE}–${LIQ_MAX_PRICE}, 50-day avg $ vol ≥${LIQ_MIN_DOLLAR_VOL_M}M · "
             f"change today ≥0% · today's ATR ≤{CALM_ATR_MULT}× ATR({CALM_ATR_LEN}) · "
@@ -27355,65 +27415,8 @@ except Exception as _sdh_e:
 
 
 # ==============================================================================
-# KQ CONDITION MIX — YTD (added 11 Dec 2026)
-# Share of this year's trading days in KQ cond1 / cond2 / cond3, using the same
-# rule as _bh_kq_condition (QQQ 10MA / 20MA, rounded to 2 decimals, slope =
-# today vs yesterday) applied to every day. Every day falls in exactly one
-# cond, so the three add up to 100%. Display-only and soft-fail.
-# ==============================================================================
-def _kq_condition_series(qqq_close):
-    s = pd.Series(qqq_close, dtype=float).dropna()
-    ma10 = s.rolling(10).mean().round(2)
-    ma20 = s.rolling(20).mean().round(2)
-    m10p, m20p = ma10.shift(1), ma20.shift(1)
-    valid = ma20.notna() & m20p.notna()   # mirrors the >= 21 closes requirement
-    c3 = (ma10 <= ma20) | ((ma10 < m10p) & (ma20 < m20p))
-    c1 = ~c3 & (ma10 > m10p) & (ma20 > m20p)
-    out = pd.Series("cond2", index=s.index)
-    out[c1] = "cond1"
-    out[c3] = "cond3"
-    return out[valid]
-
-
-st.markdown("---")
-try:
-    _kqy_close = _risk_env_close("QQQ")
-    if _kqy_close is None:
-        raise ValueError("QQQ data unavailable")
-    _kqy_all = _kq_condition_series(_kqy_close)
-    _kqy_year = datetime.datetime.now(ZoneInfo("America/New_York")).year
-    _kqy = _kqy_all[pd.DatetimeIndex(_kqy_all.index).year == _kqy_year]
-    if _kqy.empty:
-        raise ValueError(f"no {_kqy_year} trading days in the QQQ data")
-    _kqy_n = len(_kqy)
-    _kqy_counts = _kqy.value_counts()
-    st.markdown(f"#### 📊 KQ Condition Mix — YTD {_kqy_year} "
-                f"<span style='color:#888;font-size:12px;'>({_kqy_n} trading days, "
-                f"{_kqy.index[0]:%d %b} – {_kqy.index[-1]:%d %b})</span>",
-                unsafe_allow_html=True)
-    _kqy_cols = st.columns(3)
-    for _col, (_c, _lbl, _clr) in zip(_kqy_cols, (
-        ("cond1", "10MA > 20MA, both rising", "#00e676"),
-        ("cond2", "10MA > 20MA, one flat / down", "#FFD54F"),
-        ("cond3", "10MA ≤ 20MA, or both down", "#FF6B6B"),
-    )):
-        _k = int(_kqy_counts.get(_c, 0))
-        _col.markdown(
-            f"<div style='border:1px solid {_clr if _k == _kqy_counts.max() else '#333'};border-radius:8px;padding:10px;text-align:center;'>"
-            f"<div style='color:{_clr};font-size:28px;font-weight:bold;'>{_k / _kqy_n * 100:.1f}%</div>"
-            f"<div style='font-size:14px;'>{_c} · {_k} days</div>"
-            f"<div style='color:#888;font-size:12px;'>{_lbl}</div></div>",
-            unsafe_allow_html=True,
-        )
-    st.caption(f"Today: {_kqy.iloc[-1]}. Same QQQ 10MA / 20MA rule as KQ Breakout Healthy, applied to each trading day this year; "
-               "every day is exactly one cond, so the three add up to 100%.")
-except Exception as _kqy_e:
-    st.warning(f"KQ Condition Mix unavailable right now: {_kqy_e}")
-
-
-# ==============================================================================
 # KQ CONDITION ODDS (added 20 Dec 2026, moved here 29 Dec 2026)
-# QQQ's KQ condition today (same series as the KQ Condition Mix above) and how long it has lasted;
+# QQQ's KQ condition today (same series as the KQ Condition Mix below Risk Mode) and how long it has lasted;
 #   the chance it lasts 10 / 20 / 40 days comes from every cond1 / cond3 run of the Nasdaq-100 1985-2026
 #   (docs/STUDY_20261220_BEAR_CHOP.md in backtest_fronttest). Display-only and soft-fail.
 # ==============================================================================
@@ -27809,7 +27812,7 @@ try:
     if not _tsf_themes:
         raise ValueError("no theme data available")
 
-    st.markdown("#### 🧭 SetupFactor - Theme Analysis Terminal "
+    st.markdown("#### 🧭 SetupFactory - Theme Analysis Terminal "
                 "<span style='color:#888;font-size:12px;'>(equal-weight themes vs S&P 500 · "
                 f"{len(_tsf_themes)} themes · data to {_tsf_bench_close.index[-1]:%d %b %Y})</span>",
                 unsafe_allow_html=True)
@@ -28270,7 +28273,7 @@ try:
         + (f" Skipped: {', '.join(_tsf_errs[:8])}{'…' if len(_tsf_errs) > 8 else ''}." if _tsf_errs else "")
     )
 except Exception as _tsf_e:
-    st.warning(f"SetupFactor - Theme Analysis Terminal unavailable right now: {_tsf_e}")
+    st.warning(f"SetupFactory - Theme Analysis Terminal unavailable right now: {_tsf_e}")
 
 
 # ==============================================================================
@@ -28309,7 +28312,7 @@ def _tsf_atr_ext(d, ma_len=50, atr_len=14):
 
 
 st.markdown("---")
-st.markdown("#### 🌡️ SetupFactor - Breadth Tiers & Risk-On Ratios "
+st.markdown("#### 🌡️ SetupFactory - Breadth Tiers & Risk-On Ratios "
             "<span style='color:#888;font-size:12px;'>(KNOWN_STOCKS universe · ideas from The Setup Factory)</span>",
             unsafe_allow_html=True)
 
@@ -28596,7 +28599,7 @@ def _tsf_disp_corr(_ticker_dfs, data_key, win=21):
 
 
 st.markdown("---")
-st.markdown("#### 🧮 SetupFactor - Regime Score, Dispersion & Titanic Warning "
+st.markdown("#### 🧮 SetupFactory - Regime Score, Dispersion & Titanic Warning "
             "<span style='color:#888;font-size:12px;'>(ideas from The Setup Factory · reconstruction, not backtested)</span>",
             unsafe_allow_html=True)
 
@@ -29187,7 +29190,6 @@ try:
                      ("<span style='color:#ffd600;'>SPY is choppy (box lit): this is the strategy to use</span>"
                       if _dip_chop["on"] else
                       "<span style='color:#888;'>SPY is not in a box: breakout strategies are fine, this list is optional</span>"))
-    st.markdown("---")
     st.markdown("<div style='font-size:1.5rem;font-weight:600;margin:12px 0 4px;'>Choppy market: RSI(2) dip buys "
                 "<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
                 f"{pd.Timestamp(_dip_last).strftime('%d %b %Y')} · close &gt; $20, $vol ≥ $20M, close &gt; 200 SMA, "
@@ -29228,6 +29230,11 @@ except Exception as _dip_e:
 # lazy_exposure_history, risk_env.txt, finviz_history). The only new read is the
 # cached (1 h) lazy_exposure_history/history.json. Nothing is written anywhere.
 # Result cached in session_state per trading day + key readings; 🔄 forces a rerun.
+# Market type (31 Dec 2026): fixed rules decide, the AI only explains. The trend type (uptrend / pullback / choppy / bigger correction /
+#   downtrend) comes from S&P 500 closes, exactly one per day; four overlays (mean reversion, option volatility, oversold rally, parabolic
+#   short) can be lit at the same time. Every type is also scored with the page's other readings, so a type the page does not back is visible.
+#   Checked on 2007-2026 (S&P 500, next 20 sessions): uptrend 31 % of days, +0.4 %; pullback 14 %, +1.1 %; choppy 23 %, +0.7 %; bigger
+#   correction 12 %, +1.7 % but worst close -3.2 % on average; downtrend 19 %, +0.5 %, worst close -4.6 %; all days +0.75 %, -2.8 %.
 # Display-only and soft-fail; own names (_amv*), touches nothing above.
 # ==============================================================================
 def _amv_g(name):
@@ -29354,6 +29361,243 @@ def _amv_snapshot():
     return today, hist, sig
 
 
+def _amv_n(*names):
+    """Number of different tickers in these lists of the page; None when none of the lists exists."""
+    got, found = set(), False
+    for nm in names:
+        v = _amv_g(nm)
+        if v is not None:
+            found = True
+            got |= {(x[0] if isinstance(x, (tuple, list)) else x.get("Ticker") if isinstance(x, dict) else x) for x in v}
+    return len(got) if found else None
+
+
+_AMV_COUNTS = [   # (what the strategies trade, name, lists of this page)
+    ("breakout", "Breakouts today", ("today_breakout_tickers_v1",)), ("breakout", "Downtrend line breakouts", ("downtrend_today",)),
+    ("breakout", "Earnings gap drift", ("gapper_list",)), ("breakout", "RS new high before price", ("rs_nh_b4_today",)),
+    ("breakout", "Early Bull", ("early_bull_list",)), ("breakout", "Unfilled gap ups", ("gap_up_unfilled_list",)),
+    ("pullback", "21 EMA / 50 MA pullbacks", ("cloud21ema_all", "cloudwick_all", "ma50bounce_all")),
+    ("pullback", "First pullback after new high", ("_fpb_hits",)), ("pullback", "21 EMA + 50 MA confluence", ("_conf_hits",)),
+    ("pullback", "PPP", ("ppp_list",)),
+    ("mean reversion", "SetupAlpha MR setups", ("_samr_set",)), ("mean reversion", "RSI(2) dip buys", ("_dip_buys",)),
+    ("washout", "Bottom hunt", ("bottom_hunt_list",)),
+    ("short", "Parabolic short", ("_spc_rows",)), ("short", "Short playbook", ("_spb_matches",)), ("short", "Extended groups", ("_sgr_groups",)),
+]
+
+_AMV_TYPES = [   # key, name, trend or overlay, what it means for trading
+    ("up", "📈 Uptrend", "trend", "Breakouts, gaps and leaders near their highs"),
+    ("pb", "↘️ Pullback in an uptrend", "trend", "Pullbacks to the 21 EMA / 50 MA in leaders; fewer fresh breakouts"),
+    ("ch", "↔️ Choppy", "trend", "RSI(2) dip buys; breakouts fail more often, trade them smaller"),
+    ("co", "⚠️ Bigger correction", "trend", "Fewer and smaller positions; wait for a follow-through day"),
+    ("dn", "📉 Downtrend", "trend", "Mostly cash; short setups; no breakout buying"),
+    ("mr", "🔁 Mean reversion", "overlay", "Buy oversold dips with a limit order, sell the bounce"),
+    ("iv", "🎲 Volatility / option selling", "overlay", "Option premium is rich: see the Extreme-IV screener below"),
+    ("os", "🌊 Oversold rally", "overlay", "Washout bounce: quick entries, quick profits"),
+    ("ps", "🎢 Parabolic short", "overlay", "Climax runs: watch for the first red reversal day; tighten stops on extended longs"),
+]
+
+
+def _amv_market_types():
+    """-> {"main": key, "on": [overlay keys], "rows": {key: {"rule": text, "met": bool/None, "checks": [(text, True / False / None)]}}, "px": {...}}.
+    Raises without index prices. A check without data (None) is left out of the score."""
+    cc = _amv_g("_corr_c")
+    if isinstance(cc, pd.DataFrame) and "^GSPC" in cc:
+        c = cc["^GSPC"].dropna().astype(float)
+    else:
+        c = ticker_dfs_shared["SPY"]["Close"].dropna().astype(float)
+    if len(c) < 221:
+        raise ValueError("not enough index prices for the market type")
+    s20, s50, s200 = (c.rolling(n).mean() for n in (20, 50, 200))
+    p, m20, m50, m200 = (float(x.iloc[-1]) for x in (c, s20, s50, s200))
+    dd = (p / float(c.iloc[-252:].max()) - 1) * 100
+    up50, up200 = m50 > float(s50.iloc[-11]), m200 > float(s200.iloc[-21])
+    chop = _mkt_chop_state(pd.DataFrame({"High": c, "Low": c, "Close": c}))      # closes only, so the index alone is enough
+    rsi2 = float(_spyrsi_rsi(c).iloc[-1])
+
+    vix = cc["^VIX"].dropna().astype(float) if isinstance(cc, pd.DataFrame) and "^VIX" in cc else pd.Series(dtype=float)
+    v = float(vix.iloc[-1]) if len(vix) >= 200 else None
+    v_rank = float((vix.iloc[-252:] <= v).mean() * 100) if v is not None else None
+    v_peak = float(vix.iloc[-5:].max()) if v is not None else None
+    hv20 = float(np.log(c).diff().iloc[-20:].std() * 252 ** 0.5 * 100)
+    v3 = cc["^VIX3M"].dropna() if isinstance(cc, pd.DataFrame) and "^VIX3M" in cc else pd.Series(dtype=float)
+    term = v / float(v3.iloc[-1]) if v is not None and len(v3) else None
+
+    def val(name):
+        x = _amv_g(name)
+        try:
+            return float(x) if x is not None and np.isfinite(float(x)) else None
+        except Exception:
+            return None
+
+    def ck(label, x, test, fmt="{:.0f}"):
+        return (f"{label} {_amv_f(x, fmt)}", None if x is None else bool(test(x)))
+    try:
+        nh = float(_amv_g("_bg_nhnl").iloc[-1]["NH %"])
+        nh = nh if np.isfinite(nh) else None
+    except Exception:
+        a, b = _amv_n("new_high_tickers"), _amv_n("new_low_tickers")
+        nh = a / (a + b) * 100 if a is not None and b is not None and a + b else None
+    a200, lazy, risk, regime, bh, corr, sessions = (val(x) for x in (
+        "pct_above_ema200", "composite_score", "_re_score", "_s_now", "_bh_agg_score", "_corr_score", "_flips"))
+    osx, sc = _amv_g("_mkt_os") or {}, _amv_g("stage_counts") or {}
+    b50, b20, wash = osx.get("b50"), osx.get("b20"), osx.get("score")
+    try:
+        dist = sum(bool(_amv_g(f"{i}_triggered")) for i in ("spy", "qqq", "smh", "iwm")) if _amv_g("spy_dist_count") is not None else None
+    except Exception:
+        dist = None
+    try:
+        kq = _bh_kq_condition(_risk_env_close("QQQ"))
+    except Exception:
+        kq = None
+    lead = None
+    try:
+        h = _amv_g("leader_hist")["Leader Count"].astype(float).dropna().tail(60)
+        lead = float((h <= h.iloc[-1]).mean() * 100)
+    except Exception:
+        pass
+    n = {label: _amv_n(*lists) for _k, label, lists in _AMV_COUNTS}
+    n_bo = n["Breakouts today"]
+    n_pb = _amv_n("cloud21ema_all", "cloudwick_all", "ma50bounce_all", "_fpb_hits", "_conf_hits")
+    n_ext, n_grp, n_play = n["Parabolic short"], n["Extended groups"], n["Short playbook"]
+    mood = str(_amv_g("_lh_mood") or "")
+    edge = _amv_g("_hp_regime")
+    ftd = (_amv_g("_ftd_results") or {})
+    in_corr = [r.get("state") == "correction" for r in ftd.values() if isinstance(r, dict) and r.get("state")]
+    s2, s4 = sc.get(2), sc.get(4)
+    tilt_bo = None if n_bo is None or n_pb is None or not n_bo + n_pb else n_bo > n_pb
+    q_atr = [x for x in (osx.get("spy_atrm"), osx.get("qqq_atrm")) if x is not None and np.isfinite(x)]
+
+    # ---- the trend type: exactly one, from closes only ----
+    down = p < m200 and (m50 < m200 or not up200)
+    corr_px = not down and (dd <= -8 or (p < m50 and dd <= -5) or p < m200)
+    chop_on = bool(chop and chop["on"])
+    main = "dn" if down else "co" if corr_px else "ch" if chop_on else "pb" if (dd <= -2 or p < m20) else "up"
+    px = f"S&P 500 {dd:+.1f}% from its 1-year high, {(p / m20 - 1) * 100:+.1f}% / {(p / m50 - 1) * 100:+.1f}% / {(p / m200 - 1) * 100:+.1f}% vs 20 / 50 / 200 SMA"
+
+    mr_on = p > m200 and rsi2 < 50 and (rsi2 < 10 or max(n["SetupAlpha MR setups"] or 0, n["RSI(2) dip buys"] or 0) >= 5)
+    iv_on = None if v is None else v >= 20 and v_rank >= 60
+    os_on = None if wash is None else wash >= 3
+    ps_on = None if n_ext is None and n_grp is None else (n_ext or 0) + 3 * (n_grp or 0) >= 3
+    rows = {
+        "up": {"rule": "above the 20 SMA, less than 2% below the high, no box", "met": main == "up", "checks": [
+            ("50 SMA rising", up50), ck("% above 200 EMA", a200, lambda x: x >= 50), ck("new highs share %", nh, lambda x: x >= 60),
+            (f"QQQ {kq or 'n/a'}", None if kq is None else kq == "cond1"), ck("Lazy Exposure", lazy, lambda x: x >= 60),
+            ck("Risk Mode of 8", risk, lambda x: x >= 7), ck("regime score", regime, lambda x: x >= 65), ck("Breakout Health", bh, lambda x: x >= 50),
+            ck("RS Leader count percentile", lead, lambda x: x >= 50), ck("distribution indexes", dist, lambda x: x < 3),
+            (f"breakouts {_amv_f(n_bo)} vs pullbacks {_amv_f(n_pb)}", tilt_bo)]},
+        "pb": {"rule": "2-8% below the high or under the 20 SMA, trend intact", "met": main == "pb", "checks": [
+            ("50 SMA above a rising 200 SMA", m50 > m200 and up200), ck("% above 200 EMA", a200, lambda x: x >= 50),
+            ck("correction signals of 8", corr, lambda x: x < 5), ck("VIX / VIX3M", term, lambda x: x < 1, "{:.2f}"),
+            (f"pullbacks {_amv_f(n_pb)} vs breakouts {_amv_f(n_bo)}", None if tilt_bo is None else not tilt_bo),
+            (f"pullback quality {edge or 'n/a'}", None if edge is None else edge == "Edge On"), ck("distribution indexes", dist, lambda x: x < 3),
+            ck("% below 50 SMA", b50, lambda x: 40 <= x < 75), ck("new highs share %", nh, lambda x: x >= 40)]},
+        "ch": {"rule": "40-day box: range 10% or less, no net progress, both ends visited", "met": main == "ch", "checks": [
+            (f"QQQ {kq or 'n/a'}", None if kq is None else kq != "cond1"), ck("regime flips in 40 sessions", sessions, lambda x: x >= 3),
+            ck("Breakout Health", bh, lambda x: x < 50), ck("% above 200 EMA", a200, lambda x: 35 <= x <= 65),
+            ck("new highs share %", nh, lambda x: 30 <= x <= 70), ck("Lazy Exposure", lazy, lambda x: 25 <= x < 60),
+            ("50 SMA flat (under 1% in 10 days)", abs(m50 / float(s50.iloc[-11]) - 1) < 0.01)]},
+        "co": {"rule": "8%+ below the high, or 5%+ and under the 50 SMA, or under the 200 SMA", "met": main == "co", "checks": [
+            ck("correction signals of 8", corr, lambda x: x >= 5), ck("VIX / VIX3M", term, lambda x: x >= 1, "{:.2f}"),
+            ck("distribution indexes", dist, lambda x: x >= 3), ck("% below 50 SMA", b50, lambda x: x >= 60),
+            ck("new highs share %", nh, lambda x: x < 40), ck("Lazy Exposure", lazy, lambda x: x < 40), ck("Risk Mode of 8", risk, lambda x: x < 5),
+            ("IBD state correction (most indexes)", None if not in_corr else sum(in_corr) * 2 >= len(in_corr)),
+            (f"pullback quality {edge or 'n/a'}", None if edge is None else edge != "Edge On")]},
+        "dn": {"rule": "under the 200 SMA, with the 50 SMA below it or the 200 SMA falling", "met": main == "dn", "checks": [
+            ("50 SMA falling", not up50), ck("% above 200 EMA", a200, lambda x: x < 40), ck("new highs share %", nh, lambda x: x < 30),
+            (f"stage 4 {_amv_f(s4)} vs stage 2 {_amv_f(s2)}", None if s2 is None or s4 is None else s4 > s2), ck("Lazy Exposure", lazy, lambda x: x < 25),
+            ck("regime score", regime, lambda x: x < 40), ck("Risk Mode of 8", risk, lambda x: x < 5),
+            ck("VIX", v, lambda x: x >= 22, "{:.1f}"), ("IBD state correction (all indexes)", None if not in_corr else all(in_corr))]},
+        "mr": {"rule": "above the 200 SMA, RSI(2) under 50 and 5+ dip setups (or RSI(2) under 10)", "met": mr_on, "checks": [
+            ck("S&P 500 RSI(2)", rsi2, lambda x: x < 25), ck("SetupAlpha MR setups", n["SetupAlpha MR setups"], lambda x: x >= 5),
+            ck("RSI(2) dip buys", n["RSI(2) dip buys"], lambda x: x >= 5), ck("% below 20 SMA", b20, lambda x: x >= 50),
+            ck("VIX", v, lambda x: x >= 18, "{:.1f}"), ("under the 20 SMA", p < m20)]},
+        "iv": {"rule": "VIX 20+ and in the top 40% of its past year", "met": iv_on, "checks": [
+            ck("VIX", v, lambda x: x >= 25, "{:.1f}"), ck("VIX 1-year percentile", v_rank, lambda x: x >= 70),
+            (f"VIX vs 20-day realised volatility {hv20:.1f}", None if v is None else v > hv20),
+            ("VIX 5%+ below its 5-day peak", None if v is None else v <= v_peak * 0.95), ck("VIX / VIX3M", term, lambda x: x >= 0.95, "{:.2f}")]},
+        "os": {"rule": "3 or 4 of the 4 washout signs", "met": os_on, "checks": [
+            ("washout sign: index 3+ ATR under the 50 SMA", osx.get("a")), ck("% below 50 SMA", b50, lambda x: x >= 80),
+            ck("% below 20 SMA", b20, lambda x: x >= 80), ck("median stock vs 50 SMA %", osx.get("med50"), lambda x: x <= -8, "{:+.1f}"),
+            ck("VIX", v, lambda x: x >= 30, "{:.1f}"), (f"leveraged ETF mood {mood or 'n/a'}", None if not mood or "Building" in mood else "Anxiety" in mood),
+            ck("summation index turning up", None if _amv_g("mcsi_curling_up") is None else float(bool(_amv_g("mcsi_curling_up"))), lambda x: x > 0)]},
+        "ps": {"rule": "3+ parabolic stocks, or an extended group", "met": ps_on, "checks": [
+            ck("parabolic stocks", n_ext, lambda x: x >= 3), ck("extended groups", n_grp, lambda x: x >= 1), ck("short playbook", n_play, lambda x: x >= 3),
+            ck("index ATR multiple", max(q_atr) if q_atr else None, lambda x: x >= 4, "{:.1f}"),
+            (f"leveraged ETF mood {mood or 'n/a'}", None if not mood or "Building" in mood else "Euphoria" in mood)]},
+    }
+    for r in rows.values():
+        known = [x for _t, x in r["checks"] if x is not None]
+        r["yes"], r["of"] = sum(known), len(known)
+        r["score"] = round((50 if r["met"] else 0) + (50 * r["yes"] / r["of"] if r["of"] else 0))
+    return {"main": main, "on": [k for k in ("mr", "iv", "os", "ps") if rows[k]["met"]], "rows": rows, "px": px, "counts": n,
+            "vix": (v, v_rank, hv20, term), "dd": dd, "rsi2": rsi2}
+
+
+def _amv_types_text(mt):
+    """The market type block for the AI prompt."""
+    name = {k: nm.split(" ", 1)[1] for k, nm, _g, _m in _AMV_TYPES}
+    out = [f"MARKET TYPE TODAY: {name[mt['main']]}" + (f"; also lit: {', '.join(name[k] for k in mt['on'])}" if mt["on"] else "; no overlay lit")
+           + f" ({mt['px']})"]
+    for k, _nm, grp, mean in _AMV_TYPES:
+        r = mt["rows"][k]
+        out.append(f"  - {name[k]} ({grp}): score {r['score']}/100, rule [{r['rule']}] {'MET' if r['met'] else 'no data' if r['met'] is None else 'not met'}, "
+                   f"{r['yes']} of {r['of']} other readings agree; for: {', '.join(t for t, x in r['checks'] if x) or 'none'}; "
+                   f"against: {', '.join(t for t, x in r['checks'] if x is False) or 'none'}. Use: {mean}")
+    return out
+
+
+def _amv_types_html(mt):
+    td = "padding:5px 10px;border-bottom:1px solid #333;font-size:13px;vertical-align:top;"
+    h = ("<table style='width:100%;border-collapse:collapse;'><thead><tr style='background:#1e1e1e;color:#ccc;'>"
+         + "".join(f"<th style='{td}text-align:left;'>{x}</th>" for x in ("Market type", "Score", "Rule", "The rest of the page", "What fits")) + "</tr></thead><tbody>")
+    for k, nm, grp, mean in _AMV_TYPES:
+        r = mt["rows"][k]
+        lit = k == mt["main"] or k in mt["on"]
+        chk = " · ".join(f"<span style='color:{'#00e676' if x else '#FF6B6B' if x is False else '#666'};'>{'✓' if x else '✗' if x is False else '–'}</span> "
+                         f"{_amv_esc(t)}" for t, x in r["checks"])
+        h += (f"<tr style='background:{'#10301c' if k == mt['main'] else '#2b2508' if lit else 'transparent'};color:{'#fff' if lit else '#999'};'>"
+              f"<td style='{td}white-space:nowrap;font-weight:{'bold' if lit else 'normal'};'>{nm}{' ◀ now' if k == mt['main'] else ' ◀ also' if lit else ''}</td>"
+              f"<td style='{td}font-weight:bold;'>{r['score']}</td>"
+              f"<td style='{td}'>{'✅' if r['met'] else '–' if r['met'] is None else '❌'} {_amv_esc(r['rule'])}</td>"
+              f"<td style='{td}font-size:12px;'>{r['yes']}/{r['of']}: {chk}</td><td style='{td}'>{_amv_esc(mean)}</td></tr>")
+    return h + "</tbody></table>"
+
+
+def _amv_esc(t):
+    return str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _amv_more(mt):
+    """More readings of this page for the AI: new highs / lows, counts per strategy, correction signals, volatility, groups."""
+    out = []
+
+    def add(fn):
+        try:
+            v = fn()
+            if v:
+                out.append(v)
+        except Exception:
+            pass
+
+    def few(name, k=6):
+        return ", ".join(str(x[0] if isinstance(x, (tuple, list)) else x.get("Ticker") if isinstance(x, dict) else x) for x in list(_amv_g(name) or [])[:k])
+    add(lambda: (lambda d: f"New highs vs new lows: {int(d['NH'].iloc[-1])} new highs, {int(d['NL'].iloc[-1])} new lows, NH share {d['NH %'].iloc[-1]:.0f}%"
+                 + (f" (1W ago {d['NH %'].iloc[-6]:.0f}%, 1M ago {d['NH %'].iloc[-21]:.0f}%)" if len(d) > 21 else ""))(_amv_g("_bg_nhnl")))
+    add(lambda: "Tickers per strategy today: " + "; ".join(f"{grp}: " + ", ".join(f"{lb} {mt['counts'][lb]}" for g, lb, _l in _AMV_COUNTS if g == grp and mt["counts"][lb] is not None)
+                                                      for grp in ("breakout", "pullback", "mean reversion", "washout", "short")))
+    add(lambda: f"Leaders named on the page: True Market Leaders {few('tml_list')}; PPP {few('ppp_list')}; earnings gap drift {few('gapper_list')}")
+    add(lambda: f"Correction Tracker: {_amv_g('_corr_score')} of 8 warning signals lit ({', '.join(r[0] for r in _corr_rows if r[4].iloc[-1] == 1) or 'none'}); S&P 500 {mt['dd']:+.1f}% from its 1-year high")
+    add(lambda: f"Volatility: VIX {mt['vix'][0]:.1f}, 1-year percentile {mt['vix'][1]:.0f}, S&P 500 20-day realised volatility {mt['vix'][2]:.1f}"
+                + (f", VIX / VIX3M {mt['vix'][3]:.2f}" if mt["vix"][3] else ""))
+    add(lambda: f"Index RSI(2) {mt['rsi2']:.0f}; choppy box {'ON' if (_amv_g('_mkt_chop') or {}).get('on') else 'off'}; washout signs {(_amv_g('_mkt_os') or {}).get('score')} of 4")
+    add(lambda: f"Pullback quality: {_amv_g('_hp_regime')}" if _amv_g("_hp_regime") else None)
+    add(lambda: f"Leveraged ETF heat gauge: mood {_amv_g('_lh_mood')}, activity {_amv_g('_lh_heat')}" if _amv_g("_lh_mood") else None)
+    add(lambda: (lambda sc: f"Stage counts: stage 2 {sc.get(2)}, stage 4 {sc.get(4)}")(_amv_g("stage_counts")))
+    add(lambda: "Top 8 industry groups by RS: " + ", ".join(k for k, r in sorted(industry_rank_map.items(), key=lambda x: x[1])[:8]))
+    add(lambda: "Lazy Exposure pillars: " + ", ".join(f"{x[0]} {_amv_f(x[1])} ({x[2]})" for x in _amv_g("pillar_breakdown")) if _amv_g("pillar_breakdown") else None)
+    return out
+
+
 def generate_ai_market_verdict(today_txt, hist_txt):
     prompt = f"""
 You are a disciplined IBD / Minervini-style market analyst advising a swing trader. Below is today's snapshot from the trader's own dashboard, then how key readings changed versus about 1 week (5 sessions) and 1 month (20 sessions) ago. Use ONLY these numbers; never invent data. Ignore any reading marked n/a or missing.
@@ -29364,18 +29608,31 @@ TODAY:
 CHANGE OVER TIME:
 {hist_txt}
 
-Respond with EXACTLY these 6 lines, each starting with the bolded label below followed by a colon, then the content on the SAME line. No extra bullets, headers or commentary. Do not rename or reorder the labels.
+HOW TO READ IT
+- The MARKET TYPE block was decided by fixed rules on this page. It is final: explain it, do not replace it. If the other readings disagree with it, say so.
+- Connect the readings instead of listing them: index trend -> breadth and new highs / lows -> leaders and groups -> which strategies find tickers -> volatility -> risk.
+- A strategy with many tickers in a market type that does not suit it is a trap, not an opportunity; say so when it happens.
+- The number of tickers per strategy shows where the setups are; Breakout Health and pullback quality show whether they work.
 
+Respond with EXACTLY these 13 lines, each starting with the bolded label below followed by a colon, then the content on the SAME line. No extra bullets, headers or commentary. Do not rename or reorder the labels.
+
+**Market Type**: The market type today and any overlay that is lit, exactly as given, then in one sentence why, with the 2-3 numbers that decide it.
+**Runner-up Type**: The type with the next highest score and which reading would have to change for the market to become that.
 **Overall Verdict**: One of AGGRESSIVE / NORMAL / CAUTIOUS / DEFENSIVE, then one sentence citing the 2-3 readings that matter most.
-**Signals Agree**: Which readings line up with the verdict (name them with their numbers).
-**Conflicts**: The most important disagreement between readings (e.g. index trend vs breadth, Risk Mode vs regime score, counts rising vs leaders' daily moves falling) and which side the evidence favors; write "None material" if there is none.
+**Trend and Breadth**: Index trend against breadth: % above the 200 EMA, new highs vs new lows, stage 2 vs stage 4. Is the move broad or narrow?
+**Leadership**: True Market Leaders, RS Leaders and the top industry groups: are leaders growing in number and holding, and which groups carry the market?
+**Strategies That Fit**: Which strategies on the page suit this market type, with their ticker counts, best one first.
+**Strategies To Avoid**: Which strategies to skip or size down now, and the number that says so.
+**Volatility and Options**: VIX level, percentile and term structure: is it a market for selling options, buying protection, or neither?
+**Correction Risk**: What the Correction Tracker, distribution days and the warnings say about a bigger fall.
+**Signals Agree / Conflict**: The most important agreement and the most important conflict, and which side the evidence favors.
 **Week-over-Week**: What improved and what deteriorated versus 1 week ago, and whether the 1-month trend confirms or contradicts it.
-**What Would Change the View**: The 1-2 specific readings and levels to watch next that would upgrade or downgrade the verdict.
-**Tactical Takeaway**: One line on exposure / position sizing consistent with the verdict and the Risk Mode result.
+**What Would Change the View**: The 2 specific readings and levels to watch next that would upgrade or downgrade the verdict.
+**Tactical Takeaway**: One line on exposure / position sizing consistent with the market type, the verdict and the Risk Mode result.
 
 Be direct, quote numbers, no fluff. Each line's content 1-2 sentences max.
 """
-    return ai_generate(prompt, max_tokens=700)
+    return ai_generate(prompt, max_tokens=1600)
 
 
 try:
@@ -29384,6 +29641,24 @@ try:
                 "<span style='color:#888;font-size:12px;'>(reads this page's signals and the GitHub history files; "
                 "where they agree, where they conflict, what changed)</span>", unsafe_allow_html=True)
     _amv_today, _amv_hist, _amv_sig_parts = _amv_snapshot()
+    try:
+        _amv_mt = _amv_market_types()
+        _amv_nm = {k: nm for k, nm, _g, _m in _AMV_TYPES}
+        _amv_r = _amv_mt["rows"][_amv_mt["main"]]
+        st.markdown(f"<div style='font-size:1.25rem;font-weight:700;margin:4px 0;'>Market type now: {_amv_nm[_amv_mt['main']]}"
+                    + (" &nbsp;+&nbsp; " + " &nbsp;+&nbsp; ".join(_amv_nm[k] for k in _amv_mt["on"]) if _amv_mt["on"] else "")
+                    + f"</div><div style='color:#aaa;font-size:13px;margin-bottom:8px;'>{_amv_esc(_amv_mt['px'])}. "
+                    + f"{_amv_r['yes']} of {_amv_r['of']} other readings on this page agree"
+                    + ("." if not _amv_r["of"] or _amv_r["yes"] * 2 >= _amv_r["of"] else ": weak backing, the market may be changing.") + "</div>", unsafe_allow_html=True)
+        st.markdown(_amv_types_html(_amv_mt), unsafe_allow_html=True)
+        st.caption("Fixed rules, no AI. The trend type (first five) comes from S&P 500 closes, always exactly one; the last four can be lit at the same time. "
+                   "Score = 50 points when the rule is met + up to 50 for the share of the page's other readings that agree. 2007-2026, S&P 500 over the next "
+                   "20 sessions: uptrend +0.4%, pullback +1.1%, choppy +0.7%, bigger correction +1.7% with deeper dips on the way, downtrend +0.5% with the "
+                   "deepest dips; all days +0.75%.")
+        _amv_today = _amv_types_text(_amv_mt) + _amv_today + _amv_more(_amv_mt)
+        _amv_sig_parts += [_amv_mt["main"], ",".join(_amv_mt["on"])]
+    except Exception as _amv_te:
+        st.caption(f"Market type unavailable: {_amv_te}")
     if not _amv_today:
         raise ValueError("no signals available on this run")
     _amv_today_txt = "\n".join(_amv_today)
@@ -29408,7 +29683,7 @@ try:
     with st.expander("Data sent to the AI"):
         st.text("TODAY:\n" + _amv_today_txt + "\n\nCHANGE OVER TIME:\n" + _amv_hist_txt)
     st.caption("AI summary of the readings above, not a new signal: check it against the sections it quotes. "
-               "Re-runs once per trading day, or when the Lazy Exposure verdict, Risk Mode score or regime changes.")
+               "Re-runs once per trading day, or when the market type, Lazy Exposure verdict, Risk Mode score or regime changes.")
 except Exception as _amv_e:
     st.warning(f"AI Market Verdict unavailable right now: {_amv_e}")
 
@@ -29432,6 +29707,10 @@ except Exception as _amv_e:
 # Runtime: cheap prefilter on prices already in ticker_dfs_shared (HV20 at its 1y high percentile, or a recent
 #   >= 3-sigma daily shock, or the last saved IV already high in its own history), max IVX_SHORTLIST_MAX tickers; option
 #   chains are fetched only for that shortlist (cached 30 min), contract picks / cross-checks only for the extreme hits.
+# Chain sources (31 Dec 2026): Yahoo first (asked twice), then Nasdaq for the same stock when Yahoo refuses (its rate limit on the Streamlit
+#   server) or sends nothing. When all stocks fail, the reason is shown and the next try is after 5 minutes (a failure is no longer cached 30).
+#   While the market is closed Yahoo's bid / ask are 0, so no contract could pass: the pick then uses Nasdaq's closing bid / ask, and when
+#   that has none either, the last trade prices. Such a pick is marked and is never a "Candidate".
 # Cross-check: Nasdaq option-chain API (bid/ask -> its own BS IV) and the CBOE delayed-quotes JSON (IV), both free.
 #   A row is recommended only when at least one second source was reached and every reached source agrees.
 # Earnings: Finnhub calendar (one call) + Yahoo calendar + the page's 7-day list. Earnings before the contract's expiry
@@ -29629,11 +29908,117 @@ def _ivx_constant_maturity(points, days=IVX_IV_DAYS):
     return (near or far)[-1 if near else 0][1]
 
 
-def _ivx_compute_iv30(ticker, spot_fallback, now_et=None):
-    """-> {"iv30": %, "spot", "expiries": [...], "src": "own"/"mixed"} or None. Network: Yahoo (1 + up to 2 chains)."""
+class _IvxNoChain(Exception):
+    """No stock of the shortlist got an option chain; the text says why."""
+
+
+_ivx_nq_state = {"fails": 0}             # Nasdaq calls failed in a row on this page run
+
+
+def _ivx_try(fn, tries=2, wait=0.8):
+    """fn() again after a short pause when it fails; not after a rate limit, where the second source is the better answer."""
+    for i in range(tries):
+        try:
+            return fn()
+        except Exception as e:
+            if i == tries - 1 or "ratelimit" in type(e).__name__.lower() or "too many requests" in str(e).lower():
+                raise
+            time.sleep(wait)
+
+
+def _ivx_nasdaq_window(ticker, now_et, lo=7, hi=62):
+    """All expiries lo..hi days away in ONE Nasdaq call -> {"spot": float|None, "exps": {expiry ISO: chain like _ivx_norm_chain}}. Raises."""
+    if _ivx_nq_state["fails"] >= 4:
+        raise RuntimeError("Nasdaq does not answer")
+    try:
+        today = now_et.date()
+        resp = requests.get(
+            f"https://api.nasdaq.com/api/quote/{_ivx_nasdaq_symbol(ticker)}/option-chain",
+            params={"assetclass": "stocks", "limit": 10000, "fromdate": str(today + datetime.timedelta(days=lo)),
+                    "todate": str(today + datetime.timedelta(days=hi)), "excode": "oprac", "callput": "callput", "money": "all", "type": "all"},
+            headers=_IVX_UA, timeout=8)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Nasdaq HTTP {resp.status_code}")
+        data = (resp.json() or {}).get("data") or {}
+        _ivx_nq_state["fails"] = 0
+    except Exception:
+        _ivx_nq_state["fails"] += 1
+        raise
+
+    def _f(v):
+        try:
+            return float(str(v).replace(",", ""))
+        except (TypeError, ValueError):
+            return 0.0
+    out, exp, root = {}, None, ticker.replace("-", "")
+    for r in ((data.get("table") or {}).get("rows")) or []:
+        if r.get("expirygroup"):
+            try:
+                exp = datetime.datetime.strptime(r["expirygroup"].strip(), "%B %d, %Y").date()
+            except ValueError:
+                exp = None
+            continue
+        k = _f(r.get("strike"))
+        if exp is None or k <= 0:
+            continue
+        for p, cp in (("c", "C"), ("p", "P")):
+            out.setdefault(exp.isoformat(), []).append({
+                "strike": k, "bid": _f(r.get(f"{p}_Bid")), "ask": _f(r.get(f"{p}_Ask")), "oi": int(_f(r.get(f"{p}_Openinterest"))),
+                "vol": int(_f(r.get(f"{p}_Volume"))), "last": _f(r.get(f"{p}_Last")),
+                "sym": f"{root}{exp:%y%m%d}{cp}{int(round(k * 1000)):08d}", "is_call": cp == "C"})
+    m = re.search(r"\$([\d,]+\.?\d*)", str(data.get("lastTrade") or ""))
+    return {"spot": _f(m.group(1)) if m else None, "exps": {e: pd.DataFrame(rows) for e, rows in out.items()}}
+
+
+def _ivx_open(ticker, now_et, fallback=True):
+    """-> (expiries, load(expiry), nasdaq()). load -> (chain, underlying price or 0, "Yahoo" / "Nasdaq"). Raises when no source answers."""
+    tk, box, tries = yf.Ticker(ticker), {}, 2 if fallback else 1
+
+    def nasdaq():
+        if "d" not in box:
+            box["d"] = _ivx_nasdaq_window(ticker, now_et)
+        return box["d"]
+
+    try:
+        exps = _ivx_try(lambda: list(tk.options or []), tries)
+    except Exception as e:
+        if not fallback:
+            raise
+        exps, box["why"] = [], f"Yahoo {type(e).__name__}"
+    yahoo = bool(exps)
+    if not exps and fallback:
+        try:
+            exps = sorted(nasdaq()["exps"])
+        except Exception as e:
+            raise _IvxNoChain(f"{box.get('why', 'Yahoo: no expiries')}, then {str(e)[:50] or type(e).__name__}") from None
+
+    def load(e):
+        if yahoo:
+            try:
+                oc = _ivx_try(lambda: tk.option_chain(e), tries)
+                ch = _ivx_std_only(_ivx_norm_chain(oc.calls, oc.puts), ticker)
+                if not ch.empty or not fallback:
+                    try:
+                        px = float((getattr(oc, "underlying", None) or {}).get("regularMarketPrice") or 0)
+                    except (TypeError, ValueError):
+                        px = 0.0
+                    return ch, px, "Yahoo"
+            except Exception:
+                if not fallback:
+                    raise
+        d = nasdaq()
+        return d["exps"].get(e, pd.DataFrame()), float(d["spot"] or 0), "Nasdaq"
+    return exps, load, nasdaq
+
+
+def _ivx_market_open(now_et):
+    return now_et.weekday() < 5 and datetime.time(9, 30) <= now_et.time() < datetime.time(16, 0)
+
+
+def _ivx_compute_iv30(ticker, spot_fallback, now_et=None, fallback=True):
+    """-> {"iv30": %, "spot", "expiries": [...], "src": "own"/"mixed", "feed"} or None. Network: Yahoo (1 + up to 2 chains), else 1 Nasdaq call."""
     now_et = now_et or datetime.datetime.now(_IVX_ET)
-    tk = yf.Ticker(ticker)
-    exps = list(tk.options or [])
+    exps, load, _nq = _ivx_open(ticker, now_et, fallback)
     dated = [(e, _ivx_years_to(e, now_et)) for e in exps]
     dated = [(e, T) for e, T in dated if T * 365 >= 7]           # skip the last week: gamma / pin noise
     if not dated:
@@ -29642,17 +30027,17 @@ def _ivx_compute_iv30(ticker, spot_fallback, now_et=None):
     near = [d for d in dated if d[1] <= Tt]
     far = [d for d in dated if d[1] >= Tt]
     use = ([near[-1]] if near else []) + ([far[0]] if far else [])
-    pts, own, spot = [], True, None
+    pts, own, spot, feeds = [], True, None, set()
     for e, T in use:
-        oc = tk.option_chain(e)
+        ch, px, feed = load(e)
+        if ch.empty:
+            continue
+        feeds.add(feed)
         if spot is None:                                  # live price from the chain's underlying quote
-            try:
-                spot = float((getattr(oc, "underlying", None) or {}).get("regularMarketPrice") or 0)
-            except (TypeError, ValueError):
-                spot = 0.0
+            spot = px
             if not np.isfinite(spot) or spot <= 0 or abs(spot / float(spot_fallback) - 1) > 0.5:
                 spot = float(spot_fallback)
-        ch = _ivx_add_iv(_ivx_std_only(_ivx_norm_chain(oc.calls, oc.puts), ticker), spot, T)
+        ch = _ivx_add_iv(ch, spot, T)
         v = _ivx_atm_iv(ch, spot)
         if np.isfinite(v):
             pts.append((T, v))
@@ -29661,25 +30046,53 @@ def _ivx_compute_iv30(ticker, spot_fallback, now_et=None):
     iv30 = _ivx_constant_maturity(pts)
     if not np.isfinite(iv30):
         return None
-    return {"iv30": round(iv30 * 100, 2), "spot": spot, "expiries": [e for e, _ in use], "src": "own" if own else "mixed"}
+    return {"iv30": round(iv30 * 100, 2), "spot": spot, "expiries": [e for e, _ in use], "src": "own" if own else "mixed",
+            "feed": " + ".join(sorted(feeds))}
 
 
 def _ivx_pick_contract(ticker, spot, iv30_pct, now_et=None):
     """Best short put / short strangle in IVX_DTE_MIN..IVX_DTE_MAX that passes the liquidity rules.
     Strangle when both legs pass in the same expiry, else the one leg that passes.
-    -> {"legs": [leg dicts], "expiry", "dte", "T", "pop" %, "credit" (mid, per share), "trade", "spot"} or {"none": reason}."""
+    -> {"legs": [leg dicts], "expiry", "dte", "T", "pop" %, "credit" (mid, per share), "trade", "spot", "feed", "indicative"} or {"none": reason}.
+    Market closed and nothing passes: again with Nasdaq's closing quotes, then with last trade prices ("indicative" says which)."""
     now_et = now_et or datetime.datetime.now(_IVX_ET)
-    tk = yf.Ticker(ticker)
+    all_exps, load, nasdaq = _ivx_open(ticker, now_et)
+    out = _ivx_pick_from(all_exps, load, spot, now_et)
+    if "none" not in out or _ivx_market_open(now_et):
+        return out
+
+    def load_nq(e):
+        d = nasdaq()
+        return d["exps"].get(e, pd.DataFrame()), float(d["spot"] or 0), "Nasdaq"
+    for ld, by_last, note in ((load_nq, False, "closing quotes"), (load, True, "last trade prices")):
+        try:
+            alt = _ivx_pick_from(all_exps, ld, spot, now_et, by_last)
+        except Exception:
+            continue
+        if "none" not in alt:
+            alt["indicative"] = note
+            return alt
+    return out
+
+
+def _ivx_pick_from(all_exps, load, spot, now_et, by_last=False):
+    """The pick from one source. by_last: price = last trade, and the bid / spread rules are left out (open interest and volume still count)."""
     today = now_et.date()
-    exps = [(e, (datetime.date.fromisoformat(e) - today).days) for e in (tk.options or [])]
+    exps = [(e, (datetime.date.fromisoformat(e) - today).days) for e in all_exps]
     exps = sorted([x for x in exps if IVX_DTE_MIN <= x[1] <= IVX_DTE_MAX], key=lambda x: abs(x[1] - 30))[:3]
     if not exps:
         return {"none": f"no expiry {IVX_DTE_MIN}-{IVX_DTE_MAX} DTE"}
     best, n_seen, n_pass = None, 0, 0
     for e, dte in exps:
         T = _ivx_years_to(e, now_et)
-        oc = tk.option_chain(e)
-        ch = _ivx_add_iv(_ivx_std_only(_ivx_norm_chain(oc.calls, oc.puts), ticker), spot, T)
+        ch, _px, feed = load(e)
+        if ch.empty:
+            continue
+        if by_last:
+            ch = ch.assign(bid=0.0, ask=0.0)
+        ch = _ivx_add_iv(ch, spot, T)
+        if by_last:
+            ch["mid"] = ch["last"]
         ch = ch[(ch["is_call"] & (ch["strike"] > spot)) | (~ch["is_call"] & (ch["strike"] < spot))].dropna(subset=["iv"])
         if ch.empty:
             continue
@@ -29687,12 +30100,13 @@ def _ivx_pick_contract(ticker, spot, iv30_pct, now_et=None):
         ch["adelta"] = ch["delta"].abs()
         in_band = ch[(ch["adelta"] >= IVX_DELTA_MIN) & (ch["adelta"] <= IVX_DELTA_MAX)]
         n_seen += len(in_band)
-        ok = in_band[(in_band["bid"] > 0) & (in_band["oi"] >= IVX_MIN_OI) & (in_band["vol"] >= IVX_MIN_VOL)
-                     & (in_band["spread_pct"] <= IVX_MAX_SPREAD_PCT) & (in_band["spread"] <= IVX_MAX_SPREAD_ABS)]
+        liquid = (in_band["oi"] >= IVX_MIN_OI) & (in_band["vol"] >= IVX_MIN_VOL)
+        ok = in_band[liquid & (in_band["last"] > 0)] if by_last else in_band[
+            liquid & (in_band["bid"] > 0) & (in_band["spread_pct"] <= IVX_MAX_SPREAD_PCT) & (in_band["spread"] <= IVX_MAX_SPREAD_ABS)]
         n_pass += len(ok)
         if ok.empty:
             continue
-        ok = ok.assign(score=(ok["adelta"] - IVX_DELTA_TARGET).abs() / 0.05 + ok["spread_pct"] / 5.0)
+        ok = ok.assign(score=(ok["adelta"] - IVX_DELTA_TARGET).abs() / 0.05 + (0.0 if by_last else ok["spread_pct"] / 5.0))
         legs = []
         for side in (False, True):                      # put first, then call
             s = ok[ok["is_call"] == side].sort_values("score")
@@ -29701,11 +30115,11 @@ def _ivx_pick_contract(ticker, spot, iv30_pct, now_et=None):
         # prefer a full strangle, then the better score, then DTE nearest 30
         key = (-len(legs), sum(l["score"] for l in legs) / len(legs) + abs(dte - 30) / 15.0)
         if best is None or key < best[0]:
-            best = (key, e, dte, T, legs)
+            best = (key, e, dte, T, legs, feed)
     if best is None:
         return {"none": f"no {IVX_DELTA_MIN:.2f}-{IVX_DELTA_MAX:.2f} delta contract passed bid/OI/volume/spread "
                         f"({n_seen} in the delta band, {n_pass} passed)"}
-    _, e, dte, T, legs = best
+    _, e, dte, T, legs, feed = best
     credit = float(sum(l["mid"] for l in legs))
     sig = float(np.mean([l["iv"] for l in legs]))
     put = next((l for l in legs if not l["is_call"]), None)
@@ -29721,7 +30135,7 @@ def _ivx_pick_contract(ticker, spot, iv30_pct, now_et=None):
     } for l in legs]
     trade = "Short strangle" if len(out_legs) == 2 else ("Short put" if put is not None else "Short call")
     return {"legs": out_legs, "expiry": e, "dte": int(dte), "T": T, "pop": pop * 100, "credit": credit,
-            "trade": trade, "spot": spot}
+            "trade": trade, "spot": spot, "feed": feed, "indicative": ""}
 
 
 def _ivx_earnings_yahoo(ticker):
@@ -29740,16 +30154,26 @@ def _ivx_earnings_yahoo(ticker):
 # ── Cached page-side wrappers (threads run inside, on the plain functions) ──────
 @st.cache_data(ttl=1800, show_spinner=False)
 def _ivx_live_iv30(items):
-    """items: tuple of (ticker, spot_fallback) -> {ticker: result or None}."""
+    """items: tuple of (ticker, spot_fallback) -> {ticker: result, or {"err": reason}}. Raises _IvxNoChain (= not cached) when every stock failed."""
     now_et = datetime.datetime.now(_IVX_ET)
 
     def _one(it):
         try:
-            return it[0], _ivx_compute_iv30(it[0], it[1], now_et)
-        except Exception:
-            return it[0], None
+            return it[0], _ivx_compute_iv30(it[0], it[1], now_et) or {"err": "chain without usable option prices"}
+        except Exception as e:
+            return it[0], {"err": str(e)[:100] if isinstance(e, _IvxNoChain) else f"{type(e).__name__}: {str(e)[:60]}"}
     with _IvxPool(max_workers=6) as ex:
-        return dict(ex.map(_one, items))
+        out = dict(ex.map(_one, items))
+    if out and all("err" in r for r in out.values()):
+        why = [r["err"] for r in out.values()]
+        raise _IvxNoChain(max(set(why), key=why.count))
+    return out
+
+
+@st.cache_resource(show_spinner=False)
+def _ivx_fail_memo():
+    """When every chain failed: the time and the reason, so that a click on the page does not ask 25 stocks again at once."""
+    return {"t": 0.0, "why": ""}
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -29852,7 +30276,7 @@ def _ivx_crosscheck(ticker, pick, spot_yf, now_et):
     """-> (status "agree"/"disagree"/"unverified", detail text). Compares each leg's mid / IV and the stock price."""
     notes, reached, bad, compared = [], [], [], set()
     T = _ivx_years_to(pick["expiry"], now_et)
-    nq = _ivx_nasdaq_chain(ticker, pick["expiry"])
+    nq = None if pick.get("feed") == "Nasdaq" else _ivx_nasdaq_chain(ticker, pick["expiry"])      # a source cannot confirm itself
     if nq:
         reached.append("Nasdaq")
         if nq.get("spot") and abs(nq["spot"] / spot_yf - 1) * 100 > IVX_XCHK_SPOT_PCT:
@@ -29886,7 +30310,7 @@ def _ivx_crosscheck(ticker, pick, spot_yf, now_et):
         return "disagree", "; ".join(bad + notes)
     if not compared:
         return "unverified", ("; ".join(notes) or "no second source reached") + f" (reached: {', '.join(reached) or 'none'})"
-    return "agree", f"{' + '.join(['Yahoo'] + sorted(compared))}: " + "; ".join(notes)
+    return "agree", f"{' + '.join([pick.get('feed') or 'Yahoo'] + sorted(compared))}: " + "; ".join(notes)
 
 
 # ── IV history on GitHub ────────────────────────────────────────────────────────
@@ -29985,7 +30409,7 @@ def _ivx_snapshot_worker(items, date_iso, cfg, state):
 
         def _one(it):
             try:
-                r = _ivx_compute_iv30(it[0], it[1], now_et)
+                r = _ivx_compute_iv30(it[0], it[1], now_et, fallback=False)      # Yahoo only: hundreds of stocks
                 time.sleep(0.2)                         # be gentle with Yahoo; runs off the page anyway
                 return it[0], ((r or {}).get("iv30") if (r or {}).get("src") == "own" else None)   # quotes only
             except Exception:
@@ -30155,11 +30579,19 @@ def _ivx_render():
     why_map = {t: w for _sc, t, w in shortlist}
 
     # 3. live ATM IV for the shortlist only
-    live = {}
-    if shortlist:
+    live, chain_err, _memo = {}, "", _ivx_fail_memo()
+    if shortlist and time.time() - _memo["t"] < 300:
+        chain_err = _memo["why"]
+    elif shortlist:
         with st.spinner(f"Extreme-IV screener: option chains for {len(shortlist)} shortlisted stocks..."):
-            live = timed("ivx_fetch_atm_iv30", _ivx_live_iv30,
-                         tuple((t, round(stats[t]["close"], 2)) for _sc, t, _w in shortlist)) or {}
+            try:
+                live = timed("ivx_fetch_atm_iv30", _ivx_live_iv30,
+                             tuple((t, round(stats[t]["close"], 2)) for _sc, t, _w in shortlist)) or {}
+            except _IvxNoChain as e:
+                chain_err = str(e)
+                _memo.update(t=time.time(), why=chain_err)
+    no_chain = {t: r["err"] for t, r in live.items() if "err" in r}
+    live = {t: r for t, r in live.items() if "err" not in r}
     metrics = [_ivx_metrics(t, stats[t], live[t], hist) for _sc, t, _w in shortlist if live.get(t)]
     metrics.sort(key=lambda m: (not m["extreme"], -(m["ivr"] if np.isfinite(m["ivr"]) else -1)))
     hits = [m for m in metrics if m["extreme"]]
@@ -30199,6 +30631,8 @@ def _ivx_render():
             reasons.append("earnings inside the window (event IV)")
         if "none" in pick:
             reasons.append("no liquid contract")
+        elif pick.get("indicative"):
+            reasons.append(f"market closed: {pick['indicative']}")
         if xs != "agree":
             reasons.append(f"sources {xs}")
         ok = not reasons
@@ -30261,8 +30695,8 @@ def _ivx_render():
                         (f"{pick['expiry']} ({pick['dte']})" if first else "", ""),
                         (f"Short {leg['type'].lower()}", ""),
                         (f"{leg['strike']:g}", "font-weight:bold;"),
-                        (f"{leg['bid']:.2f} / {leg['ask']:.2f} / {leg['mid']:.2f}", ""),
-                        (f"{leg['spread_pct']:.1f}", ""),
+                        (f"last {leg['mid']:.2f}" if leg["ask"] <= 0 else f"{leg['bid']:.2f} / {leg['ask']:.2f} / {leg['mid']:.2f}", ""),
+                        (_ivx_fmt(leg["spread_pct"]), ""),
                         (f"{leg['oi']:,}", ""), (f"{leg['vol']:,}", ""), (f"{leg['delta']:+.2f}", ""),
                         (f"{leg['iv']:.1f}", ""),
                         (f"${pick['credit'] * 100:,.0f}" if first else "", ""),
@@ -30280,8 +30714,11 @@ def _ivx_render():
         st.info(f"No stock passed the cheap prefilter (0 of {len(stats)} liquid stocks): none has unusually high or suddenly "
                 "higher volatility, so no option chain was requested.")
     else:
-        st.info(f"{len(shortlist)} stocks passed the cheap prefilter, but no usable option chain came back from Yahoo for any of them "
-                f"(no answer, or no option prices): {', '.join(t for _sc, t, _w in shortlist)}. It is tried again after 30 minutes.")
+        st.info(f"{len(shortlist)} stocks passed the cheap prefilter, but neither Yahoo nor Nasdaq sent a usable option chain for any of them. "
+                f"Reason: {chain_err or 'unknown'}. Stocks: {', '.join(t for _sc, t, _w in shortlist)}. It is tried again after 5 minutes.")
+    if no_chain:
+        st.caption(f"No option chain for {len(no_chain)} of {len(shortlist)} shortlisted stocks: "
+                   + ", ".join(f"{t} ({w})" for t, w in sorted(no_chain.items())))
 
     if metrics:
         with st.expander(f"Shortlist: IV metrics for all {len(metrics)} prefiltered stocks", expanded=not rows_hit):
