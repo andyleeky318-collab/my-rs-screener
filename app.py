@@ -28959,10 +28959,10 @@ with _rsi2_slot:                       # shown above Breakup of Character (1 Jan
         _spyrsi_pct = float((_spyrsi < 50).mean() * 100)
         _spyrsi_c = "#00e676" if _spyrsi_pct > 50 else "#FF6B6B"
         st.markdown("---")
-        st.markdown("#### SPY RSI(2) "
+        st.markdown(f"#### SPY RSI(2) · {_spyrsi.iloc[-1]:.1f} "
                     f"<span style='color:{_spyrsi_c};'>({_spyrsi_pct:.0f}% below 50)</span> "
-                    "<span style='color:#888;font-size:12px;font-weight:normal;'>last 60 trading days · "
-                    f"latest {_spyrsi.iloc[-1]:.1f}</span>", unsafe_allow_html=True)
+                    "<span style='color:#888;font-size:12px;font-weight:normal;'>last 60 trading days</span>",
+                    unsafe_allow_html=True)
         _spyrsi_fig = go.Figure(go.Scatter(x=_spyrsi.index, y=_spyrsi, name="RSI(2)",
                                            line=dict(color="#378ADD", width=1.6)))
         _spyrsi_fig.add_hline(y=50, line=dict(color="#FFD54F", width=1, dash="dash"))
