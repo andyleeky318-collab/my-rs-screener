@@ -8755,6 +8755,10 @@ if in_send_window and st.session_state.get("telegram_setup_summary_sig") != setu
     elif not (tg_token and tg_chat):
         st.sidebar.warning("Telegram secrets missing — Setup Summary not sent.")
 
+# Spot for the TML Alert section. It is filled near the bottom of this file, because it needs the KY functions and the
+# Rank-Then-Blend table, which come later; so it appears here only once the page is almost done.
+_tml_slot = st.container()
+
 # --- 2. TIGHT PPP (Full Horizontal Row Below Two Botak) ---
 render_section_header_with_copy(
     lambda: st.markdown(f"<h4>📉 PPP = Opportunity <span style='color:{'#FF6B6B' if len(ppp_list) == 0 else 'inherit'}; font-weight:bold;'>({len(ppp_list)})</span></h4>", unsafe_allow_html=True),
@@ -9261,212 +9265,6 @@ if gap_up_unfilled_list:
     st.markdown(html_gu, unsafe_allow_html=True)
 else:
     st.info("None")
-# ==============================================================================
-# FUNDAMENTAL — William O'Neil EPS & Sales filter, ported from Pine v6
-# "EPS & Sales (O'Neil Filter)". Latest reported quarter vs same quarter a
-# year ago (YoY):
-#   1. EPS growth  >= min_eps %
-#   2. EPS > 0 in both quarters (a shrinking loss is not growth)
-#   3. Sales growth >= min_sales %
-#   4/5. Optional (OFF by default) EPS / Sales growth accelerating vs prior qtr
-# EPS = reported (adjusted) EPS per earnings event (same series as Pine's
-# earnings.actual). Sales = quarterly Total Revenue. Fetched once per 12h
-# (fundamentals only change on earnings), in parallel. Read-only, additive.
-# Badge "new" (gold) = latest earnings released within the last 7 days AND the
-# stock did not pass on the prior quarter (i.e. newly entered the list).
-# ==============================================================================
-def _oneil_pct(cur, prev):
-    if cur is None or prev is None or pd.isna(cur) or pd.isna(prev) or prev == 0:
-        return None
-    return (cur - prev) / abs(prev) * 100
-
-
-def _oneil_pass(eps, sal, L, R, min_eps, min_sales, need_acc_eps, need_acc_sales):
-    """Evaluate O'Neil test with eps[L] as latest EPS event and sal[R] as latest
-    revenue quarter. Mirrors the Pine 'pass' logic exactly (incl. sz >= 6)."""
-    if L < 5 or R < 4:
-        return False
-    eps0, eps4 = eps[L], eps[L - 4]
-    sal0, sal4 = sal[R], sal[R - 4]
-    gE = _oneil_pct(eps0, eps4)
-    gS = _oneil_pct(sal0, sal4)
-    eps_ok = gE is not None and eps0 > 0 and eps4 > 0 and gE >= min_eps
-    sal_ok = gS is not None and gS >= min_sales
-    acc_e = True
-    if need_acc_eps:
-        gEp = _oneil_pct(eps[L - 1], eps[L - 5])
-        acc_e = gEp is not None and gE is not None and gE > gEp
-    acc_s = True
-    if need_acc_sales:
-        gSp = _oneil_pct(sal[R - 1], sal[R - 5]) if R >= 5 else None
-        acc_s = gSp is not None and gS is not None and gS > gSp
-    return bool(eps_ok and sal_ok and acc_e and acc_s)
-
-
-def _fetch_oneil_one(sym, min_eps, min_sales, need_acc_eps, need_acc_sales):
-    """Returns (passes_now, is_new) or None if data unavailable."""
-    t = yf.Ticker(sym)
-    try:
-        ed = t.get_earnings_dates(limit=12)
-    except Exception:
-        time.sleep(1.5)                      # one retry (Yahoo throttling)
-        ed = yf.Ticker(sym).get_earnings_dates(limit=12)
-    if ed is None or ed.empty or "Reported EPS" not in ed.columns:
-        return None
-    ed = ed[ed["Reported EPS"].notna()].copy()
-    if ed.empty:
-        return None
-    ed.index = pd.to_datetime(ed.index, utc=True)
-    ed = ed.sort_index()
-    ed = ed[~ed.index.normalize().duplicated(keep="last")]   # one event per day
-    eps = [float(v) for v in ed["Reported EPS"].tolist()][-9:]  # Pine maxKeep = nQ+5
-    eps_dates = list(ed.index)[-9:]
-
-    q = t.quarterly_income_stmt
-    # Yahoo dropped the "Total Revenue" row (Dec 2026); "Operating Revenue" is
-    # the same quarterly sales figure, so use whichever row is present.
-    rev_row = next((r for r in ("Total Revenue", "Operating Revenue")
-                    if q is not None and r in q.index), None)
-    if q is None or q.empty or rev_row is None:
-        return None
-    rev = q.loc[rev_row].dropna()
-    rev.index = pd.to_datetime(rev.index)
-    rev = rev.sort_index()
-    if len(rev) < 5:
-        return None
-    sal = [float(v) for v in rev.tolist()]
-    rev_dates = list(rev.index)
-
-    # Revenue YoY must compare quarters ~1 year apart (no missing quarters).
-    def _yoy_ok(r):
-        return r >= 4 and 330 <= (rev_dates[r] - rev_dates[r - 4]).days <= 400
-
-    L, R = len(eps) - 1, len(sal) - 1
-    if not _yoy_ok(R):
-        return None
-    # Latest revenue quarter must belong to the latest earnings report
-    # (period end within 0..120 days before the release), else data is stale.
-    lag = (eps_dates[L].tz_convert(None).normalize() - rev_dates[R].normalize()).days
-    if not (0 <= lag <= 120):
-        return None
-
-    passes = _oneil_pass(eps, sal, L, R, min_eps, min_sales, need_acc_eps, need_acc_sales)
-    if not passes:
-        return (False, False)
-
-    days_since = (pd.Timestamp.now(tz="UTC") - eps_dates[L]).days
-    prev_pass = _yoy_ok(R - 1) and _oneil_pass(
-        eps, sal, L - 1, R - 1, min_eps, min_sales, need_acc_eps, need_acc_sales
-    )
-    is_new = days_since <= 7 and not prev_pass
-    return (True, is_new)
-
-
-@st.cache_resource(show_spinner=False)
-def _oneil_store():
-    """Process-wide per-ticker result store: {key: (fetched_ts, result)}.
-    Only successful fetches are stored, so throttled tickers retry next run."""
-    return {}
-
-
-def compute_oneil_fundamental(stocks_tuple_in, min_eps=25.0, min_sales=25.0,
-                              need_acc_eps=False, need_acc_sales=False,
-                              ttl_sec=43200, err_retry_sec=900, max_err_per_run=25):
-    """Per-ticker cached O'Neil scan. Successful results live 12h; failed
-    (rate-limited) tickers are retried after 15 min, and a run stops calling
-    Yahoo after max_err_per_run errors so page reruns never hang."""
-    from concurrent.futures import ThreadPoolExecutor
-    import threading
-
-    store = _oneil_store()
-    params = (min_eps, min_sales, need_acc_eps, need_acc_sales)
-    now = time.time()
-    syms = sorted(set(stocks_tuple_in))
-
-    def _stale(sym):
-        entry = store.get((sym, params))
-        if entry is None:
-            return True
-        age = now - entry[0]
-        return age > (err_retry_sec if entry[1] == "ERR" else ttl_sec)
-
-    todo = [s_ for s_ in syms if _stale(s_)]
-    lock = threading.Lock()
-    run_err = [0]
-
-    def _safe(sym):
-        if run_err[0] >= max_err_per_run:        # circuit breaker: Yahoo throttling
-            return sym, "ERR"
-        try:
-            return sym, _fetch_oneil_one(sym, *params)
-        except Exception:
-            with lock:
-                run_err[0] += 1
-            return sym, "ERR"
-
-    if todo:
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            for sym, res in ex.map(_safe, todo):
-                prev = store.get((sym, params))
-                if res == "ERR" and prev is not None and prev[1] != "ERR":
-                    # keep last good result; make it due for retry in err_retry_sec
-                    store[(sym, params)] = (now - ttl_sec + err_retry_sec, prev[1])
-                else:
-                    store[(sym, params)] = (now, res)
-
-    passed, new_syms, n_err = [], [], 0
-    for sym in syms:
-        res = store.get((sym, params), (0, "ERR"))[1]
-        if res == "ERR":
-            n_err += 1
-        elif res and res[0]:
-            passed.append(sym)
-            if res[1]:
-                new_syms.append(sym)
-    return passed, new_syms, n_err
-
-
-st.markdown("---")
-
-try:
-    with st.spinner("Scanning O'Neil fundamentals (EPS & Sales)..."):
-        oneil_list, oneil_new, oneil_err = timed(
-            "compute_oneil_fundamental",
-            compute_oneil_fundamental,
-            tuple(sorted(set(stocks_tuple)))
-        )
-    # Liquidity gate: price $20..$3000 and 50d avg $vol >= $20M
-    oneil_list = [s_ for s_ in oneil_list if liq_ok(ticker_dfs_shared.get(s_))]
-    oneil_new = [s_ for s_ in oneil_new if s_ in oneil_list]
-
-    render_section_header_with_copy(
-        lambda: st.markdown(f"#### 📑 Fundamental — O'Neil EPS & Sales ≥25% YoY ({len(oneil_list)})"),
-        oneil_list
-    )
-
-    if oneil_err:
-        st.caption(f"⚠️ {oneil_err} tickers could not be loaded from Yahoo (rate limit) — retried automatically after 15 min.")
-
-    if oneil_list:
-        _oneil_new_set = set(oneil_new)
-        _oneil_rank_map = industry_rank_map if "industry_rank_map" in globals() else {}
-        on_industry_counts, on_ticker_industry = build_leader_industry_map(oneil_list, INDUSTRIES)
-        html_on = ""
-        for sym in oneil_list:
-            industries = on_ticker_industry.get(sym, [])
-            ranks = [_oneil_rank_map[ind] for ind in industries if ind in _oneil_rank_map]
-            is_top20_industry = any(r <= 20 for r in ranks) if ranks else False
-            glow_style = (
-                "box-shadow:0 0 8px 2px #FF4B4B; border:1px solid #FF4B4B;"
-                if is_top20_industry else ""
-            )
-            html_on += setup_badge(sym, is_new=(sym in _oneil_new_set), extra_style=glow_style)
-        st.markdown(html_on, unsafe_allow_html=True)
-    else:
-        st.info("No stocks currently meet the O'Neil EPS & Sales criteria.")
-except Exception as _e:
-    st.warning(f"Fundamental section error: {_e}")
-
 # ==============================================================================
 # 28. DOWNTREND LINE BREAKOUT — dynamic descending-resistance trendline breakout
 # Ported from the Pine "trendLine"/"pivData" logic (pivot-high anchored
@@ -12255,6 +12053,212 @@ if not value_trap_hist.empty:
         color="Bar_Color",
         use_container_width=True
     )
+
+# ==============================================================================
+# FUNDAMENTAL — William O'Neil EPS & Sales filter, ported from Pine v6
+# "EPS & Sales (O'Neil Filter)". Latest reported quarter vs same quarter a
+# year ago (YoY):
+#   1. EPS growth  >= min_eps %
+#   2. EPS > 0 in both quarters (a shrinking loss is not growth)
+#   3. Sales growth >= min_sales %
+#   4/5. Optional (OFF by default) EPS / Sales growth accelerating vs prior qtr
+# EPS = reported (adjusted) EPS per earnings event (same series as Pine's
+# earnings.actual). Sales = quarterly Total Revenue. Fetched once per 12h
+# (fundamentals only change on earnings), in parallel. Read-only, additive.
+# Badge "new" (gold) = latest earnings released within the last 7 days AND the
+# stock did not pass on the prior quarter (i.e. newly entered the list).
+# ==============================================================================
+def _oneil_pct(cur, prev):
+    if cur is None or prev is None or pd.isna(cur) or pd.isna(prev) or prev == 0:
+        return None
+    return (cur - prev) / abs(prev) * 100
+
+
+def _oneil_pass(eps, sal, L, R, min_eps, min_sales, need_acc_eps, need_acc_sales):
+    """Evaluate O'Neil test with eps[L] as latest EPS event and sal[R] as latest
+    revenue quarter. Mirrors the Pine 'pass' logic exactly (incl. sz >= 6)."""
+    if L < 5 or R < 4:
+        return False
+    eps0, eps4 = eps[L], eps[L - 4]
+    sal0, sal4 = sal[R], sal[R - 4]
+    gE = _oneil_pct(eps0, eps4)
+    gS = _oneil_pct(sal0, sal4)
+    eps_ok = gE is not None and eps0 > 0 and eps4 > 0 and gE >= min_eps
+    sal_ok = gS is not None and gS >= min_sales
+    acc_e = True
+    if need_acc_eps:
+        gEp = _oneil_pct(eps[L - 1], eps[L - 5])
+        acc_e = gEp is not None and gE is not None and gE > gEp
+    acc_s = True
+    if need_acc_sales:
+        gSp = _oneil_pct(sal[R - 1], sal[R - 5]) if R >= 5 else None
+        acc_s = gSp is not None and gS is not None and gS > gSp
+    return bool(eps_ok and sal_ok and acc_e and acc_s)
+
+
+def _fetch_oneil_one(sym, min_eps, min_sales, need_acc_eps, need_acc_sales):
+    """Returns (passes_now, is_new) or None if data unavailable."""
+    t = yf.Ticker(sym)
+    try:
+        ed = t.get_earnings_dates(limit=12)
+    except Exception:
+        time.sleep(1.5)                      # one retry (Yahoo throttling)
+        ed = yf.Ticker(sym).get_earnings_dates(limit=12)
+    if ed is None or ed.empty or "Reported EPS" not in ed.columns:
+        return None
+    ed = ed[ed["Reported EPS"].notna()].copy()
+    if ed.empty:
+        return None
+    ed.index = pd.to_datetime(ed.index, utc=True)
+    ed = ed.sort_index()
+    ed = ed[~ed.index.normalize().duplicated(keep="last")]   # one event per day
+    eps = [float(v) for v in ed["Reported EPS"].tolist()][-9:]  # Pine maxKeep = nQ+5
+    eps_dates = list(ed.index)[-9:]
+
+    q = t.quarterly_income_stmt
+    # Yahoo dropped the "Total Revenue" row (Dec 2026); "Operating Revenue" is
+    # the same quarterly sales figure, so use whichever row is present.
+    rev_row = next((r for r in ("Total Revenue", "Operating Revenue")
+                    if q is not None and r in q.index), None)
+    if q is None or q.empty or rev_row is None:
+        return None
+    rev = q.loc[rev_row].dropna()
+    rev.index = pd.to_datetime(rev.index)
+    rev = rev.sort_index()
+    if len(rev) < 5:
+        return None
+    sal = [float(v) for v in rev.tolist()]
+    rev_dates = list(rev.index)
+
+    # Revenue YoY must compare quarters ~1 year apart (no missing quarters).
+    def _yoy_ok(r):
+        return r >= 4 and 330 <= (rev_dates[r] - rev_dates[r - 4]).days <= 400
+
+    L, R = len(eps) - 1, len(sal) - 1
+    if not _yoy_ok(R):
+        return None
+    # Latest revenue quarter must belong to the latest earnings report
+    # (period end within 0..120 days before the release), else data is stale.
+    lag = (eps_dates[L].tz_convert(None).normalize() - rev_dates[R].normalize()).days
+    if not (0 <= lag <= 120):
+        return None
+
+    passes = _oneil_pass(eps, sal, L, R, min_eps, min_sales, need_acc_eps, need_acc_sales)
+    if not passes:
+        return (False, False)
+
+    days_since = (pd.Timestamp.now(tz="UTC") - eps_dates[L]).days
+    prev_pass = _yoy_ok(R - 1) and _oneil_pass(
+        eps, sal, L - 1, R - 1, min_eps, min_sales, need_acc_eps, need_acc_sales
+    )
+    is_new = days_since <= 7 and not prev_pass
+    return (True, is_new)
+
+
+@st.cache_resource(show_spinner=False)
+def _oneil_store():
+    """Process-wide per-ticker result store: {key: (fetched_ts, result)}.
+    Only successful fetches are stored, so throttled tickers retry next run."""
+    return {}
+
+
+def compute_oneil_fundamental(stocks_tuple_in, min_eps=25.0, min_sales=25.0,
+                              need_acc_eps=False, need_acc_sales=False,
+                              ttl_sec=43200, err_retry_sec=900, max_err_per_run=25):
+    """Per-ticker cached O'Neil scan. Successful results live 12h; failed
+    (rate-limited) tickers are retried after 15 min, and a run stops calling
+    Yahoo after max_err_per_run errors so page reruns never hang."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    store = _oneil_store()
+    params = (min_eps, min_sales, need_acc_eps, need_acc_sales)
+    now = time.time()
+    syms = sorted(set(stocks_tuple_in))
+
+    def _stale(sym):
+        entry = store.get((sym, params))
+        if entry is None:
+            return True
+        age = now - entry[0]
+        return age > (err_retry_sec if entry[1] == "ERR" else ttl_sec)
+
+    todo = [s_ for s_ in syms if _stale(s_)]
+    lock = threading.Lock()
+    run_err = [0]
+
+    def _safe(sym):
+        if run_err[0] >= max_err_per_run:        # circuit breaker: Yahoo throttling
+            return sym, "ERR"
+        try:
+            return sym, _fetch_oneil_one(sym, *params)
+        except Exception:
+            with lock:
+                run_err[0] += 1
+            return sym, "ERR"
+
+    if todo:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            for sym, res in ex.map(_safe, todo):
+                prev = store.get((sym, params))
+                if res == "ERR" and prev is not None and prev[1] != "ERR":
+                    # keep last good result; make it due for retry in err_retry_sec
+                    store[(sym, params)] = (now - ttl_sec + err_retry_sec, prev[1])
+                else:
+                    store[(sym, params)] = (now, res)
+
+    passed, new_syms, n_err = [], [], 0
+    for sym in syms:
+        res = store.get((sym, params), (0, "ERR"))[1]
+        if res == "ERR":
+            n_err += 1
+        elif res and res[0]:
+            passed.append(sym)
+            if res[1]:
+                new_syms.append(sym)
+    return passed, new_syms, n_err
+
+
+st.markdown("---")
+
+try:
+    with st.spinner("Scanning O'Neil fundamentals (EPS & Sales)..."):
+        oneil_list, oneil_new, oneil_err = timed(
+            "compute_oneil_fundamental",
+            compute_oneil_fundamental,
+            tuple(sorted(set(stocks_tuple)))
+        )
+    # Liquidity gate: price $20..$3000 and 50d avg $vol >= $20M
+    oneil_list = [s_ for s_ in oneil_list if liq_ok(ticker_dfs_shared.get(s_))]
+    oneil_new = [s_ for s_ in oneil_new if s_ in oneil_list]
+
+    render_section_header_with_copy(
+        lambda: st.markdown(f"#### 📑 Fundamental — O'Neil EPS & Sales ≥25% YoY ({len(oneil_list)})"),
+        oneil_list
+    )
+
+    if oneil_err:
+        st.caption(f"⚠️ {oneil_err} tickers could not be loaded from Yahoo (rate limit) — retried automatically after 15 min.")
+
+    if oneil_list:
+        _oneil_new_set = set(oneil_new)
+        _oneil_rank_map = industry_rank_map if "industry_rank_map" in globals() else {}
+        on_industry_counts, on_ticker_industry = build_leader_industry_map(oneil_list, INDUSTRIES)
+        html_on = ""
+        for sym in oneil_list:
+            industries = on_ticker_industry.get(sym, [])
+            ranks = [_oneil_rank_map[ind] for ind in industries if ind in _oneil_rank_map]
+            is_top20_industry = any(r <= 20 for r in ranks) if ranks else False
+            glow_style = (
+                "box-shadow:0 0 8px 2px #FF4B4B; border:1px solid #FF4B4B;"
+                if is_top20_industry else ""
+            )
+            html_on += setup_badge(sym, is_new=(sym in _oneil_new_set), extra_style=glow_style)
+        st.markdown(html_on, unsafe_allow_html=True)
+    else:
+        st.info("No stocks currently meet the O'Neil EPS & Sales criteria.")
+except Exception as _e:
+    st.warning(f"Fundamental section error: {_e}")
 
 # ==============================================================================
 # 19. 10x ATR ABOVE MA50 — dollar distance from 50-day MA >= 10x ATR(14)
@@ -15360,6 +15364,10 @@ try:
           "yes" if _kq_cond in ("cond1", "cond2") else "no")
 except Exception:
     pass   # soft-fail: never affect the rest of the page
+
+# Spot for the Gap Tracker. It is filled further down (GAP TRACKER), because it needs LEVERAGED_ETF_MAP, which comes later:
+# without it the leveraged ETFs would be counted as gappers.
+_gt_slot = st.container()
 
 # ============================================================
 # QUANT SENTIMENT — Trending Stocks (stockanalysis.com)
@@ -26896,7 +26904,7 @@ except Exception as _lh_e:
 
 
 # ==============================================================================
-# GAP TRACKER (bottom of page) — do stocks that gap up keep the gain?
+# GAP TRACKER (shown below Breakout Health, see _gt_slot) — do stocks that gap up keep the gain?
 # Universe = KNOWN_STOCKS (ticker_dfs_shared) + every INDUSTRIES ticker from
 # download_industry_ohlc (both are cache hits of downloads made above, nothing
 # new is fetched). Leveraged ETFs and index symbols are left out.
@@ -27389,59 +27397,60 @@ st.markdown(
 #     "tickers before trading, this corner of the ETF market delists/splits often."
 # )
 
-st.markdown("---")
-st.markdown(
-    "#### 🕳️ Gap Tracker "
-    "<span style='font-size:12px;font-weight:normal;color:#888;'>"
-    f"(market follow-through · stocks opening ≥{GAP_MIN_PCT:.0f}% above the prior close, "
-    f"price ${GAP_MIN_PRICE:.0f}–${GAP_MAX_PRICE:.0f}, 50-day avg $ vol ≥${GAP_MIN_DOLLAR_VOL / 1e6:.0f}M · "
-    "KNOWN_STOCKS + all industry tickers)</span>",
-    unsafe_allow_html=True,
-)
-try:
-    _gt_panels = timed("gap_collect_panels", _gap_collect_panels)
-    _gt_close = _gt_panels["Close"]
-    if _gt_close.empty:
-        st.info("Gap Tracker: no price data available.")
-    else:
-        _gt_key = (tuple(sorted(_gt_close.columns)), str(_gt_close.index[-1]))
-        _gt_ev, _gt_sessions = timed("compute_gap_events", compute_gap_events, _gt_panels, _gt_key)
-        if _gt_ev.empty:
-            st.info("Gap Tracker: no gappers found in the downloaded history.")
+with _gt_slot:
+    st.markdown("---")
+    st.markdown(
+        "#### 🕳️ Gap Tracker "
+        "<span style='font-size:12px;font-weight:normal;color:#888;'>"
+        f"(market follow-through · stocks opening ≥{GAP_MIN_PCT:.0f}% above the prior close, "
+        f"price ${GAP_MIN_PRICE:.0f}–${GAP_MAX_PRICE:.0f}, 50-day avg $ vol ≥${GAP_MIN_DOLLAR_VOL / 1e6:.0f}M · "
+        "KNOWN_STOCKS + all industry tickers)</span>",
+        unsafe_allow_html=True,
+    )
+    try:
+        _gt_panels = timed("gap_collect_panels", _gap_collect_panels)
+        _gt_close = _gt_panels["Close"]
+        if _gt_close.empty:
+            st.info("Gap Tracker: no price data available.")
         else:
-            _gt_tab_c, _gt_tab_t = st.tabs(["Cohorts", "Tracker"])
-            with _gt_tab_c:
-                for _gt_tab, _gt_n in zip(st.tabs([f"{n} days" for n in GAP_WINDOWS]), GAP_WINDOWS):
-                    with _gt_tab:
-                        st.markdown(_gap_cohort_html(_gap_window_stats(_gt_ev, _gt_sessions, _gt_n)),
-                                    unsafe_allow_html=True)
-            with _gt_tab_t:
-                for _gt_tab, _gt_n in zip(st.tabs([f"{n} days" for n in GAP_WINDOWS]), GAP_WINDOWS):
-                    with _gt_tab:
-                        _gt_df = _gap_tracker_df(_gt_ev, _gt_sessions, _gt_n)
-                        if _gt_df.empty:
-                            st.info("No gappers in this window.")
-                            continue
-                        _gt_counts = _gt_df["Status"].value_counts()
-                        st.caption(" · ".join(f"{s}: {_gt_counts.get(s, 0)}"
-                                              for s in ("Holding", "Below gap close", "Filled")))
-                        st.dataframe(
-                            _gt_df.style
-                                .map(_gap_status_style, subset=["Status"])
-                                .map(_gap_sign_style, subset=["Since gap close %", "Gap-day chg %"])
-                                .format({"Gap %": "{:.1f}", "Gap-day chg %": "{:+.1f}",
-                                         "Since gap close %": "{:+.1f}"}),
-                            use_container_width=True, hide_index=True, height=420,
-                        )
-            st.caption(
-                f"Universe: {_gt_close.shape[1]} tickers · last session {pd.Timestamp(_gt_sessions[-1]).date()} · "
-                f"Hold D+k = close k sessions after the gap is above the gap-day close; only gappers with "
-                f"k finished sessions count. Gap filled = low reached the prior close on the gap day or "
-                f"within the next {GAP_FILL_DAYS} sessions. Tracker status: Filled = low reached the prior "
-                f"close any time since the gap."
-            )
-except Exception as _gt_e:
-    st.warning(f"Gap Tracker unavailable right now: {_gt_e}")
+            _gt_key = (tuple(sorted(_gt_close.columns)), str(_gt_close.index[-1]))
+            _gt_ev, _gt_sessions = timed("compute_gap_events", compute_gap_events, _gt_panels, _gt_key)
+            if _gt_ev.empty:
+                st.info("Gap Tracker: no gappers found in the downloaded history.")
+            else:
+                _gt_tab_c, _gt_tab_t = st.tabs(["Cohorts", "Tracker"])
+                with _gt_tab_c:
+                    for _gt_tab, _gt_n in zip(st.tabs([f"{n} days" for n in GAP_WINDOWS]), GAP_WINDOWS):
+                        with _gt_tab:
+                            st.markdown(_gap_cohort_html(_gap_window_stats(_gt_ev, _gt_sessions, _gt_n)),
+                                        unsafe_allow_html=True)
+                with _gt_tab_t:
+                    for _gt_tab, _gt_n in zip(st.tabs([f"{n} days" for n in GAP_WINDOWS]), GAP_WINDOWS):
+                        with _gt_tab:
+                            _gt_df = _gap_tracker_df(_gt_ev, _gt_sessions, _gt_n)
+                            if _gt_df.empty:
+                                st.info("No gappers in this window.")
+                                continue
+                            _gt_counts = _gt_df["Status"].value_counts()
+                            st.caption(" · ".join(f"{s}: {_gt_counts.get(s, 0)}"
+                                                  for s in ("Holding", "Below gap close", "Filled")))
+                            st.dataframe(
+                                _gt_df.style
+                                    .map(_gap_status_style, subset=["Status"])
+                                    .map(_gap_sign_style, subset=["Since gap close %", "Gap-day chg %"])
+                                    .format({"Gap %": "{:.1f}", "Gap-day chg %": "{:+.1f}",
+                                             "Since gap close %": "{:+.1f}"}),
+                                use_container_width=True, hide_index=True, height=420,
+                            )
+                st.caption(
+                    f"Universe: {_gt_close.shape[1]} tickers · last session {pd.Timestamp(_gt_sessions[-1]).date()} · "
+                    f"Hold D+k = close k sessions after the gap is above the gap-day close; only gappers with "
+                    f"k finished sessions count. Gap filled = low reached the prior close on the gap day or "
+                    f"within the next {GAP_FILL_DAYS} sessions. Tracker status: Filled = low reached the prior "
+                    f"close any time since the gap."
+                )
+    except Exception as _gt_e:
+        st.warning(f"Gap Tracker unavailable right now: {_gt_e}")
 
 # ============================================================
 # CALM IN TURBULENCE (bottom of page)
@@ -31706,31 +31715,32 @@ def compute_tml_alert(stocks_list, data_key, levels, _ticker_dfs, _benchmark_df)
     return sorted(out, key=lambda r: r["ticker"])
 
 
-st.markdown("---")
-try:
-    _tml_known = tuple(sorted(t for t in dict.fromkeys(KNOWN_STOCKS) if t in ticker_dfs_shared and len(ticker_dfs_shared[t])))
-    _tml_key = tuple((t, str(ticker_dfs_shared[t].index[-1])[:10], float(ticker_dfs_shared[t]["Close"].iloc[-1])) for t in _tml_known)
+with _tml_slot:                        # shown above PPP = Opportunity (1 Jan 2027), not here
     try:
-        _tml_levels = _tml_rs_levels()
-    except Exception:
-        _tml_levels = None
-    _tml_rows = timed("compute_tml_alert", compute_tml_alert, _tml_known, _tml_key, _tml_levels, ticker_dfs_shared, benchmark_df_shared)
-    _tml_groups = _tml_top_groups()
-    _ns4_header("🎖 TML Alert (TV 1230)", [r["ticker"] for r in _tml_rows],
-                f"Leader or TML with RS 90+, $20+, $50M+ volume, ADR 2.95-8.05%, above 50 & 200 SMA · red glow = group in the top {TML_TOP_GROUPS} "
-                f"of either industry RS table ({sum(r['ticker'] in _tml_groups for r in _tml_rows)}) · A to Z, hover for the RS")
-    if _tml_rows:
-        st.markdown('<div style="line-height:2.3;">' + "".join(
-            f'<div class="ticker-badge" style="margin:2px 6px;{TML_GLOW if r["ticker"] in _tml_groups else ""}" title="'
-            + _ivx_html.escape(" + ".join(n for n, on in (("Leader", r["leader"]), ("TML", r["tml"])) if on) + f" | RS {r['rs']:.0f}"
-                           + "".join(f" | {g}" for g in _tml_groups.get(r["ticker"], [])), quote=True)
-            + f'">{r["ticker"]}</div>' for r in _tml_rows) + "</div>", unsafe_allow_html=True)
-    else:
-        st.caption("No stock meets the TML alert conditions on the last bar.")
-    if _tml_levels is None:
-        st.caption("⚠️ The RS levels TradingView uses could not be read; RS is a percentile rank here and the list can differ more from TradingView.")
-except Exception as _tml_e:
-    st.warning(f"TML alert section unavailable right now: {type(_tml_e).__name__}: {str(_tml_e)[:150]}")
+        _tml_known = tuple(sorted(t for t in dict.fromkeys(KNOWN_STOCKS) if t in ticker_dfs_shared and len(ticker_dfs_shared[t])))
+        _tml_key = tuple((t, str(ticker_dfs_shared[t].index[-1])[:10], float(ticker_dfs_shared[t]["Close"].iloc[-1])) for t in _tml_known)
+        try:
+            _tml_levels = _tml_rs_levels()
+        except Exception:
+            _tml_levels = None
+        _tml_rows = timed("compute_tml_alert", compute_tml_alert, _tml_known, _tml_key, _tml_levels, ticker_dfs_shared, benchmark_df_shared)
+        _tml_groups = _tml_top_groups()
+        _ns4_header("🎖 TML Alert (TV 1230)", [r["ticker"] for r in _tml_rows],
+                    f"Leader or TML with RS 90+, $20+, $50M+ volume, ADR 2.95-8.05%, above 50 & 200 SMA · red glow = group in the top {TML_TOP_GROUPS} "
+                    f"of either industry RS table ({sum(r['ticker'] in _tml_groups for r in _tml_rows)}) · A to Z, hover for the RS")
+        if _tml_rows:
+            st.markdown('<div style="line-height:2.3;">' + "".join(
+                f'<div class="ticker-badge" style="margin:2px 6px;{TML_GLOW if r["ticker"] in _tml_groups else ""}" title="'
+                + _ivx_html.escape(" + ".join(n for n, on in (("Leader", r["leader"]), ("TML", r["tml"])) if on) + f" | RS {r['rs']:.0f}"
+                               + "".join(f" | {g}" for g in _tml_groups.get(r["ticker"], [])), quote=True)
+                + f'">{r["ticker"]}</div>' for r in _tml_rows) + "</div>", unsafe_allow_html=True)
+        else:
+            st.caption("No stock meets the TML alert conditions on the last bar.")
+        if _tml_levels is None:
+            st.caption("⚠️ The RS levels TradingView uses could not be read; RS is a percentile rank here and the list can differ more from TradingView.")
+    except Exception as _tml_e:
+        st.warning(f"TML alert section unavailable right now: {type(_tml_e).__name__}: {str(_tml_e)[:150]}")
+    st.markdown("---")
 
 # ── Timing Summary ───────────────────────────────────────────────────────────
 # Keep this below every other section: it then covers every timed() call above.

@@ -162,8 +162,9 @@ SECTION_KEYWORDS = [
     "RS Leader = Long term",
     #"Retry AI Analysis",
     "True Market Leader",
-    "PPP = Opportunity",
-    #"Downtrend Line Breakout =",
+    "TML Alert (TV 1230)",
+    #"PPP = Opportunity",
+    "Downtrend Line Breakout =",
     "Short Playbook (",
     #"KY v1 New Strategies",
     "RS NH B4 Price = Opportunity",
@@ -185,6 +186,7 @@ SECTION_KEYWORDS = [
     #"ETF Ratio",
     "Pullback Setup Quality",
     "Breakout Count",
+    "Gap Tracker",
     "Quant Sentiment",
     #"Setup Quality",
     "Upcoming Earnings",
@@ -211,8 +213,8 @@ SECTION_KEYWORDS = [
     "CurSir — Breadth Gates for the Trading Bots",
     "Leveraged ETF Heat Gauge",
     "Bull vs Bear by Avg $ Volume tier",
-    "Gap Tracker",
-    "SetupFactory - Calm in Turbulence",
+    "Extreme-IV Option-Selling Screener",
+    #"SetupFactory - Calm in Turbulence",
     "SetupFactory - Theme Analysis Terminal",
     "Theme to analyse",
     "SetupFactory - Breadth Tiers & Risk-On Ratios",
@@ -221,11 +223,10 @@ SECTION_KEYWORDS = [
     "AI Market Verdict",
     #"Holding: not above the 5 SMA yet",
     #"KQ condition odds",
-    #"Extreme-IV Option-Selling Screener",
     "as one chart",                         # group candle chart (GROUP_CHART_NAME in app.py)
     "Tickers named on X",
     "Ticker mentions per day", #TBR
-    "TML Alert (TV 1230)",
+    #"TML Alert (TV 1230)",
     "Test Time",
     "Asia Themes vs Top US Industry Groups",
 ]
@@ -680,6 +681,7 @@ COLLECT_BADGES_JS = r"""
     }
     const text = clean(el);
     if (!text) continue;
+    if (/^\d+\/10( \(Distribution Day\))?$/.test(text)) continue;   // title inside the ETF pie chart: its badges belong to "Pie Chart" (skipped)
     if (text.includes('Blue Dot = Short term')) continue;   // a count only: the badges below it are the RS Leaders
     if (!started) {
       if (!text.includes(startText)) continue;
