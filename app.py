@@ -11337,7 +11337,7 @@ early_bull_all_count_color = _title_count_color(len(early_bull_no_filter_list), 
 render_section_header_with_copy(
     lambda: st.markdown(
         f"""<h4>🐂 Early Bull = buyable + Sector + ALL (<span style='color:{early_bull_count_color}; font-weight:bold;'>{len(early_bull_list)}</span> + ... + <span style='color:{early_bull_all_count_color}; font-weight:bold;'>{len(early_bull_no_filter_list)}</span>)
-        <span style="color:#888; font-size:12px;">(stage1 -> 2 after Bear market -> Hold Longer)</span></h4>""",
+        <span style="color:#888; font-size:12px;">(stage1 -> 2 after Bear market -> Hold Longer; light green = buyable; blue = 21ema_valid but not buyable)</span></h4>""",
         unsafe_allow_html=True
     ),
     early_bull_no_filter_list
@@ -21173,6 +21173,87 @@ except Exception as _kqy_e:
     st.warning(f"KQ Condition Mix unavailable right now: {_kqy_e}")
 
 
+# ==============================================================================
+# KQ CONDITION ODDS (added 20 Dec 2026, moved here 1 Jan 2027)
+# QQQ's KQ condition today (same series as the KQ Condition Mix above) and how long it has lasted;
+#   the chance it lasts 10 / 20 / 40 days comes from every cond1 / cond3 run of the Nasdaq-100 1985-2026
+#   (docs/STUDY_20261220_BEAR_CHOP.md in backtest_fronttest). Display-only and soft-fail.
+# ==============================================================================
+_KQ_ODDS_RUNS = {   # run length (days) -> number of runs, ^NDX 1985-10 .. 2026-12
+    "cond1": {1: 136, 2: 61, 3: 37, 4: 30, 5: 24, 6: 15, 7: 16, 8: 8, 9: 13, 10: 21, 11: 18, 12: 18, 13: 15, 14: 9,
+              15: 8, 16: 5, 17: 11, 18: 4, 19: 12, 20: 3, 21: 8, 22: 4, 23: 6, 24: 4, 25: 4, 26: 2, 27: 5, 28: 2, 29: 2,
+              30: 4, 31: 2, 32: 2, 33: 1, 35: 2, 36: 3, 37: 2, 38: 2, 40: 1, 42: 3, 44: 1, 45: 1, 48: 1, 52: 2, 57: 1},
+    "cond3": {1: 70, 2: 33, 3: 16, 4: 15, 5: 9, 6: 8, 7: 9, 8: 8, 9: 9, 10: 12, 11: 15, 12: 9, 13: 10, 14: 4, 15: 13,
+              16: 11, 17: 10, 18: 15, 19: 10, 20: 11, 21: 7, 22: 3, 23: 3, 24: 3, 25: 5, 26: 2, 27: 6, 28: 3, 29: 4,
+              30: 1, 31: 4, 33: 1, 34: 2, 35: 1, 36: 2, 37: 1, 38: 1, 39: 1, 40: 1, 42: 2, 43: 2, 44: 2, 45: 1, 47: 1,
+              49: 1, 50: 2, 52: 1, 56: 1, 62: 1},
+}
+
+
+def _kq_odds(cond, days):
+    """-> ((P(lasts >= 10), P(>= 20), P(>= 40)), (P(5 / 10 / 20 more days)), median total length, runs behind it), in %,
+    given it has lasted `days`."""
+    h = _KQ_ODDS_RUNS.get(cond)
+    if not h:
+        return None
+    base = {L: n for L, n in h.items() if L >= days}
+    tot = sum(base.values())
+    if tot == 0:
+        return None
+    probs = tuple(100.0 * sum(n for L, n in base.items() if L >= t) / tot for t in (10, 20, 40))
+    more = tuple(100.0 * sum(n for L, n in base.items() if L >= days + m) / tot for m in (5, 10, 20))
+    cum, med = 0, None
+    for L in sorted(base):
+        cum += base[L]
+        if cum >= tot / 2:
+            med = L
+            break
+    return probs, more, med, tot
+
+
+try:
+    _kqo_close = _risk_env_close("QQQ")
+    if _kqo_close is None:
+        raise ValueError("QQQ data unavailable")
+    _kqo_s = _kq_condition_series(_kqo_close)
+    _kqo_cond = _kqo_s.iloc[-1]
+    _kqo_days = 0
+    for _v in reversed(_kqo_s.tolist()):
+        if _v != _kqo_cond:
+            break
+        _kqo_days += 1
+    st.markdown("---")
+    st.markdown("#### KQ condition odds (QQQ) "
+                f"<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
+                f"{pd.Timestamp(_kqo_s.index[-1]).strftime('%d %b %Y')} · from every run of the Nasdaq-100, 1985-2026</span>",
+                unsafe_allow_html=True)
+    _kqo_col = {"cond1": "#00e676", "cond2": "#FFB74D", "cond3": "#FF5252"}[_kqo_cond]
+    if _kqo_cond == "cond2":
+        st.markdown(f"<span style='color:{_kqo_col};font-weight:bold;'>cond2 · day {_kqo_days}</span> — a transition, "
+                    "not a regime: it lasts 1-4 days (8 at most), then turns into cond1 or cond3.", unsafe_allow_html=True)
+    else:
+        _kqo = _kq_odds(_kqo_cond, _kqo_days)
+        if _kqo is None:
+            raise ValueError(f"{_kqo_cond} has lasted {_kqo_days} days, longer than any run since 1985")
+        (_p10, _p20, _p40), (_m5, _m10, _m20), _kqo_med, _kqo_n = _kqo
+        _cell = lambda p, t: "reached ✓" if _kqo_days >= t else f"{p:.0f}%"
+        st.markdown(
+            f"<span style='color:{_kqo_col};font-weight:bold;'>{_kqo_cond} · day {_kqo_days}</span>"
+            f"<span style='color:#888;font-size:12px;'> · {_kqo_n} past runs lasted this long; half of them ended by day {_kqo_med}</span>",
+            unsafe_allow_html=True)
+        st.markdown(
+            "| Chance it lasts | 10+ days | 20+ days | 40+ days |\n|---|---|---|---|\n"
+            f"| {_kqo_cond}, now on day {_kqo_days} | {_cell(_p10, 10)} | {_cell(_p20, 20)} | {_cell(_p40, 40)} |\n\n"
+            "| Chance it lasts | 5 more days | 10 more days | 20 more days |\n|---|---|---|---|\n"
+            f"| from day {_kqo_days} | {_m5:.0f}% | {_m10:.0f}% | {_m20:.0f}% |")
+        st.caption("Rules of thumb: cond3 is confirmed (81 % reaches 10 days) after 5 days, cond1 after 7 (84 %). "
+                   "After about 15 days a 20-day-plus run is more likely than not (cond1 63 %, cond3 56 %). "
+                   "Only cond3 runs 40+ days often (52 % after 30 days); cond1 rarely does (33 %). "
+                   "The conditions trail price by 1-2 weeks.")
+except Exception as _kqo_e:
+    st.warning(f"KQ condition odds unavailable right now: {_kqo_e}")
+
+
 # ==========================================================================
 # INDUSTRY RS TABLE — RANK-THEN-BLEND COMP RS (after Market Internal)
 # Same columns as the main industry table; only the RS numbers differ (see
@@ -27417,87 +27498,6 @@ except Exception as _sdh_e:
 
 
 # ==============================================================================
-# KQ CONDITION ODDS (added 20 Dec 2026, moved here 29 Dec 2026)
-# QQQ's KQ condition today (same series as the KQ Condition Mix below Risk Mode) and how long it has lasted;
-#   the chance it lasts 10 / 20 / 40 days comes from every cond1 / cond3 run of the Nasdaq-100 1985-2026
-#   (docs/STUDY_20261220_BEAR_CHOP.md in backtest_fronttest). Display-only and soft-fail.
-# ==============================================================================
-_KQ_ODDS_RUNS = {   # run length (days) -> number of runs, ^NDX 1985-10 .. 2026-12
-    "cond1": {1: 136, 2: 61, 3: 37, 4: 30, 5: 24, 6: 15, 7: 16, 8: 8, 9: 13, 10: 21, 11: 18, 12: 18, 13: 15, 14: 9,
-              15: 8, 16: 5, 17: 11, 18: 4, 19: 12, 20: 3, 21: 8, 22: 4, 23: 6, 24: 4, 25: 4, 26: 2, 27: 5, 28: 2, 29: 2,
-              30: 4, 31: 2, 32: 2, 33: 1, 35: 2, 36: 3, 37: 2, 38: 2, 40: 1, 42: 3, 44: 1, 45: 1, 48: 1, 52: 2, 57: 1},
-    "cond3": {1: 70, 2: 33, 3: 16, 4: 15, 5: 9, 6: 8, 7: 9, 8: 8, 9: 9, 10: 12, 11: 15, 12: 9, 13: 10, 14: 4, 15: 13,
-              16: 11, 17: 10, 18: 15, 19: 10, 20: 11, 21: 7, 22: 3, 23: 3, 24: 3, 25: 5, 26: 2, 27: 6, 28: 3, 29: 4,
-              30: 1, 31: 4, 33: 1, 34: 2, 35: 1, 36: 2, 37: 1, 38: 1, 39: 1, 40: 1, 42: 2, 43: 2, 44: 2, 45: 1, 47: 1,
-              49: 1, 50: 2, 52: 1, 56: 1, 62: 1},
-}
-
-
-def _kq_odds(cond, days):
-    """-> ((P(lasts >= 10), P(>= 20), P(>= 40)), (P(5 / 10 / 20 more days)), median total length, runs behind it), in %,
-    given it has lasted `days`."""
-    h = _KQ_ODDS_RUNS.get(cond)
-    if not h:
-        return None
-    base = {L: n for L, n in h.items() if L >= days}
-    tot = sum(base.values())
-    if tot == 0:
-        return None
-    probs = tuple(100.0 * sum(n for L, n in base.items() if L >= t) / tot for t in (10, 20, 40))
-    more = tuple(100.0 * sum(n for L, n in base.items() if L >= days + m) / tot for m in (5, 10, 20))
-    cum, med = 0, None
-    for L in sorted(base):
-        cum += base[L]
-        if cum >= tot / 2:
-            med = L
-            break
-    return probs, more, med, tot
-
-
-try:
-    _kqo_close = _risk_env_close("QQQ")
-    if _kqo_close is None:
-        raise ValueError("QQQ data unavailable")
-    _kqo_s = _kq_condition_series(_kqo_close)
-    _kqo_cond = _kqo_s.iloc[-1]
-    _kqo_days = 0
-    for _v in reversed(_kqo_s.tolist()):
-        if _v != _kqo_cond:
-            break
-        _kqo_days += 1
-    st.markdown("---")
-    st.markdown("#### KQ condition odds (QQQ) "
-                f"<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
-                f"{pd.Timestamp(_kqo_s.index[-1]).strftime('%d %b %Y')} · from every run of the Nasdaq-100, 1985-2026</span>",
-                unsafe_allow_html=True)
-    _kqo_col = {"cond1": "#00e676", "cond2": "#FFB74D", "cond3": "#FF5252"}[_kqo_cond]
-    if _kqo_cond == "cond2":
-        st.markdown(f"<span style='color:{_kqo_col};font-weight:bold;'>cond2 · day {_kqo_days}</span> — a transition, "
-                    "not a regime: it lasts 1-4 days (8 at most), then turns into cond1 or cond3.", unsafe_allow_html=True)
-    else:
-        _kqo = _kq_odds(_kqo_cond, _kqo_days)
-        if _kqo is None:
-            raise ValueError(f"{_kqo_cond} has lasted {_kqo_days} days, longer than any run since 1985")
-        (_p10, _p20, _p40), (_m5, _m10, _m20), _kqo_med, _kqo_n = _kqo
-        _cell = lambda p, t: "reached ✓" if _kqo_days >= t else f"{p:.0f}%"
-        st.markdown(
-            f"<span style='color:{_kqo_col};font-weight:bold;'>{_kqo_cond} · day {_kqo_days}</span>"
-            f"<span style='color:#888;font-size:12px;'> · {_kqo_n} past runs lasted this long; half of them ended by day {_kqo_med}</span>",
-            unsafe_allow_html=True)
-        st.markdown(
-            "| Chance it lasts | 10+ days | 20+ days | 40+ days |\n|---|---|---|---|\n"
-            f"| {_kqo_cond}, now on day {_kqo_days} | {_cell(_p10, 10)} | {_cell(_p20, 20)} | {_cell(_p40, 40)} |\n\n"
-            "| Chance it lasts | 5 more days | 10 more days | 20 more days |\n|---|---|---|---|\n"
-            f"| from day {_kqo_days} | {_m5:.0f}% | {_m10:.0f}% | {_m20:.0f}% |")
-        st.caption("Rules of thumb: cond3 is confirmed (81 % reaches 10 days) after 5 days, cond1 after 7 (84 %). "
-                   "After about 15 days a 20-day-plus run is more likely than not (cond1 63 %, cond3 56 %). "
-                   "Only cond3 runs 40+ days often (52 % after 30 days); cond1 rarely does (33 %). "
-                   "The conditions trail price by 1-2 weeks.")
-except Exception as _kqo_e:
-    st.warning(f"KQ condition odds unavailable right now: {_kqo_e}")
-
-
-# ==============================================================================
 # THEME ANALYSIS TERMINAL (added 16 Dec 2026)
 # Ideas from The Setup Factory post "Your Theme Analysis & Market Regime Terminal
 # Is Ready" (16 Dec 2026), built for every INDUSTRIES group and for the whole
@@ -29103,7 +29103,7 @@ try:
         st.warning(f"SetupAlpha MR block list: group not found in INDUSTRIES: {', '.join(_samr_no_group)}")
     _samr_day, _samr_set, _samr_ex, _samr_st, _samr_n, _samr_spy = _samr_scan(_samr_dfs, _samr_key)
     _samr_ok = _samr_spy < 50
-    st.markdown("---")
+    #st.markdown("---")
     st.markdown("<div style='font-size:1.5rem;font-weight:600;margin:12px 0 4px;'>SetupAlpha MR (RSI2 + Bollinger limit) "
                 "<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
                 f"{_samr_day.strftime('%d %b %Y')} · 10 slots × 10 % · during market hours this bar is not final</span></div>",
@@ -29131,11 +29131,11 @@ try:
         if _samr_st:
             st.markdown(_samr_badges([(s, f"RSI2 {r:.0f} · {(cl / en - 1) * 100:+.1f}%") for s, en, cl, r in _samr_st],
                                      "#FF5252", "#3a0f0f", "#FF8A80"), unsafe_allow_html=True)
-    st.caption("Setups are ranked by Close / Close[200] (#1 = highest): with 10 slots, place limits for the best-ranked ones "
-               "your free slots allow, 10 % of the account each; most limits do not fill. Exit and stop use each stock's own "
-               "paper position (filled where the backtest would fill); if you hold it at a different price, use your own "
-               "entry for the stop (a close more than 10 % below it). Prices are not dividend-adjusted, as on TradingView "
-               f"and in the backtest. Drug makers and biotech are left out ({len(_SAMR_BLOCKED)} stocks), except an allow list.")
+    # st.caption("Setups are ranked by Close / Close[200] (#1 = highest): with 10 slots, place limits for the best-ranked ones "
+    #            "your free slots allow, 10 % of the account each; most limits do not fill. Exit and stop use each stock's own "
+    #            "paper position (filled where the backtest would fill); if you hold it at a different price, use your own "
+    #            "entry for the stop (a close more than 10 % below it). Prices are not dividend-adjusted, as on TradingView "
+    #            f"and in the backtest. Drug makers and biotech are left out ({len(_SAMR_BLOCKED)} stocks), except an allow list.")
     timed("save_setupalpha_mr_setups_to_public_repo", _samr_persist, _samr_day, _samr_set, _samr_n, _samr_spy)
 except Exception as _samr_e:
     st.warning(f"SetupAlpha MR badges unavailable right now: {_samr_e}")
@@ -29192,6 +29192,7 @@ try:
                      ("<span style='color:#ffd600;'>SPY is choppy (box lit): this is the strategy to use</span>"
                       if _dip_chop["on"] else
                       "<span style='color:#888;'>SPY is not in a box: breakout strategies are fine, this list is optional</span>"))
+    st.markdown("---")
     st.markdown("<div style='font-size:1.5rem;font-weight:600;margin:12px 0 4px;'>Choppy market: RSI(2) dip buys "
                 "<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
                 f"{pd.Timestamp(_dip_last).strftime('%d %b %Y')} · close &gt; $20, $vol ≥ $20M, close &gt; 200 SMA, "

@@ -35,7 +35,8 @@ import traceback
 import requests
 from playwright.sync_api import sync_playwright
 import io
-from datetime import date
+import json
+from datetime import date, datetime, timedelta, timezone
 from PIL import Image
 import re
 
@@ -52,12 +53,21 @@ TV_CHART_URL = os.environ.get("TRADINGVIEW_CHART_URL")
 TV_LOGIN_TIMEOUT_MS = 30000
 TV_CHART_SETTLE_SECONDS = 10
 
-# Polymarket "AI bubble burst by...?" event (the most-traded AI bubble
-# market). Each run picks the event's OPEN market with the highest volume,
-# so when "AI bubble burst in 2026?" resolves it rolls to the next one
-# automatically. The fallback slug is used if the API lookup fails.
-POLYMARKET_EVENT_SLUG    = "ai-bubble-burst-by"
-POLYMARKET_FALLBACK_SLUG = "ai-industry-downturn-by-december-31-2026-857"
+# Polymarket: each run picks the most traded (last 7 days) open question about
+# the stock market as a whole. The topic lists are tried in order: Fed / rates
+# is only used when no stock market question is open, because its volume is so
+# high that it would win every day. Matched against the event title.
+POLYMARKET_TAGS = ["stocks", "finance", "economy"]
+POLYMARKET_TOPICS = [
+    re.compile(r"S&P|\bSPX\b|\bSPY\b|Nasdaq|\bNDX\b|\bQQQ\b|Dow Jones|Russell 2000|\bVIX\b|stock market|bear market"
+               r"|market crash|circuit breaker|recession|AI bubble", re.I),
+    re.compile(r"\bFed\b|rate (cut|hike)", re.I),
+]
+POLYMARKET_MIN_DAYS_LEFT = 7             # skips questions about to end (and the daily up / down ones)
+POLYMARKET_CHANCE_RANGE  = (0.03, 0.97)  # outside this the question is as good as decided
+# Used if the API lookup fails; runs until 31 Dec 2027.
+POLYMARKET_FALLBACK = ("nyse-marketwide-circuit-breaker-by-december-31-2027",
+                       "NYSE marketwide circuit breaker by December 31?")
 POLYMARKET_SETTLE_SECONDS = 4
 
 VIEWPORT_WIDTH  = 1600
@@ -1006,32 +1016,50 @@ def capture_and_send_tradingview(browser):
             pass
 
 
-def _pick_polymarket_market_slug():
-    """Open market with the highest volume in the AI bubble event."""
+def _polymarket_usable(market):
+    """Open, not about to end, and not as good as decided."""
     try:
-        resp = requests.get("https://gamma-api.polymarket.com/events",
-                            params={"slug": POLYMARKET_EVENT_SLUG}, timeout=20)
-        resp.raise_for_status()
-        markets = [m for m in resp.json()[0].get("markets", [])
-                   if m.get("active") and not m.get("closed")]
+        end = datetime.fromisoformat(market["endDate"].replace("Z", "+00:00"))
+        chance = float(json.loads(market["outcomePrices"])[0])
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+        return False
+    low, high = POLYMARKET_CHANCE_RANGE
+    return bool(market.get("active") and not market.get("closed") and low <= chance <= high
+                and end - datetime.now(timezone.utc) >= timedelta(days=POLYMARKET_MIN_DAYS_LEFT))
+
+
+def _pick_polymarket_market():
+    """(slug, question) of the most traded usable market, see POLYMARKET_TOPICS."""
+    events = {}
+    for tag in POLYMARKET_TAGS:
+        try:
+            resp = requests.get("https://gamma-api.polymarket.com/events", timeout=20,
+                                params={"tag_slug": tag, "active": "true", "closed": "false",
+                                        "order": "volume1wk", "ascending": "false", "limit": 100})
+            resp.raise_for_status()
+            events.update((e["slug"], e) for e in resp.json())
+        except Exception as e:
+            print(f"Polymarket lookup of '{tag}' failed: {e}")
+    for topic in POLYMARKET_TOPICS:
+        markets = [m for e in events.values() if topic.search(e.get("title") or "")
+                   for m in e.get("markets") or [] if _polymarket_usable(m)]
         if markets:
-            best = max(markets, key=lambda m: float(m.get("volume") or 0))
-            print(f"Polymarket: picked '{best.get('question')}' ({best['slug']})")
-            return best["slug"]
-    except Exception as e:
-        print(f"Polymarket market lookup failed: {e} -- using fallback slug.")
-    return POLYMARKET_FALLBACK_SLUG
+            best = max(markets, key=lambda m: float(m.get("volume1wk") or 0))
+            print(f"Polymarket: picked '{best['question']}' ({best['slug']})")
+            return best["slug"], best["question"]
+    print("Polymarket: no matching market found -- using the fallback.")
+    return POLYMARKET_FALLBACK
 
 
 def capture_and_send_polymarket(browser):
     """
     Screenshot Polymarket's official embed card (title, % chance, price
-    chart, volume) for the AI bubble market and send it as its own photo.
+    chart, volume) for the picked market and send it as its own photo.
     The embed has no login/bot wall, unlike polymarket.com itself.
     """
-    page = None
+    page, question = None, "stock market topic"
     try:
-        slug = _pick_polymarket_market_slug()
+        slug, question = _pick_polymarket_market()
         url = (f"https://embed.polymarket.com/market.html?market={slug}"
                f"&features=volume,chart&theme=light")
         page = browser.new_page(viewport={"width": 600, "height": 500},
@@ -1041,11 +1069,11 @@ def capture_and_send_polymarket(browser):
         card.wait_for(state="visible", timeout=20000)
         time.sleep(POLYMARKET_SETTLE_SECONDS)  # let the chart line draw
         img_bytes = card.screenshot()
-        send_photo(img_bytes, "Polymarket: AI bubble burst")
+        send_photo(img_bytes, f"Polymarket: {question}")
     except Exception as e:
         print(f"Polymarket screenshot failed: {e} -- capturing current page as a fallback.")
         if page is not None:
-            _safe_fallback_screenshot(page, "Polymarket: AI bubble burst (fallback)")
+            _safe_fallback_screenshot(page, f"Polymarket: {question} (fallback)")
     finally:
         if page is not None:
             try:
@@ -1237,7 +1265,7 @@ def run():
         else:
             print("Global cutoff reached -- skipping TradingView screenshot.")
 
-        # Last screenshot: Polymarket AI bubble market. Small and fast, so
+        # Last screenshot: Polymarket stock market topic. Small and fast, so
         # only skip it if we're truly out of time.
         if deadline.remaining() > 30:
             capture_and_send_polymarket(browser)
