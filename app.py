@@ -30884,8 +30884,8 @@ XTK_ACCOUNTS = {     # handle: numeric X user id
     "Venu_7_": 1514620454723633155, "TedHZhang": 776162618792869888, "ShakePryzby1": 1867346781010558976,
     "oratnek_ill": 1528313408214679556, "BigWaveChartist": 1753953866079518720, "AmeetRai": 780447737321893888,
     "RealSimpleAriel": 1251941901101662213, "RossHaber": 740636984, "LoneStockTrader": 780035775672913920,
-    "traderwillhu": 1714331749092585472, "NickDrendel": 1211164987084795906, "alphacharts365": 886220179851665408,
-    "i_managed_risk": 1867938943867723776, "thesetupfactory": 840576835746451457, "NickSchmidt": 953625003802718208,
+    "traderwillhu": 1714331749092585472, "NickDrendel": 1211164987084795906,
+    "i_managed_risk": 1867938943867723776, "NickSchmidt": 953625003802718208,
     "markminervini": 105353526, "ohiain": 1262999631002304513, "ChartsLector": 1741459921152180225,
     "801010athlete": 810614166, "1ChartMaster": 1395490600825331712, "anandragn": 166878441, "CFlanders7": 1707775190,
     "JLawStock": 1236570962729906178, "ZaStocks": 1343351540166369280, "BlogJulianKomar": 1144984532,
@@ -30894,6 +30894,15 @@ XTK_ACCOUNTS = {     # handle: numeric X user id
     "ETFbreakouts": 1090716688306163713, "TMLitalia": 1316425147772014593, "dennisc230": 2993568301,
     "Deepvue": 1197098022355779584,
 }
+# Read after everybody above (accounts are read in this order), so these are the ones left out when the API limit or the
+# time budget is hit. They count like the others, but the "enough accounts read" checks do not wait for them.
+XTK_LAST = {
+    "artisanwill12": 1280529212823220231, "Ollie_AllCaps": 4813725252, "thesetupfactory": 840576835746451457,
+    "jbulltard1": 1703886136685244416, "alphacharts365": 886220179851665408, "FelipeGuirao": 1501601536643932167,
+    "TheoGustincic": 1478812778043428871, "TSDR_Trading": 1428534232108961794, "bluechipdaily": 1064700308,
+    "gmorton512": 2674469095,
+}
+XTK_ACCOUNTS.update(XTK_LAST)
 XTK_MIN_PEOPLE = 3              # a ticker is listed when at least this many different people named it
 XTK_WINDOW = 7                  # days
 XTK_BACKFILL_DAYS = 28          # how far back the first run reads
@@ -31299,6 +31308,9 @@ def _xtk_render():
     def _read(days, cov):                       # accounts read on every one of these days
         return set.intersection(*(cov.get(d, set()) for d in days))
 
+    def _enough(accounts, share):               # share of the main accounts; those in XTK_LAST may be missing
+        return len(set(accounts) - set(XTK_LAST)) >= share * (n_acc - len(XTK_LAST))
+
     def _people(data, col="posts"):             # {ticker: number of people}
         return data[data[col] > 0].groupby("ticker")["who"].nunique()
     cur_d = _days(today, XTK_WINDOW)
@@ -31308,9 +31320,9 @@ def _xtk_render():
     # Like for like: the same people, and all posts only when all posts were read in both weeks,
     # otherwise posts with an image in both. (A full week against an image-only week would look like cooling.)
     same, col = _read(now_d + prev_d, cover_full), "full"
-    if len(same) < 0.9 * n_acc:
+    if not _enough(same, 0.9):
         same, col = _read(now_d + prev_d, cover), "img"
-    cmp_ok = len(same) >= 0.8 * n_acc
+    cmp_ok = _enough(same, 0.8)
     now_s, prev_s = (df[df["day"].isin(d) & df["who"].isin(same)] for d in (now_d, prev_d))
     now_p, was_p = _people(now_s, col), _people(prev_s, col)
 
@@ -31360,7 +31372,7 @@ def _xtk_render():
                    + (f" (⚠️ no ranks on this run from: {', '.join(no_rank)})" if no_rank else ""))
         st.plotly_chart(fig, width="stretch", key="xtk_top")
         _xtk_photo_row(list(top["ticker"].head(25)))           # most named first
-    elif len(read_any) >= 0.8 * n_acc:
+    elif _enough(read_any, 0.8):
         st.info(f"No ticker was named by {XTK_MIN_PEOPLE} or more people in the last 7 days.")
     else:
         st.info(f"Only {len(read_any)} of {n_acc} accounts read so far: too few for a list.")
@@ -31368,7 +31380,7 @@ def _xtk_render():
     # 3. over time (one kind of count for the whole chart, same reason as above)
     days = [d for d in _days(today, span) if cover.get(d)]
     t_cov, t_col = cover_full, "full"
-    if any(len(cover_full.get(d, ())) < 0.9 * n_acc for d in days):
+    if any(not _enough(cover_full.get(d, ()), 0.9) for d in days):
         t_cov, t_col = cover, "img"
     kind = "" if t_col == "full" else ", posts with an image"
     complete = [len(t_cov[d]) >= 0.9 * n_acc and d != today.isoformat() for d in days]
@@ -31380,7 +31392,7 @@ def _xtk_render():
     trail = []
     for d in days:
         w = _days(datetime.date.fromisoformat(d), XTK_WINDOW)
-        if d != today.isoformat() and all(len(t_cov.get(x, ())) >= 0.8 * n_acc for x in w):
+        if d != today.isoformat() and all(_enough(t_cov.get(x, ()), 0.8) for x in w):
             trail.append((d, int((_people(df[df["day"].isin(w)], t_col) >= XTK_MIN_PEOPLE).sum())))
     g1, g2 = st.columns(2)
     with g1:
