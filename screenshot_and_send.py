@@ -58,10 +58,10 @@ TV_CHART_SETTLE_SECONDS = 10
 # the stock market as a whole. The topic lists are tried in order: Fed / rates
 # is only used when no stock market question is open, because its volume is so
 # high that it would win every day. Matched against the event title.
-POLYMARKET_TAGS = ["stocks", "finance", "economy"]
+POLYMARKET_TAGS = ["stocks", "finance", "economy", "ai"]
 POLYMARKET_TOPICS = [
     re.compile(r"S&P|\bSPX\b|\bSPY\b|Nasdaq|\bNDX\b|\bQQQ\b|Dow Jones|Russell 2000|\bVIX\b|stock market|bear market"
-               r"|market crash|circuit breaker|recession|AI bubble", re.I),
+               r"|market crash|circuit breaker|recession|AI bubble|AI model", re.I),
     re.compile(r"\bFed\b|rate (cut|hike)", re.I),
 ]
 POLYMARKET_MIN_DAYS_LEFT = 7             # skips questions about to end (and the daily up / down ones)
