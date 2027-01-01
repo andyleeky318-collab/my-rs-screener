@@ -6877,6 +6877,10 @@ except Exception as _nht_e:
     st.warning(f"New Highs / New Lows by Theme unavailable right now: {type(_nht_e).__name__}: {str(_nht_e)[:150]}")
 
 
+# Spot for the two group candle charts ("... as one chart"). They are filled near the bottom of this file, because the
+# second one needs the Rank-Then-Blend table, which comes later.
+_grpc_slot = st.container()
+
 st.markdown("---")
 
 #st.markdown("#### 📊 Industry RS Quadrant Map (Weekly vs Monthly)")
@@ -12444,6 +12448,10 @@ def compute_character_shift(stocks_list, ticker_dfs, benchmark_df_input):
         sorted(down_today), sorted(down_yest), down_score_map, down_delta_map, down_hist,
     )
 
+# Spot for SPY RSI(2) and the choppy-market RSI(2) dip list. Both are filled near the bottom of this file, because the
+# dip list needs the SetupAlpha MR prices and the SPY choppy box, which come later.
+_rsi2_slot = st.container()
+
 # ── Render section — append at the very bottom of the dashboard ────────────
 st.markdown("---")
 
@@ -17196,6 +17204,10 @@ def render_weekly_earnings_grid(df, monday, friday, gold_tickers=None):
     st.markdown(grid_html, unsafe_allow_html=True)
 
 
+# Spot for "Tickers named on X". It is filled near the bottom of this file, because its red borders need the
+# Rank-Then-Blend table, which comes later.
+_xtk_slot = st.container()
+
 # ── Display block (replaces the old earnings_df section) ────────────────────
 st.markdown("---")
 
@@ -19258,7 +19270,7 @@ with below50_col1:
 # Rules tested in backtest_fronttest (docs/STUDY_20261220_BEAR_CHOP.md, docs/search/oversold_rally_study.py).
 # Chop: SPY over the last 40 closes: high-low range <= 10 %, Kaufman efficiency ratio |C - C[40]| / sum |dC|
 #   <= 0.25, and the close visited both the top 20 % and the bottom 20 % of the range. Breakout strategies are
-#   off while it is lit; buy RSI(2) dips instead (list at the bottom of the page). A close more than 0.5 ATR(14)
+#   off while it is lit; buy RSI(2) dips instead (list above Breakup of Character). A close more than 0.5 ATR(14)
 #   outside the box ends it.
 # Oversold rally (washout): all 4 of: SPY or QQQ ATR Multiple <= -3 (the ATR Multiple boxes' formula), >= 80 %
 #   of stocks below their 50 SMA, the median stock >= 8 % below its 50 SMA, >= 80 % of stocks below their
@@ -19388,7 +19400,7 @@ try:
             [f"range {_mkt_chop['range']:.1f}% (≤ 10) {_mkt_ck(_mkt_chop['range'] <= 10)} · "
              f"ER {_mkt_chop['er']:.2f} (≤ 0.25) {_mkt_ck(_mkt_chop['er'] <= 0.25)} · "
              f"top {_mkt_ck(_mkt_chop['top'])} bottom {_mkt_ck(_mkt_chop['bot'])}",
-             (f"<b>Breakouts off</b> · buy RSI(2) dips (list at the bottom). Box ends on a close "
+             (f"<b>Breakouts off</b> · buy RSI(2) dips (list above Breakup of Character). Box ends on a close "
               f"&gt; {_mkt_chop['up']:.2f} or &lt; {_mkt_chop['dn']:.2f}") if _mkt_chop["on"]
              else ("Breakouts off while lit · " + _mkt_chop_last).rstrip(" ·")],
             _mkt_chop["on"], ("#3a3200", "#ffd600", "#ffea00")), unsafe_allow_html=True)
@@ -28927,30 +28939,31 @@ def _spyrsi_rsi(close, period=2):
     return rsi.where(up.notna() & down.notna())
 
 
-try:
-    _spyrsi = _spyrsi_rsi(_spyrsi_close()).dropna().iloc[-60:]
-    if len(_spyrsi) < 60:
-        raise ValueError(f"only {len(_spyrsi)} days of SPY RSI")
-    _spyrsi_pct = float((_spyrsi < 50).mean() * 100)
-    _spyrsi_c = "#00e676" if _spyrsi_pct > 50 else "#FF6B6B"
-    st.markdown("---")
-    st.markdown("#### SPY RSI(2) "
-                f"<span style='color:{_spyrsi_c};'>({_spyrsi_pct:.0f}% below 50)</span> "
-                "<span style='color:#888;font-size:12px;font-weight:normal;'>last 60 trading days · "
-                f"latest {_spyrsi.iloc[-1]:.1f}</span>", unsafe_allow_html=True)
-    _spyrsi_fig = go.Figure(go.Scatter(x=_spyrsi.index, y=_spyrsi, name="RSI(2)",
-                                       line=dict(color="#378ADD", width=1.6)))
-    _spyrsi_fig.add_hline(y=50, line=dict(color="#FFD54F", width=1, dash="dash"))
-    _spyrsi_fig.update_layout(
-        height=240, margin=dict(l=20, r=20, t=10, b=20), showlegend=False,
-        plot_bgcolor="rgba(20,22,30,1)", paper_bgcolor="rgba(13,17,23,0)", font=dict(color="#cccccc"),
-        xaxis=dict(showgrid=False, tickfont=dict(size=9, color="#888888")),
-        yaxis=dict(range=[0, 100], showgrid=True, gridcolor="rgba(120,120,120,0.15)",
-                   tickfont=dict(color="#888888")),
-    )
-    st.plotly_chart(_spyrsi_fig, width="stretch", key="spyrsi_fig")
-except Exception as _spyrsi_e:
-    st.warning(f"SPY RSI(2) unavailable right now: {_spyrsi_e}")
+with _rsi2_slot:                       # shown above Breakup of Character (1 Jan 2027), not here
+    try:
+        _spyrsi = _spyrsi_rsi(_spyrsi_close()).dropna().iloc[-60:]
+        if len(_spyrsi) < 60:
+            raise ValueError(f"only {len(_spyrsi)} days of SPY RSI")
+        _spyrsi_pct = float((_spyrsi < 50).mean() * 100)
+        _spyrsi_c = "#00e676" if _spyrsi_pct > 50 else "#FF6B6B"
+        st.markdown("---")
+        st.markdown("#### SPY RSI(2) "
+                    f"<span style='color:{_spyrsi_c};'>({_spyrsi_pct:.0f}% below 50)</span> "
+                    "<span style='color:#888;font-size:12px;font-weight:normal;'>last 60 trading days · "
+                    f"latest {_spyrsi.iloc[-1]:.1f}</span>", unsafe_allow_html=True)
+        _spyrsi_fig = go.Figure(go.Scatter(x=_spyrsi.index, y=_spyrsi, name="RSI(2)",
+                                           line=dict(color="#378ADD", width=1.6)))
+        _spyrsi_fig.add_hline(y=50, line=dict(color="#FFD54F", width=1, dash="dash"))
+        _spyrsi_fig.update_layout(
+            height=240, margin=dict(l=20, r=20, t=10, b=20), showlegend=False,
+            plot_bgcolor="rgba(20,22,30,1)", paper_bgcolor="rgba(13,17,23,0)", font=dict(color="#cccccc"),
+            xaxis=dict(showgrid=False, tickfont=dict(size=9, color="#888888")),
+            yaxis=dict(range=[0, 100], showgrid=True, gridcolor="rgba(120,120,120,0.15)",
+                       tickfont=dict(color="#888888")),
+        )
+        st.plotly_chart(_spyrsi_fig, width="stretch", key="spyrsi_fig")
+    except Exception as _spyrsi_e:
+        st.warning(f"SPY RSI(2) unavailable right now: {_spyrsi_e}")
 
 # ==============================================================================
 # SetupAlpha MR (RSI2 + Bollinger limit) — setup / exit / stop ticker badges
@@ -29245,7 +29258,7 @@ try:
         st.warning(f"SetupAlpha MR block list: group not found in INDUSTRIES: {', '.join(_samr_no_group)}")
     _samr_day, _samr_set, _samr_ex, _samr_st, _samr_n, _samr_spy = _samr_scan(_samr_dfs, _samr_key)
     _samr_ok = _samr_spy < 50
-    #st.markdown("---")
+    st.markdown("---")
     st.markdown("<div style='font-size:1.5rem;font-weight:600;margin:12px 0 4px;'>SetupAlpha MR (RSI2 + Bollinger limit) "
                 "<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
                 f"{_samr_day.strftime('%d %b %Y')} · 10 slots × 10 % · during market hours this bar is not final</span></div>",
@@ -29324,45 +29337,46 @@ def _dip_scan(dfs, etfs):
     return last, buys, holds, sells
 
 
-try:
-    _dip_dfs = globals().get("_samr_dfs")
-    if not _dip_dfs:
-        _dip_dfs = _samr_download(tuple(sorted({t for t in KNOWN_STOCKS if t not in _SAMR_ETFS} | {"SPY", "QQQ"})))
-    _dip_last, _dip_buys, _dip_holds, _dip_sells = _dip_scan(_dip_dfs, _SAMR_ETFS)
-    _dip_chop = globals().get("_mkt_chop")
-    _dip_chop_txt = ("" if not _dip_chop else
-                     ("<span style='color:#ffd600;'>SPY is choppy (box lit): this is the strategy to use</span>"
-                      if _dip_chop["on"] else
-                      "<span style='color:#888;'>SPY is not in a box: breakout strategies are fine, this list is optional</span>"))
-    st.markdown("---")
-    st.markdown("<div style='font-size:1.5rem;font-weight:600;margin:12px 0 4px;'>Choppy market: RSI(2) dip buys "
-                "<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
-                f"{pd.Timestamp(_dip_last).strftime('%d %b %Y')} · close &gt; $20, $vol ≥ $20M, close &gt; 200 SMA, "
-                f"RSI(2) &lt; 10; sell on a close &gt; 5 SMA</span></div>"
-                f"<div style='font-size:14px;margin:0 0 4px;'>{_dip_chop_txt}</div>", unsafe_allow_html=True)
-    with st.container(key="dip_rows"):
-        render_section_header_with_copy(
-            lambda: st.markdown(f"**Buy at tomorrow's open ({len(_dip_buys)})**"), [x[0] for x in _dip_buys])
-        if _dip_buys:
-            st.markdown(_samr_badges([(s, f"RSI2 {r:.0f} · {cl:.2f} · ${dv:,.0f}M") for s, cl, r, dv in _dip_buys],
-                                     "#FFD600", "#3a3200", "#FFEA00"), unsafe_allow_html=True)
-        render_section_header_with_copy(
-            lambda: st.markdown(f"**Sell at tomorrow's open: closed above the 5 SMA ({len(_dip_sells)})**"),
-            [x[0] for x in _dip_sells])
-        if _dip_sells:
-            st.markdown(_samr_badges([(s, f"{(cl / en - 1) * 100:+.1f}% · {d}d") for s, en, cl, d in _dip_sells],
-                                     "#00C853", "#0f2d1a", "#69F0AE"), unsafe_allow_html=True)
-        render_section_header_with_copy(
-            lambda: st.markdown(f"**Holding: not above the 5 SMA yet ({len(_dip_holds)})**"), [x[0] for x in _dip_holds])
-        if _dip_holds:
-            st.markdown(_samr_badges([(s, f"since {pd.Timestamp(d).strftime('%d %b')} · {(cl / en - 1) * 100:+.1f}%")
-                                      for s, d, en, cl in _dip_holds],
-                                     "#90A4AE", "#1e2a30", "#CFD8DC"), unsafe_allow_html=True)
-    st.caption("Index-level test (SPY 2018-2026): 68 % winners, about +0.5 % per trade, in the market about 1 day in 8. "
-               "Positions here are this list's own paper trades (bought at the open after the setup), not your account. "
-               "Prices are not dividend-adjusted, as on TradingView.")
-except Exception as _dip_e:
-    st.warning(f"RSI(2) dip list unavailable right now: {_dip_e}")
+with _rsi2_slot:                       # shown above Breakup of Character, below SPY RSI(2) (1 Jan 2027), not here
+    try:
+        _dip_dfs = globals().get("_samr_dfs")
+        if not _dip_dfs:
+            _dip_dfs = _samr_download(tuple(sorted({t for t in KNOWN_STOCKS if t not in _SAMR_ETFS} | {"SPY", "QQQ"})))
+        _dip_last, _dip_buys, _dip_holds, _dip_sells = _dip_scan(_dip_dfs, _SAMR_ETFS)
+        _dip_chop = globals().get("_mkt_chop")
+        _dip_chop_txt = ("" if not _dip_chop else
+                         ("<span style='color:#ffd600;'>SPY is choppy (box lit): this is the strategy to use</span>"
+                          if _dip_chop["on"] else
+                          "<span style='color:#888;'>SPY is not in a box: breakout strategies are fine, this list is optional</span>"))
+        st.markdown("---")
+        st.markdown("<div style='font-size:1.5rem;font-weight:600;margin:12px 0 4px;'>Choppy market: RSI(2) dip buys "
+                    "<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
+                    f"{pd.Timestamp(_dip_last).strftime('%d %b %Y')} · close &gt; $20, $vol ≥ $20M, close &gt; 200 SMA, "
+                    f"RSI(2) &lt; 10; sell on a close &gt; 5 SMA</span></div>"
+                    f"<div style='font-size:14px;margin:0 0 4px;'>{_dip_chop_txt}</div>", unsafe_allow_html=True)
+        with st.container(key="dip_rows"):
+            render_section_header_with_copy(
+                lambda: st.markdown(f"**Buy at tomorrow's open ({len(_dip_buys)})**"), [x[0] for x in _dip_buys])
+            if _dip_buys:
+                st.markdown(_samr_badges([(s, f"RSI2 {r:.0f} · {cl:.2f} · ${dv:,.0f}M") for s, cl, r, dv in _dip_buys],
+                                         "#FFD600", "#3a3200", "#FFEA00"), unsafe_allow_html=True)
+            render_section_header_with_copy(
+                lambda: st.markdown(f"**Sell at tomorrow's open: closed above the 5 SMA ({len(_dip_sells)})**"),
+                [x[0] for x in _dip_sells])
+            if _dip_sells:
+                st.markdown(_samr_badges([(s, f"{(cl / en - 1) * 100:+.1f}% · {d}d") for s, en, cl, d in _dip_sells],
+                                         "#00C853", "#0f2d1a", "#69F0AE"), unsafe_allow_html=True)
+            render_section_header_with_copy(
+                lambda: st.markdown(f"**Holding: not above the 5 SMA yet ({len(_dip_holds)})**"), [x[0] for x in _dip_holds])
+            if _dip_holds:
+                st.markdown(_samr_badges([(s, f"since {pd.Timestamp(d).strftime('%d %b')} · {(cl / en - 1) * 100:+.1f}%")
+                                          for s, d, en, cl in _dip_holds],
+                                         "#90A4AE", "#1e2a30", "#CFD8DC"), unsafe_allow_html=True)
+        st.caption("Index-level test (SPY 2018-2026): 68 % winners, about +0.5 % per trade, in the market about 1 day in 8. "
+                   "Positions here are this list's own paper trades (bought at the open after the setup), not your account. "
+                   "Prices are not dividend-adjusted, as on TradingView.")
+    except Exception as _dip_e:
+        st.warning(f"RSI(2) dip list unavailable right now: {_dip_e}")
 
 # ==============================================================================
 # 🧠 AI MARKET VERDICT — TODAY + WEEK-OVER-WEEK (added 20 Dec 2026)
@@ -31010,13 +31024,14 @@ def _grpc_render(group, label, key):
                + " Highs and lows of the members are averaged, so the wicks are slightly longer than those of a real basket.")
 
 
-for _grpc_table, _grpc_label, _grpc_key in (("df_main", "Industry RS", "grpc_fig_main"),
-                                            ("_nrs_df", "Rank-Then-Blend", "grpc_fig_rtb")):
-    st.markdown("---")
-    try:
-        _grpc_render(_grpc_top_group(_grpc_table), _grpc_label, _grpc_key)
-    except Exception as _grpc_e:
-        st.warning(f"Top group as one chart · #1 {_grpc_label} unavailable right now: {type(_grpc_e).__name__}: {str(_grpc_e)[:150]}")
+with _grpc_slot:                       # shown above the Weekly vs Monthly RS quadrant (1 Jan 2027), not here
+    for _grpc_table, _grpc_label, _grpc_key in (("df_main", "Industry RS", "grpc_fig_main"),
+                                                ("_nrs_df", "Rank-Then-Blend", "grpc_fig_rtb")):
+        st.markdown("---")
+        try:
+            _grpc_render(_grpc_top_group(_grpc_table), _grpc_label, _grpc_key)
+        except Exception as _grpc_e:
+            st.warning(f"Top group as one chart · #1 {_grpc_label} unavailable right now: {type(_grpc_e).__name__}: {str(_grpc_e)[:150]}")
 
 # ==============================================================================
 # X TICKER TRACKER — which tickers the followed traders name on X (added 29 Dec 2026)
@@ -31613,16 +31628,17 @@ def _xtk_render():
         + (f" No ticker named this week by: {', '.join(quiet)}." if quiet else ""))
 
 
-st.markdown("---")
-st.markdown(f"#### 🐦 Tickers named on X <span style='color:#888;font-size:12px;'>by at least {XTK_MIN_PEOPLE} of {len(XTK_ACCOUNTS)} "
-            f"followed traders in the last {XTK_WINDOW} days · FxTwitter API</span>", unsafe_allow_html=True)
-try:
-    _XTK_TOP = {_XTK_ALIAS.get(t, t).replace("-", "."): g for t, g in _tml_top_groups().items()}
-    _xtk_start(_xtk_state(), _ivx_repo_cfg())
-    # own fragment: it refreshes itself while the reader runs, without rerunning the whole page
-    st.fragment(_xtk_render, run_every=15 if _xtk_state()["running"] else None)()
-except Exception as _xtk_e:
-    st.warning(f"X ticker tracker unavailable right now: {type(_xtk_e).__name__}: {str(_xtk_e)[:150]}")
+with _xtk_slot:                        # shown above Upcoming Earnings (1 Jan 2027), not here
+    st.markdown("---")
+    st.markdown(f"#### 🐦 Tickers named on X <span style='color:#888;font-size:12px;'>by at least {XTK_MIN_PEOPLE} of {len(XTK_ACCOUNTS)} "
+                f"followed traders in the last {XTK_WINDOW} days · FxTwitter API</span>", unsafe_allow_html=True)
+    try:
+        _XTK_TOP = {_XTK_ALIAS.get(t, t).replace("-", "."): g for t, g in _tml_top_groups().items()}
+        _xtk_start(_xtk_state(), _ivx_repo_cfg())
+        # own fragment: it refreshes itself while the reader runs, without rerunning the whole page
+        st.fragment(_xtk_render, run_every=15 if _xtk_state()["running"] else None)()
+    except Exception as _xtk_e:
+        st.warning(f"X ticker tracker unavailable right now: {type(_xtk_e).__name__}: {str(_xtk_e)[:150]}")
 
 # ==============================================================================
 # TML ALERT (added 29 Dec 2026) - the stocks for which the 'TML' alertcondition of the KY script (tv_pine_script_1230) is true:
@@ -31727,7 +31743,7 @@ with _tml_slot:                        # shown above PPP = Opportunity (1 Jan 20
         _tml_groups = _tml_top_groups()
         _ns4_header("🎖 TML Alert (TV 1230)", [r["ticker"] for r in _tml_rows],
                     f"Leader or TML with RS 90+, $20+, $50M+ volume, ADR 2.95-8.05%, above 50 & 200 SMA · red glow = group in the top {TML_TOP_GROUPS} "
-                    f"of either industry RS table ({sum(r['ticker'] in _tml_groups for r in _tml_rows)}) · A to Z, hover for the RS")
+                    f"of either industry RS table ({sum(r['ticker'] in _tml_groups for r in _tml_rows)}) · A to Z")
         if _tml_rows:
             st.markdown('<div style="line-height:2.3;">' + "".join(
                 f'<div class="ticker-badge" style="margin:2px 6px;{TML_GLOW if r["ticker"] in _tml_groups else ""}" title="'

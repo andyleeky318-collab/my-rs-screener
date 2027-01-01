@@ -155,6 +155,7 @@ SECTION_KEYWORDS = [
     #"Setup =",
     "Distribution Cluster [",
     "New Highs / New Lows by Theme",
+    "as one chart",                         # group candle chart (GROUP_CHART_NAME in app.py)
     "Weekly vs Monthly",
     "Stages",
     #"Market Regime",
@@ -177,6 +178,7 @@ SECTION_KEYWORDS = [
     "Volatility = ",
     "Value Trap = ",
     #"First Pullback After New High",
+    "SPY RSI(2)",
     "Breakup of Character",
     "Breakdown of Character",
     "Biggest Move Today",
@@ -189,6 +191,8 @@ SECTION_KEYWORDS = [
     "Gap Tracker",
     "Quant Sentiment",
     #"Setup Quality",
+    "Tickers named on X",
+    "Ticker mentions per day", #TBR
     "Upcoming Earnings",
     "Relative Rotation Graph",
     "Sector Strength Heatmap",
@@ -219,13 +223,9 @@ SECTION_KEYWORDS = [
     "Theme to analyse",
     "SetupFactory - Breadth Tiers & Risk-On Ratios",
     "SetupFactory - Regime Score, Dispersion & Titanic Warning",
-    "SPY RSI(2)",
     "AI Market Verdict",
     #"Holding: not above the 5 SMA yet",
     #"KQ condition odds",
-    "as one chart",                         # group candle chart (GROUP_CHART_NAME in app.py)
-    "Tickers named on X",
-    "Ticker mentions per day", #TBR
     #"TML Alert (TV 1230)",
     "Test Time",
     "Asia Themes vs Top US Industry Groups",
