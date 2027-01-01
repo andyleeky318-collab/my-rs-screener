@@ -155,6 +155,7 @@ SECTION_KEYWORDS = [
     #"Setup =",
     "Distribution Cluster [",
     "New Highs / New Lows by Theme",
+    "Rank-Then-Blend Comp RS",
     "as one chart",                         # group candle chart (GROUP_CHART_NAME in app.py)
     "Weekly vs Monthly",
     "Stages",
@@ -203,7 +204,6 @@ SECTION_KEYWORDS = [
     "Market Internal",
     "Correction Tracker",
     "Risk Mode",
-    "Rank-Then-Blend Comp RS",
     #"Healthy Pullback vs Deterioration",
     #"Breakout Health (",
     "Lazy Exposure",

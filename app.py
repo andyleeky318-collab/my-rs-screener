@@ -6877,6 +6877,9 @@ except Exception as _nht_e:
     st.warning(f"New Highs / New Lows by Theme unavailable right now: {type(_nht_e).__name__}: {str(_nht_e)[:150]}")
 
 
+# Spot for the Industry RS Rank-Then-Blend table. It is built further down (INDUSTRY RS TABLE — RANK-THEN-BLEND COMP RS).
+_nrs_slot = st.container()
+
 # Spot for the two group candle charts ("... as one chart"). They are filled near the bottom of this file, because the
 # second one needs the Rank-Then-Blend table, which comes later.
 _grpc_slot = st.container()
@@ -21408,7 +21411,8 @@ except Exception as _kqo_e:
 
 
 # ==========================================================================
-# INDUSTRY RS TABLE — RANK-THEN-BLEND COMP RS (after Market Internal)
+# INDUSTRY RS TABLE — RANK-THEN-BLEND COMP RS
+# Shown above the "as one chart" group charts (1 Jan 2027), not here: everything is drawn into _nrs_slot.
 # Same columns as the main industry table; only the RS numbers differ (see
 # compute_rank_then_blend_rs). Setup columns (21ema_Valid / Cloud / Wick /
 # 50ma_Bounce) reuse the lists already computed for the main table, and the
@@ -21416,8 +21420,8 @@ except Exception as _kqo_e:
 # Everything here is read-only w.r.t. the rest of the page and wrapped in a
 # try/except so it can never break the sections above.
 # ==========================================================================
-st.markdown("---")
-NRS_OVERLAP_TOP = 30        # title bracket: how many of this table's top 30 groups are also in the main Industry RS table's top 30
+_nrs_slot.markdown("---")
+NRS_OVERLAP_TOP = 30       # title bracket: how many of this table's top 30 groups are also in the main Industry RS table's top 30
 
 
 def _nrs_title(slot, overlap=None):
@@ -21431,11 +21435,11 @@ def _nrs_title(slot, overlap=None):
     )
 
 
-_nrs_title_slot = st.empty()
+_nrs_title_slot = _nrs_slot.empty()
 _nrs_title(_nrs_title_slot)
 try:
     if not all_data:
-        st.info("Industry data not available.")
+        _nrs_slot.info("Industry data not available.")
     else:
         _nrs_comp, _nrs_breakdown = timed(
             "compute_rank_then_blend_rs",
@@ -21443,7 +21447,7 @@ try:
             tuple(tuple(INDUSTRIES[_it["Industry"]]) for _it in all_data if _it["Industry"] in INDUSTRIES),
         )
         if _nrs_comp is None or len(_nrs_comp) < 22:
-            st.info("Not enough price history to compute Rank-Then-Blend RS.")
+            _nrs_slot.info("Not enough price history to compute Rank-Then-Blend RS.")
         else:
             _nrs_top_n = int(top_n)
 
@@ -21667,14 +21671,14 @@ try:
                 <td style="text-align: center; vertical-align: middle;">{group_stage_cell_html(_nrs_stage_map.get(_ind))}</td></tr>"""
 
             _nrs_html += "</tbody></table>"
-            st.markdown(_nrs_html, unsafe_allow_html=True)
+            _nrs_slot.markdown(_nrs_html, unsafe_allow_html=True)
 
-            with st.expander(f"🔍 Rank-Then-Blend breakdown per ticker ({len(_nrs_breakdown)} tickers)", expanded=False):
+            with _nrs_slot.expander(f"🔍 Rank-Then-Blend breakdown per ticker ({len(_nrs_breakdown)} tickers)", expanded=False):
                 st.caption("Return % and universe percentile rank (1–99) for each window on the latest bar; "
                            "Blended = 40/20/20/20 of the ranks; Comp RS = Blended re-ranked across the universe.")
                 st.dataframe(_nrs_breakdown, use_container_width=True)
 except Exception as _nrs_e:
-    st.warning(f"Rank-Then-Blend RS table unavailable right now: {_nrs_e}")
+    _nrs_slot.warning(f"Rank-Then-Blend RS table unavailable right now: {_nrs_e}")
 
 
 def _github_filepath_lazy_exposure():
