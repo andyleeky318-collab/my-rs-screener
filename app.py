@@ -25763,6 +25763,10 @@ def render_market_monitor():
     )
 
 
+# Spot for the AI Market Verdict. It is filled further down (AI MARKET VERDICT), because it reads sections that come later:
+# regime score, new highs share, leveraged ETF mood, SPY RSI(2), SetupAlpha MR and the RSI(2) dip list.
+_amv_slot = st.container()
+
 st.markdown("---")
 try:
     render_market_monitor()
@@ -29395,14 +29399,17 @@ with _rsi2_slot:                       # shown above Breakup of Character, below
 # cached (1 h) lazy_exposure_history/history.json. Nothing is written anywhere.
 # Result cached in session_state per trading day + key readings; 🔄 forces a rerun.
 # Market type (31 Dec 2026): fixed rules decide, the AI only explains. The trend type (uptrend / pullback / choppy / bigger correction /
-#   downtrend) comes from S&P 500 closes, exactly one per day; four overlays (mean reversion, option volatility, oversold rally, parabolic
-#   short) can be lit at the same time. Every type is also scored with the page's other readings, so a type the page does not back is visible.
+#   downtrend) comes from S&P 500 closes, exactly one per day; five overlays (mean reversion, option volatility, oversold rally, rally attempt,
+#   parabolic short) can be lit at the same time. Every type is also scored with the page's other readings, so a type the page does not back is visible.
 #   Checked on 2007-2026 (S&P 500, next 20 sessions): uptrend 31 % of days, +0.4 %; pullback 14 %, +1.1 %; choppy 23 %, +0.7 %; bigger
 #   correction 12 %, +1.7 % but worst close -3.2 % on average; downtrend 19 %, +0.5 %, worst close -4.6 %; all days +0.75 %, -2.8 %.
 #   Overlay checks tested 1 Jan 2027 (188 large US stocks still listed today, 2008-2026, next 20 sessions; small samples, so checks only; VIX / VIX3M < 1 is also in the option selling rule):
 #   Value Trap count z >= 2: S&P 500 +2.1 % vs +1.0 % on all days. Option selling (VIX 20+ rule, VIX minus the realised volatility that followed):
 #   worst 5 % of days -7 points with VIX / VIX3M < 1, -49 with >= 1; -50 when the Volatility count z is >= 2. Mean reversion: +1.7 % with
-#   VIX / VIX3M < 1, 0.0 % with >= 1; Value Trap did not help there.
+#   VIX / VIX3M < 1, 0.0 % with >= 1; Value Trap did not help there. +1.8 % with a Correction Tracker score under 5, +0.4 % with 5+ (worst
+#   close -1.8 % / -3.9 %). Summation index <= -1 sigma: +2.1 %. The tracker adds nothing in a washout (5+ on 9 of 10 of those days).
+#   Rally attempt: the 10 sessions after a follow-through day were no better than average (+0.9 %), so it is a status; +1.6 % above the
+#   50 SMA, +0.5 % below; 2+ distribution days since then = deeper dips (-5.6 % against -3.5 %), not a clearly lower return.
 # Display-only and soft-fail; own names (_amv*), touches nothing above.
 # ==============================================================================
 def _amv_g(name):
@@ -29559,8 +29566,9 @@ _AMV_TYPES = [   # key, name, trend or overlay, what it means for trading
     ("co", "⚠️ Bigger correction", "trend", "Fewer and smaller positions; wait for a follow-through day"),
     ("dn", "📉 Downtrend", "trend", "Mostly cash; short setups; no breakout buying"),
     ("mr", "🔁 Mean reversion", "overlay", "Buy oversold dips with a limit order, sell the bounce"),
-    ("iv", "🎲 Volatility / option selling", "overlay", "Option premium is rich: see the Extreme-IV screener above"),
+    ("iv", "🎲 Volatility / option selling", "overlay", "Option premium is rich: see the Extreme-IV screener below"),
     ("os", "🌊 Oversold rally", "overlay", "Washout bounce: quick entries, quick profits"),
+    ("ra", "🌱 Rally attempt", "overlay", "A status, not a buy signal: start small, add only as the checks turn green"),
     ("ps", "🎢 Parabolic short", "overlay", "Climax runs: watch for the first red reversal day; tighten stops on extended longs"),
 ]
 
@@ -29656,6 +29664,23 @@ def _amv_market_types():
     iv_on = None if v is None else False if v < 20 or v_rank < 60 else None if term is None else term < 1      # never lit without VIX3M
     os_on = None if wash is None else wash >= 3
     ps_on = None if n_ext is None and n_grp is None else (n_ext or 0) + 3 * (n_grp or 0) >= 3
+
+    # rally attempt: SPY / QQQ only, from the Follow-Through Day section; "held" = that index is not back in a correction
+    ra = {t: ftd[t] for t in ("SPY", "QQQ") if isinstance(ftd.get(t), dict) and ftd[t].get("state")}
+    ra_ftd = {t: r["bars_since_ftd"] for t, r in ra.items() if r["state"] == "uptrend" and r.get("bars_since_ftd") is not None and r["bars_since_ftd"] <= 10}
+    ra_try = {t: r.get("rally_day") or 0 for t, r in ra.items() if r["state"] == "correction"}
+    ra_on = None if not ra else bool(ra_ftd) or any(d >= 4 for d in ra_try.values())
+    ra_now = ", ".join([f"{t} follow-through {'today' if k == 0 else f'{k} sessions ago'}" for t, k in ra_ftd.items()]
+                       + [f"{t} attempt day {d}" if d else f"{t} in correction, no attempt" for t, d in ra_try.items()]) or ("none running" if ra else "no data")
+    ra_dist = None
+    try:
+        if ra_ftd:                          # distribution days since the newest follow-through day, same rule as the Correction Tracker
+            vol = _amv_g("_corr_v")
+            spx = cc["^GSPC"]
+            dd_day = (spx.pct_change(fill_method=None) <= -0.002) & (vol > vol.shift(1))
+            ra_dist = int(dd_day.iloc[len(dd_day) - min(ra_ftd.values()):].sum())
+    except Exception:
+        pass
     rows = {
         "up": {"rule": "above the 20 SMA, less than 2% below the high, no box", "met": main == "up", "checks": [
             ("50 SMA rising", up50), ck("% above 200 EMA", a200, lambda x: x >= 50), ck("new highs share %", nh, lambda x: x >= 60),
@@ -29688,7 +29713,8 @@ def _amv_market_types():
         "mr": {"rule": "above the 200 SMA, RSI(2) under 50 and 5+ dip setups (or RSI(2) under 10)", "met": mr_on, "checks": [
             ck("S&P 500 RSI(2)", rsi2, lambda x: x < 25), ck("SetupAlpha MR setups", n["SetupAlpha MR setups"], lambda x: x >= 5),
             ck("RSI(2) dip buys", n["RSI(2) dip buys"], lambda x: x >= 5), ck("% below 20 SMA", b20, lambda x: x >= 50),
-            ck("VIX", v, lambda x: x >= 18, "{:.1f}"), ck("VIX / VIX3M", term, lambda x: x < 1, "{:.2f}"), ("under the 20 SMA", p < m20)]},
+            ck("VIX", v, lambda x: x >= 18, "{:.1f}"), ck("VIX / VIX3M", term, lambda x: x < 1, "{:.2f}"), ("under the 20 SMA", p < m20),
+            ck("correction signals of 8", corr, lambda x: x < 5)]},
         "iv": {"rule": "VIX 20+, in the top 40% of its past year, and below VIX3M","met": iv_on, "checks": [
             ck("VIX", v, lambda x: x >= 25, "{:.1f}"), ck("VIX 1-year percentile", v_rank, lambda x: x >= 70),
             (f"VIX vs 20-day realised volatility {hv20:.1f}", None if v is None else v > hv20),
@@ -29699,7 +29725,11 @@ def _amv_market_types():
             ck("% below 20 SMA", b20, lambda x: x >= 80), ck("median stock vs 50 SMA %", osx.get("med50"), lambda x: x <= -8, "{:+.1f}"),
             ck("Value Trap count z-score", vt_z, lambda x: x >= 2, "{:+.1f}"),
             ck("VIX", v, lambda x: x >= 30, "{:.1f}"), (f"leveraged ETF mood {mood or 'n/a'}", None if not mood or "Building" in mood else "Anxiety" in mood),
+            ck("summation index σ", val("latest_mcsi"), lambda x: x <= -1, "{:+.1f}"),
             ck("summation index turning up", None if _amv_g("mcsi_curling_up") is None else float(bool(_amv_g("mcsi_curling_up"))), lambda x: x > 0)]},
+        "ra": {"rule": f"SPY or QQQ on rally attempt day 4+, or a follow-through day in the last 10 sessions that held (now: {ra_now})", "met": ra_on, "checks": [
+            ("S&P 500 above its 50 SMA", p > m50), ck("VIX / VIX3M", term, lambda x: x < 1, "{:.2f}"),
+            ck("distribution days since the follow-through", ra_dist, lambda x: x <= 1)]},
         "ps": {"rule": "3+ parabolic stocks, or an extended group", "met": ps_on, "checks": [
             ck("parabolic stocks", n_ext, lambda x: x >= 3), ck("extended groups", n_grp, lambda x: x >= 1), ck("short playbook", n_play, lambda x: x >= 3),
             ck("index ATR multiple", max(q_atr) if q_atr else None, lambda x: x >= 4, "{:.1f}"),
@@ -29709,7 +29739,7 @@ def _amv_market_types():
         known = [x for _t, x in r["checks"] if x is not None]
         r["yes"], r["of"] = sum(known), len(known)
         r["score"] = round((50 if r["met"] else 0) + (50 * r["yes"] / r["of"] if r["of"] else 0))
-    return {"main": main, "on": [k for k in ("mr", "iv", "os", "ps") if rows[k]["met"]], "rows": rows, "px": px, "counts": n,
+    return {"main": main, "on": [k for k in ("mr", "iv", "os", "ra", "ps") if rows[k]["met"]], "rows": rows, "px": px, "counts": n,
             "vix": (v, v_rank, hv20, term), "dd": dd, "rsi2": rsi2}
 
 
@@ -29815,57 +29845,58 @@ Be direct, quote numbers, no fluff. Each line's content 1-2 sentences max.
     return ai_generate(prompt, max_tokens=1600)
 
 
-try:
-    st.markdown("---")
-    st.markdown("#### 🧠 AI Market Verdict — Today + Week-over-Week "
-                "<span style='color:#888;font-size:12px;'>(reads this page's signals and the GitHub history files; "
-                "where they agree, where they conflict, what changed)</span>", unsafe_allow_html=True)
-    _amv_today, _amv_hist, _amv_sig_parts = _amv_snapshot()
+with _amv_slot:                        # shown above CurSir — Sector Rotation (1 Jan 2027), not here
     try:
-        _amv_mt = _amv_market_types()
-        _amv_nm = {k: nm for k, nm, _g, _m in _AMV_TYPES}
-        _amv_r = _amv_mt["rows"][_amv_mt["main"]]
-        st.markdown(f"<div style='font-size:1.25rem;font-weight:700;margin:4px 0;'>Market type now: {_amv_nm[_amv_mt['main']]}"
-                    + (" &nbsp;+&nbsp; " + " &nbsp;+&nbsp; ".join(_amv_nm[k] for k in _amv_mt["on"]) if _amv_mt["on"] else "")
-                    + f"</div><div style='color:#aaa;font-size:13px;margin-bottom:8px;'>{_amv_esc(_amv_mt['px'])}. "
-                    + f"{_amv_r['yes']} of {_amv_r['of']} other readings on this page agree"
-                    + ("." if not _amv_r["of"] or _amv_r["yes"] * 2 >= _amv_r["of"] else ": weak backing, the market may be changing.") + "</div>", unsafe_allow_html=True)
-        st.markdown(_amv_types_html(_amv_mt), unsafe_allow_html=True)
-        st.caption("Fixed rules, no AI. The trend type (first five) comes from S&P 500 closes, always exactly one; the last four can be lit at the same time. "
-                   "Score = 50 points when the rule is met + up to 50 for the share of the page's other readings that agree. 2007-2026, S&P 500 over the next "
-                   "20 sessions: uptrend +0.4%, pullback +1.1%, choppy +0.7%, bigger correction +1.7% with deeper dips on the way, downtrend +0.5% with the "
-                   "deepest dips; all days +0.75%.")
-        _amv_today = _amv_types_text(_amv_mt) + _amv_today + _amv_more(_amv_mt)
-        _amv_sig_parts += [_amv_mt["main"], ",".join(_amv_mt["on"])]
-    except Exception as _amv_te:
-        st.caption(f"Market type unavailable: {_amv_te}")
-    if not _amv_today:
-        raise ValueError("no signals available on this run")
-    _amv_today_txt = "\n".join(_amv_today)
-    _amv_hist_txt = "\n".join(_amv_hist) or "(no history available)"
-    try:
-        _amv_day = _risk_env_trading_date()
-    except Exception:
-        _amv_day = datetime.date.today().isoformat()
-    _amv_sig = "|".join([_amv_day] + _amv_sig_parts)
+        st.markdown("---")
+        st.markdown("#### 🧠 AI Market Verdict — Today + Week-over-Week "
+                    "<span style='color:#888;font-size:12px;'>(reads this page's signals and the GitHub history files; "
+                    "where they agree, where they conflict, what changed)</span>", unsafe_allow_html=True)
+        _amv_today, _amv_hist, _amv_sig_parts = _amv_snapshot()
+        try:
+            _amv_mt = _amv_market_types()
+            _amv_nm = {k: nm for k, nm, _g, _m in _AMV_TYPES}
+            _amv_r = _amv_mt["rows"][_amv_mt["main"]]
+            st.markdown(f"<div style='font-size:1.25rem;font-weight:700;margin:4px 0;'>Market type now: {_amv_nm[_amv_mt['main']]}"
+                        + (" &nbsp;+&nbsp; " + " &nbsp;+&nbsp; ".join(_amv_nm[k] for k in _amv_mt["on"]) if _amv_mt["on"] else "")
+                        + f"</div><div style='color:#aaa;font-size:13px;margin-bottom:8px;'>{_amv_esc(_amv_mt['px'])}. "
+                        + f"{_amv_r['yes']} of {_amv_r['of']} other readings on this page agree"
+                        + ("." if not _amv_r["of"] or _amv_r["yes"] * 2 >= _amv_r["of"] else ": weak backing, the market may be changing.") + "</div>", unsafe_allow_html=True)
+            st.markdown(_amv_types_html(_amv_mt), unsafe_allow_html=True)
+            st.caption("Fixed rules, no AI. The trend type (first five) comes from S&P 500 closes, always exactly one; the last five can be lit at the same time. "
+                       "Score = 50 points when the rule is met + up to 50 for the share of the page's other readings that agree. 2007-2026, S&P 500 over the next "
+                       "20 sessions: uptrend +0.4%, pullback +1.1%, choppy +0.7%, bigger correction +1.7% with deeper dips on the way, downtrend +0.5% with the "
+                       "deepest dips; all days +0.75%.")
+            _amv_today = _amv_types_text(_amv_mt) + _amv_today + _amv_more(_amv_mt)
+            _amv_sig_parts += [_amv_mt["main"], ",".join(_amv_mt["on"])]
+        except Exception as _amv_te:
+            st.caption(f"Market type unavailable: {_amv_te}")
+        if not _amv_today:
+            raise ValueError("no signals available on this run")
+        _amv_today_txt = "\n".join(_amv_today)
+        _amv_hist_txt = "\n".join(_amv_hist) or "(no history available)"
+        try:
+            _amv_day = _risk_env_trading_date()
+        except Exception:
+            _amv_day = datetime.date.today().isoformat()
+        _amv_sig = "|".join([_amv_day] + _amv_sig_parts)
 
-    _amv_force = st.button("🔄 Refresh AI Market Verdict", key="retry_ai_market_verdict")
-    if _amv_force or st.session_state.get("ai_market_verdict_key") != _amv_sig:
-        with st.spinner("AI is weighing today's market signals..."):
-            _amv_result = timed_llm("generate_ai_market_verdict", generate_ai_market_verdict,
-                                    _amv_today_txt, _amv_hist_txt)
-        if _amv_result:
-            st.session_state["ai_market_verdict_result"] = _amv_result
-            st.session_state["ai_market_verdict_key"] = _amv_sig
+        _amv_force = st.button("🔄 Refresh AI Market Verdict", key="retry_ai_market_verdict")
+        if _amv_force or st.session_state.get("ai_market_verdict_key") != _amv_sig:
+            with st.spinner("AI is weighing today's market signals..."):
+                _amv_result = timed_llm("generate_ai_market_verdict", generate_ai_market_verdict,
+                                        _amv_today_txt, _amv_hist_txt)
+            if _amv_result:
+                st.session_state["ai_market_verdict_result"] = _amv_result
+                st.session_state["ai_market_verdict_key"] = _amv_sig
 
-    if "ai_market_verdict_result" in st.session_state:
-        render_ai_points_table(st.session_state["ai_market_verdict_result"])
-    with st.expander("Data sent to the AI"):
-        st.text("TODAY:\n" + _amv_today_txt + "\n\nCHANGE OVER TIME:\n" + _amv_hist_txt)
-    st.caption("AI summary of the readings above, not a new signal: check it against the sections it quotes. "
-               "Re-runs once per trading day, or when the market type, Lazy Exposure verdict, Risk Mode score or regime changes.")
-except Exception as _amv_e:
-    st.warning(f"AI Market Verdict unavailable right now: {_amv_e}")
+        if "ai_market_verdict_result" in st.session_state:
+            render_ai_points_table(st.session_state["ai_market_verdict_result"])
+        with st.expander("Data sent to the AI"):
+            st.text("TODAY:\n" + _amv_today_txt + "\n\nCHANGE OVER TIME:\n" + _amv_hist_txt)
+        st.caption("AI summary of this page's readings, not a new signal: check it against the sections it quotes. "
+                   "Re-runs once per trading day, or when the market type, Lazy Exposure verdict, Risk Mode score or regime changes.")
+    except Exception as _amv_e:
+        st.warning(f"AI Market Verdict unavailable right now: {_amv_e}")
 
 # ==============================================================================
 # EXTREME-IV OPTION-SELLING SCREENER (added 21 Dec 2026). Display-only, soft-fail.
