@@ -29371,6 +29371,10 @@ except Exception as _dip_e:
 #   short) can be lit at the same time. Every type is also scored with the page's other readings, so a type the page does not back is visible.
 #   Checked on 2007-2026 (S&P 500, next 20 sessions): uptrend 31 % of days, +0.4 %; pullback 14 %, +1.1 %; choppy 23 %, +0.7 %; bigger
 #   correction 12 %, +1.7 % but worst close -3.2 % on average; downtrend 19 %, +0.5 %, worst close -4.6 %; all days +0.75 %, -2.8 %.
+#   Overlay checks tested 1 Jan 2027 (188 large US stocks still listed today, 2008-2026, next 20 sessions; small samples, so checks only; VIX / VIX3M < 1 is also in the option selling rule):
+#   Value Trap count z >= 2: S&P 500 +2.1 % vs +1.0 % on all days. Option selling (VIX 20+ rule, VIX minus the realised volatility that followed):
+#   worst 5 % of days -7 points with VIX / VIX3M < 1, -49 with >= 1; -50 when the Volatility count z is >= 2. Mean reversion: +1.7 % with
+#   VIX / VIX3M < 1, 0.0 % with >= 1; Value Trap did not help there.
 # Display-only and soft-fail; own names (_amv*), touches nothing above.
 # ==============================================================================
 def _amv_g(name):
@@ -29591,8 +29595,18 @@ def _amv_market_types():
         lead = float((h <= h.iloc[-1]).mean() * 100)
     except Exception:
         pass
+
+    def count_z(hist, col):
+        """Z-score of the newest bar in a 60-day count chart of the page, None without data."""
+        try:
+            h = _amv_g(hist)[col].astype(float).dropna()
+            z = float((h.iloc[-1] - h.mean()) / h.std(ddof=1))
+            return z if len(h) >= 40 and np.isfinite(z) else None
+        except Exception:
+            return None
+    vt_z, vol_z = count_z("value_trap_hist", "Value Trap Count"), count_z("volatility_hist", "Volatility Count")
     n = {label: _amv_n(*lists) for _k, label, lists in _AMV_COUNTS}
-    n_bo = n["Breakouts today"]
+    n_bo =n["Breakouts today"]
     n_pb = _amv_n("cloud21ema_all", "cloudwick_all", "ma50bounce_all", "_fpb_hits", "_conf_hits")
     n_ext, n_grp, n_play = n["Parabolic short"], n["Extended groups"], n["Short playbook"]
     mood = str(_amv_g("_lh_mood") or "")
@@ -29611,7 +29625,7 @@ def _amv_market_types():
     px = f"S&P 500 {dd:+.1f}% from its 1-year high, {(p / m20 - 1) * 100:+.1f}% / {(p / m50 - 1) * 100:+.1f}% / {(p / m200 - 1) * 100:+.1f}% vs 20 / 50 / 200 SMA"
 
     mr_on = p > m200 and rsi2 < 50 and (rsi2 < 10 or max(n["SetupAlpha MR setups"] or 0, n["RSI(2) dip buys"] or 0) >= 5)
-    iv_on = None if v is None else v >= 20 and v_rank >= 60
+    iv_on = None if v is None else False if v < 20 or v_rank < 60 else None if term is None else term < 1      # never lit without VIX3M
     os_on = None if wash is None else wash >= 3
     ps_on = None if n_ext is None and n_grp is None else (n_ext or 0) + 3 * (n_grp or 0) >= 3
     rows = {
@@ -29646,14 +29660,16 @@ def _amv_market_types():
         "mr": {"rule": "above the 200 SMA, RSI(2) under 50 and 5+ dip setups (or RSI(2) under 10)", "met": mr_on, "checks": [
             ck("S&P 500 RSI(2)", rsi2, lambda x: x < 25), ck("SetupAlpha MR setups", n["SetupAlpha MR setups"], lambda x: x >= 5),
             ck("RSI(2) dip buys", n["RSI(2) dip buys"], lambda x: x >= 5), ck("% below 20 SMA", b20, lambda x: x >= 50),
-            ck("VIX", v, lambda x: x >= 18, "{:.1f}"), ("under the 20 SMA", p < m20)]},
-        "iv": {"rule": "VIX 20+ and in the top 40% of its past year", "met": iv_on, "checks": [
+            ck("VIX", v, lambda x: x >= 18, "{:.1f}"), ck("VIX / VIX3M", term, lambda x: x < 1, "{:.2f}"), ("under the 20 SMA", p < m20)]},
+        "iv": {"rule": "VIX 20+, in the top 40% of its past year, and below VIX3M","met": iv_on, "checks": [
             ck("VIX", v, lambda x: x >= 25, "{:.1f}"), ck("VIX 1-year percentile", v_rank, lambda x: x >= 70),
             (f"VIX vs 20-day realised volatility {hv20:.1f}", None if v is None else v > hv20),
-            ("VIX 5%+ below its 5-day peak", None if v is None else v <= v_peak * 0.95), ck("VIX / VIX3M", term, lambda x: x >= 0.95, "{:.2f}")]},
+            ("VIX 5%+ below its 5-day peak", None if v is None else v <= v_peak * 0.95), ck("VIX / VIX3M", term, lambda x: x < 1, "{:.2f}"),
+            ck("Volatility count not spiking, z-score", vol_z, lambda x: x < 2, "{:+.1f}"), ("above the 200 SMA", p > m200)]},
         "os": {"rule": "3 or 4 of the 4 washout signs", "met": os_on, "checks": [
             ("washout sign: index 3+ ATR under the 50 SMA", osx.get("a")), ck("% below 50 SMA", b50, lambda x: x >= 80),
             ck("% below 20 SMA", b20, lambda x: x >= 80), ck("median stock vs 50 SMA %", osx.get("med50"), lambda x: x <= -8, "{:+.1f}"),
+            ck("Value Trap count z-score", vt_z, lambda x: x >= 2, "{:+.1f}"),
             ck("VIX", v, lambda x: x >= 30, "{:.1f}"), (f"leveraged ETF mood {mood or 'n/a'}", None if not mood or "Building" in mood else "Anxiety" in mood),
             ck("summation index turning up", None if _amv_g("mcsi_curling_up") is None else float(bool(_amv_g("mcsi_curling_up"))), lambda x: x > 0)]},
         "ps": {"rule": "3+ parabolic stocks, or an extended group", "met": ps_on, "checks": [
