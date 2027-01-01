@@ -30731,7 +30731,8 @@ def _ivx_table_html(headers, rows, max_height=520):
     body = ""
     for cells, row_bg in rows:
         body += "<tr>" + "".join(f"<td style='{_IVX_TD}background:{row_bg};{extra}'>{v}</td>" for v, extra in cells) + "</tr>"
-    return (f"<div style='max-height:{max_height}px;overflow:auto;border-radius:6px;'>"
+    container_style = (f"max-height:{max_height}px;overflow:auto;" if max_height is not None else "overflow:visible;")
+    return (f"<div style='{container_style}border-radius:6px;'>"
             f"<table style='border-collapse:collapse;width:100%;'><thead><tr>{head}</tr></thead>"
             f"<tbody>{body}</tbody></table></div>")
 
@@ -32163,7 +32164,7 @@ def _asia_render():
         ], "#0d2818" if r["verdict"][0] == "🟢" else "#0d1c2b" if r["verdict"][0] == "🔵" else "#1a1a1a"))
     st.markdown(_ivx_table_html(["Asia theme", "Verdict", "Linked US group<br>(#Industry RS / #Rank-Then-Blend)", "Recent<br>corr", "Medium<br>corr",
                                  "Beyond<br>market", "RS<br>(≈ rank)", "Asia<br>1M", "Asia<br>3M", "US<br>1M", "US<br>3M",
-                                 f"Best match in the top {ASIA_TOP}<br>(recent / medium)", "Highest RS"], rows, max_height=900),
+                                 f"Best match in the top {ASIA_TOP}<br>(recent / medium)", "Highest RS"], rows, max_height=None),
                 unsafe_allow_html=True)
     with st.expander(f"All {len({r['ticker'] for r in tickers})} Asian stocks: RS and correlation with the linked US group", expanded=False):
         place = {r["theme"]: i for i, r in enumerate(themes)}
