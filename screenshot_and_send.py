@@ -39,6 +39,7 @@ import json
 from datetime import date, datetime, timedelta, timezone
 from PIL import Image
 import re
+import zipfile
 
 LOGIN_BUTTON_RE = re.compile(r"^\s*(log\s*in|sign\s*in)\s*$", re.I)
 
@@ -337,15 +338,15 @@ def send_photo(image_bytes, caption):
     else:
         FAILED_SENDS.append(caption)
 
-def send_document(file_bytes, filename, caption):
-    """Send a file (e.g. the consolidated PDF) to Telegram as a document."""
+def send_document(file_bytes, filename, caption, mime="application/pdf"):
+    """Send a file (the consolidated PDF, the HTML copy) to Telegram as a document."""
     if not file_bytes:
         print(f"Skipping empty document for '{caption}'")
         return
     if telegram_post(
         "sendDocument", filename, 120,
         data={"chat_id": CHAT_ID, "caption": caption[:1024]},
-        files={"document": (filename, file_bytes, "application/pdf")},
+        files={"document": (filename, file_bytes, mime)},
     ):
         print(f"Sent document: {filename}")
     else:
@@ -380,6 +381,164 @@ def build_and_send_consolidated_pdf():
     except Exception as e:
         print(f"Failed to build/send consolidated PDF: {e}")
         traceback.print_exc()
+
+
+# ── Scrollable HTML copy of the whole page ───────────────────────────────────
+# One self-contained file, sent after the PDF: the page as it looks once it has
+# fully loaded, without the sidebar. Styles, fonts, tables and charts are inside
+# the file, so it opens offline in any browser. It is a copy: expanders, tabs
+# and the copy buttons work, but nothing that needs the app to recompute does.
+HTML_COPY_NAME      = "Scrollable HTML version"
+HTML_COPY_MAX_BYTES = 49_000_000        # Telegram bots can send up to 50 MB; a bigger file is zipped
+
+PAGE_TO_HTML_JS = r"""
+async (title) => {
+  const main = document.querySelector('[data-testid="stMain"]');
+  if (!main) return null;
+  const width = Math.round(main.getBoundingClientRect().width);
+  const abs = (u, base) => { try { return new URL(u, base || document.baseURI).href; } catch (e) { return u; } };
+  const toData = async url => {
+    try {
+      const r = await fetch(url, {signal: AbortSignal.timeout(10000)});
+      if (!r.ok) return null;
+      const blob = await r.blob();
+      return await new Promise((ok, no) => {
+        const f = new FileReader(); f.onload = () => ok(f.result); f.onerror = no; f.readAsDataURL(blob);
+      });
+    } catch (e) { return null; }
+  };
+
+  // 0. tables and charts in a closed tab or expander are not drawn until it opens: open them all, and close them in the copy
+  const closedTabs = [...main.querySelectorAll('[role=tabpanel]')].filter(el => getComputedStyle(el).display === 'none');
+  const closedBoxes = [...main.querySelectorAll('details:not([open])')];
+  for (const el of closedTabs) { el.hidden = false; el.style.setProperty('display', 'block', 'important'); el.dataset.copyClosed = '1'; }
+  for (const el of closedBoxes) { el.open = true; el.dataset.copyClosed = '1'; }
+  if (closedTabs.length + closedBoxes.length) await new Promise(ok => setTimeout(ok, 5000));
+
+  // 1. copy the main column; what the browser keeps outside the HTML (canvas pixels, typed values) is added by hand
+  const copy = main.cloneNode(true);
+  const pairs = sel => { const c = copy.querySelectorAll(sel); return [...main.querySelectorAll(sel)].map((el, i) => [el, c[i]]); };
+  for (const [el, c] of pairs('input,textarea,select')) {
+    if (el.matches('textarea')) c.textContent = el.value;
+    else if (el.matches('select')) [...c.options].forEach((o, i) => o.toggleAttribute('selected', el.options[i].selected));
+    else if (/checkbox|radio/.test(el.type)) c.toggleAttribute('checked', el.checked);
+    else c.setAttribute('value', el.value);
+  }
+  for (const [el, c] of pairs('a[href]')) c.setAttribute('href', el.href);
+  for (const [el, c] of pairs('iframe')) if (!el.hasAttribute('srcdoc') && el.src) c.setAttribute('src', el.src);
+  await Promise.all(pairs('img').map(async ([el, c]) => {
+    const src = el.currentSrc || el.src;
+    if (!src || src.startsWith('data:')) return;
+    c.removeAttribute('srcset'); c.removeAttribute('loading');
+    c.setAttribute('src', await toData(src) || src);
+  }));
+  for (const [el, c] of pairs('canvas')) {
+    let data = '';
+    try { if (el.width && el.height) data = el.toDataURL('image/png'); } catch (e) {}
+    if (!data) { c.remove(); continue; }
+    const img = document.createElement('img');
+    for (const a of c.attributes) if (/^(class|style)$/.test(a.name)) img.setAttribute(a.name, a.value);
+    if (el.clientWidth) { img.style.width = el.clientWidth + 'px'; img.style.height = el.clientHeight + 'px'; }
+    img.style.maxWidth = 'none';
+    img.src = data;
+    c.replaceWith(img);
+  }
+  copy.querySelectorAll('script,style,link').forEach(e => e.remove());
+  copy.querySelectorAll('[data-copy-closed]').forEach(e => {
+    if (e.matches('details')) e.open = false; else e.style.setProperty('display', 'none');
+  });
+
+  // 2. all styles, in page order (many exist only in memory); of the fonts only those in use
+  const clean = f => f.replace(/["']/g, '').toLowerCase().trim();
+  const used = new Set([...document.fonts].filter(f => f.status === 'loaded').map(f => clean(f.family)));
+  const fontData = new Map();
+  const inlineFont = async (rule, base) => {
+    const family = rule.match(/font-family\s*:\s*([^;}]+)/i);
+    if (!family || !used.has(clean(family[1]))) return '';
+    for (const m of [...rule.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/g)]) {
+      if (m[1].startsWith('data:')) continue;
+      const url = abs(m[1], base);
+      if (!fontData.has(url)) fontData.set(url, toData(url));
+      rule = rule.replace(m[0], `url("${await fontData.get(url) || url}")`);
+    }
+    return rule;
+  };
+  let css = '';
+  for (const sheet of [...document.styleSheets, ...document.adoptedStyleSheets]) {
+    const own = sheet.ownerNode, base = sheet.href || document.baseURI;
+    if (own && own.closest('svg')) continue;
+    let text = own && own.tagName === 'STYLE' ? own.textContent.trim() : '';
+    if (!text) {
+      try { text = [...sheet.cssRules].map(r => r.cssText).join('\n'); }
+      catch (e) { if (sheet.href) css += `@import url("${sheet.href}");\n`; continue; }
+    }
+    for (const m of [...text.matchAll(/@font-face\s*\{[^}]*\}/g)]) text = text.replace(m[0], () => '');
+    css += text + '\n';
+    let rules = [];
+    try { rules = [...sheet.cssRules]; } catch (e) {}
+    for (const r of rules) if (r instanceof CSSFontFaceRule) css += await inlineFont(r.cssText, base) + '\n';
+  }
+
+  // 3. the same parents around the column (they carry colours and fonts), now as a normal page that scrolls
+  const plain = 'position:relative;inset:auto;display:block;width:100%;height:auto;min-height:0;max-height:none;overflow:visible;';
+  const shell = el => { const e = el.cloneNode(false); e.setAttribute('style', (e.getAttribute('style') || '') + ';' + plain); return e; };
+  copy.setAttribute('style', (copy.getAttribute('style') || '') + ';' + plain);
+  let node = copy;
+  for (let el = main.parentElement; el && el !== document.body; el = el.parentElement) {
+    const s = shell(el); s.appendChild(node); node = s;
+  }
+  const attrs = el => [...el.attributes].map(a => ` ${a.name}="${a.value.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}"`).join('');
+  const bg = getComputedStyle(document.querySelector('[data-testid="stApp"]') || document.body).backgroundColor;
+  const here = location.href.split('#')[0] + '#';                    // chart clip paths can hold the page address
+  const body = node.outerHTML.split(here).join('#');
+  const tabs = `document.addEventListener('click', e => {
+    const tab = e.target.closest('[role=tab]'); if (!tab) return;
+    const list = tab.closest('[role=tablist]'), on = list.querySelector('[role=tab][aria-selected=true]');
+    const panel = t => t && document.getElementById(t.getAttribute('aria-controls'));
+    if (!panel(tab) || tab === on) return;
+    if (panel(on)) { panel(on).hidden = true; panel(on).style.display = 'none'; }
+    if (on) { on.setAttribute('aria-selected', 'false'); [on.className, tab.className] = [tab.className, on.className]; }
+    panel(tab).hidden = false; panel(tab).removeAttribute('inert'); panel(tab).style.display = 'block'; tab.setAttribute('aria-selected', 'true');
+  });`;
+  return `<!DOCTYPE html>\n<html${attrs(document.documentElement)}><head><meta charset="utf-8">`
+    + `<meta name="viewport" content="width=${width}"><title>${title}</title>`
+    + `<style>${css.replace(/<\/style/gi, '<\\/style')}</style>`
+    + `<style>html,body{height:auto!important;min-height:0!important;overflow:visible!important;position:static!important;background:${bg}!important}`
+    + `body{width:${width}px!important;margin:0 auto!important}[data-baseweb=tab-highlight]{display:none!important}[role=tab][aria-selected=true]{box-shadow:inset 0 -2px #ff4b4b}</style>`
+    + `</head><body${attrs(document.body)}>${body}<script>${tabs}</` + `script></body></html>`;
+}
+"""
+
+
+def capture_page_html(page):
+    """Return the whole app page as one HTML file (bytes), or None. Never raises."""
+    for frame in page.frames:               # on Streamlit Cloud the app sits in an iframe
+        try:
+            text = frame.evaluate(PAGE_TO_HTML_JS, f"RS Screener {date.today():%Y-%m-%d}")
+        except Exception as e:
+            print(f"HTML copy: frame skipped: {str(e)[:300]}")
+            continue
+        if text:
+            data = text.encode("utf-8", "replace")
+            print(f"HTML copy captured: {len(data) / 1e6:.1f} MB")
+            return data
+    print("HTML copy: app page not found -- skipping.")
+    return None
+
+
+def send_page_html(html_bytes):
+    """Send the HTML copy to Telegram (zipped when it is over the size limit)."""
+    if not html_bytes:
+        return
+    name = f"{date.today():%Y-%m-%d}.html"
+    if len(html_bytes) <= HTML_COPY_MAX_BYTES:
+        send_document(html_bytes, name, f"{HTML_COPY_NAME} (open in a browser)", "text/html")
+        return
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr(name, html_bytes)
+    send_document(buf.getvalue(), f"{name}.zip", f"{HTML_COPY_NAME} (unzip, then open in a browser)", "application/zip")
+
 
 def try_wake_app(page):
     """Click through Streamlit Community Cloud's sleep-screen prompt if present."""
@@ -1246,6 +1405,9 @@ def run():
         #     few seconds, so it is sent even if the cutoff was just reached.
         badge_page_ok = capture_and_send_badge_page(browser, page)
 
+        # 2c. Copy the loaded page as one scrollable HTML file (sent after the PDF).
+        page_html = capture_page_html(page)
+
         # 3. After all Streamlit sections are done, walk through each extra
         #    external site IN ORDER, screenshotting its landing view and
         #    sending it as its own photo.
@@ -1262,6 +1424,8 @@ def run():
                  [e[1] for e in EXTRA_SCREENSHOTS if e[1] not in captured_ok]
         if not badge_page_ok:
             failed.append(BADGE_PAGE_CAPTION)
+        if not page_html:
+            failed.append(HTML_COPY_NAME)
 
         if not deadline.expired():
             capture_and_send_tradingview(browser)
@@ -1278,6 +1442,7 @@ def run():
         browser.close()
 
     build_and_send_consolidated_pdf()
+    send_page_html(page_html)
 
     status_lines = []
     if failed:

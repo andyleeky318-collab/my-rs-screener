@@ -31782,7 +31782,7 @@ with _tml_slot:                        # shown above PPP = Opportunity (1 Jan 20
             _tml_levels = None
         _tml_rows = timed("compute_tml_alert", compute_tml_alert, _tml_known, _tml_key, _tml_levels, ticker_dfs_shared, benchmark_df_shared)
         _tml_groups = _tml_top_groups()
-        _ns4_header("🎖 TML Alert (TV 1230)", [r["ticker"] for r in _tml_rows],
+        _ns4_header("🥇 TML Alert (TV 1230)", [r["ticker"] for r in _tml_rows],
                     f"Leader or TML with RS 90+, $20+, $50M+ volume, ADR 2.95-8.05%, above 50 & 200 SMA · red glow = group in the top {TML_TOP_GROUPS} "
                     f"of either industry RS table ({sum(r['ticker'] in _tml_groups for r in _tml_rows)}) · A to Z")
         if _tml_rows:
