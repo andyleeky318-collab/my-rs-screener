@@ -12448,8 +12448,8 @@ def compute_character_shift(stocks_list, ticker_dfs, benchmark_df_input):
         sorted(down_today), sorted(down_yest), down_score_map, down_delta_map, down_hist,
     )
 
-# Spot for SPY RSI(2) and the choppy-market RSI(2) dip list. Both are filled near the bottom of this file, because the
-# dip list needs the SetupAlpha MR prices and the SPY choppy box, which come later.
+# Spot for SPY RSI(2), SetupAlpha MR and the choppy-market RSI(2) dip list, in that order. They are filled near the bottom
+# of this file, because the dip list needs the SetupAlpha MR prices and the SPY choppy box, which come later.
 _rsi2_slot = st.container()
 
 # ── Render section — append at the very bottom of the dashboard ────────────
@@ -25808,7 +25808,7 @@ def _compute_secular_bull_bear(ticker_dfs, tickers, ref_date):
     return sorted(above), sorted(below), sorted(skipped), latest_date
 
 
-# Table under the Secular Bull Bear badges: for each date below, % of
+# Table above the Secular Bull Bear badges: for each date below, % of
 # KNOWN_STOCKS whose LATEST CLOSE is above that date's High, and % whose
 # latest close is below that date's Low. Denominator = stocks with a bar on
 # that date. Read-only, same ticker_dfs_shared data, own soft-fail.
@@ -25864,14 +25864,6 @@ try:
         #     f"{' (latest bar ' + _sbb_latest.isoformat() + ')' if _sbb_latest else ''}</div>",
         #     unsafe_allow_html=True,
         # )
-        if _sbb_above:
-            # Same setup color-coding as other sections (orange/aqua/purple/blue ring etc.)
-            st.markdown(
-                "".join(setup_badge(_t) for _t in _sbb_above),
-                unsafe_allow_html=True,
-            )
-        else:
-            st.write("None")
         try:
             _sbb_tbl_rows = ""
             for _d in SECULAR_BB_TABLE_DATES:
@@ -25888,7 +25880,7 @@ try:
                     "</tr>"
                 )
             st.markdown(
-                "<table style='border-collapse:collapse;margin-top:10px;font-size:13px;'>"
+                "<table style='border-collapse:collapse;margin:0 0 10px;font-size:13px;'>"
                 "<thead><tr>"
                 "<th style='padding:5px 12px;border:1px solid #333;background:#111;color:#eee;'>Date</th>"
                 "<th style='padding:5px 12px;border:1px solid #333;background:#111;color:#eee;'>% above that day's high</th>"
@@ -25898,7 +25890,15 @@ try:
                 unsafe_allow_html=True,
             )
         except Exception:
-            pass   # soft-fail: table only, never affects the section above
+            pass   # soft-fail: table only, never affects the badges below
+        if _sbb_above:
+            # Same setup color-coding as other sections (orange/aqua/purple/blue ring etc.)
+            st.markdown(
+                "".join(setup_badge(_t) for _t in _sbb_above),
+                unsafe_allow_html=True,
+            )
+        else:
+            st.write("None")
         if _sbb_skipped:
             st.caption(
                 f"Excluded (no bar on {SECULAR_BB_REF_DATE.isoformat()}): {', '.join(_sbb_skipped)}"
@@ -27463,6 +27463,10 @@ with _gt_slot:
                 )
     except Exception as _gt_e:
         st.warning(f"Gap Tracker unavailable right now: {_gt_e}")
+
+# Spot for the Extreme-IV Option-Selling Screener. It is filled further down (EXTREME-IV), where its functions are, so its
+# option-chain calls don't hold up the sections in between.
+_ivx_slot = st.container()
 
 # ============================================================
 # CALM IN TURBULENCE (bottom of page)
@@ -29247,53 +29251,54 @@ def _samr_badges(items, border, bg, color):
     return html + "</div>"
 
 
-try:
-    _samr_syms = tuple(sorted({t for t in KNOWN_STOCKS if t not in _SAMR_ETFS} | {"SPY", "QQQ"}))
-    _samr_dfs = _samr_download(_samr_syms)
-    if "SPY" not in _samr_dfs or "QQQ" not in _samr_dfs:
-        raise ValueError("SPY / QQQ prices not downloaded")
-    _samr_key = f"{_samr_naive(_samr_dfs['SPY']).index[-1]}|{len(_samr_dfs)}|{','.join(sorted(_SAMR_BLOCKED))}"
-    _samr_no_group = [g for g in _SAMR_BLOCK_GROUPS if g not in INDUSTRIES]
-    if _samr_no_group:                                   # a renamed group would block nothing without a word
-        st.warning(f"SetupAlpha MR block list: group not found in INDUSTRIES: {', '.join(_samr_no_group)}")
-    _samr_day, _samr_set, _samr_ex, _samr_st, _samr_n, _samr_spy = _samr_scan(_samr_dfs, _samr_key)
-    _samr_ok = _samr_spy < 50
-    st.markdown("---")
-    st.markdown("<div style='font-size:1.5rem;font-weight:600;margin:12px 0 4px;'>SetupAlpha MR (RSI2 + Bollinger limit) "
-                "<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
-                f"{_samr_day.strftime('%d %b %Y')} · 10 slots × 10 % · during market hours this bar is not final</span></div>",
-                unsafe_allow_html=True)
-    with st.container(key="samr_rows"):
-        render_section_header_with_copy(
-            lambda: st.markdown(f"**Setup: buy limit tomorrow at the lower band ({len(_samr_set)})** "
-                                f"<span style='color:{'#00e676' if _samr_ok else '#FF6B6B'};font-size:12px;'>"
-                                f"SPY RSI(2) {_samr_spy:.1f} {'< 50: orders allowed' if _samr_ok else '≥ 50: the strategy places no orders today'}"
-                                f"</span>", unsafe_allow_html=True),
-            [x[0] for x in _samr_set])
-        if _samr_set:
-            st.markdown(_samr_badges([(s, f"lim {lm:.2f} ({(lm / cl - 1) * 100:+.1f}%) · RSI2 {r:.0f} · #{k + 1}")
-                                      for k, (s, lm, cl, r, sc) in enumerate(_samr_set)],
-                                     "#FF9800", "#3a2600", "#FFB74D"), unsafe_allow_html=True)
-        render_section_header_with_copy(
-            lambda: st.markdown(f"**Exit: RSI2 > 70, sell at tomorrow's open ({len(_samr_ex)})**"),
-            [x[0] for x in _samr_ex])
-        if _samr_ex:
-            st.markdown(_samr_badges([(s, f"RSI2 {r:.0f} · {(cl / en - 1) * 100:+.1f}%") for s, en, cl, r in _samr_ex],
-                                     "#00C853", "#0f2d1a", "#69F0AE"), unsafe_allow_html=True)
-        render_section_header_with_copy(
-            lambda: st.markdown(f"**Stop: closed 10 % below the entry, sell at tomorrow's open ({len(_samr_st)})**"),
-            [x[0] for x in _samr_st])
-        if _samr_st:
-            st.markdown(_samr_badges([(s, f"RSI2 {r:.0f} · {(cl / en - 1) * 100:+.1f}%") for s, en, cl, r in _samr_st],
-                                     "#FF5252", "#3a0f0f", "#FF8A80"), unsafe_allow_html=True)
-    # st.caption("Setups are ranked by Close / Close[200] (#1 = highest): with 10 slots, place limits for the best-ranked ones "
-    #            "your free slots allow, 10 % of the account each; most limits do not fill. Exit and stop use each stock's own "
-    #            "paper position (filled where the backtest would fill); if you hold it at a different price, use your own "
-    #            "entry for the stop (a close more than 10 % below it). Prices are not dividend-adjusted, as on TradingView "
-    #            f"and in the backtest. Drug makers and biotech are left out ({len(_SAMR_BLOCKED)} stocks), except an allow list.")
-    timed("save_setupalpha_mr_setups_to_public_repo", _samr_persist, _samr_day, _samr_set, _samr_n, _samr_spy)
-except Exception as _samr_e:
-    st.warning(f"SetupAlpha MR badges unavailable right now: {_samr_e}")
+with _rsi2_slot:                       # shown above Breakup of Character, right below SPY RSI(2) (1 Jan 2027), not here
+    try:
+        _samr_syms = tuple(sorted({t for t in KNOWN_STOCKS if t not in _SAMR_ETFS} | {"SPY", "QQQ"}))
+        _samr_dfs = _samr_download(_samr_syms)
+        if "SPY" not in _samr_dfs or "QQQ" not in _samr_dfs:
+            raise ValueError("SPY / QQQ prices not downloaded")
+        _samr_key = f"{_samr_naive(_samr_dfs['SPY']).index[-1]}|{len(_samr_dfs)}|{','.join(sorted(_SAMR_BLOCKED))}"
+        _samr_no_group = [g for g in _SAMR_BLOCK_GROUPS if g not in INDUSTRIES]
+        if _samr_no_group:                                   # a renamed group would block nothing without a word
+            st.warning(f"SetupAlpha MR block list: group not found in INDUSTRIES: {', '.join(_samr_no_group)}")
+        _samr_day, _samr_set, _samr_ex, _samr_st, _samr_n, _samr_spy = _samr_scan(_samr_dfs, _samr_key)
+        _samr_ok = _samr_spy < 50
+        #st.markdown("---")
+        st.markdown("<div style='font-size:1.5rem;font-weight:600;margin:12px 0 4px;'>SetupAlpha MR (RSI2 + Bollinger limit) "
+                    "<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
+                    f"{_samr_day.strftime('%d %b %Y')} · 10 slots × 10 % · during market hours this bar is not final</span></div>",
+                    unsafe_allow_html=True)
+        with st.container(key="samr_rows"):
+            render_section_header_with_copy(
+                lambda: st.markdown(f"**Setup: buy limit tomorrow at the lower band ({len(_samr_set)})** "
+                                    f"<span style='color:{'#00e676' if _samr_ok else '#FF6B6B'};font-size:12px;'>"
+                                    f"SPY RSI(2) {_samr_spy:.1f} {'< 50: orders allowed' if _samr_ok else '≥ 50: the strategy places no orders today'}"
+                                    f"</span>", unsafe_allow_html=True),
+                [x[0] for x in _samr_set])
+            if _samr_set:
+                st.markdown(_samr_badges([(s, f"lim {lm:.2f} ({(lm / cl - 1) * 100:+.1f}%) · RSI2 {r:.0f} · #{k + 1}")
+                                          for k, (s, lm, cl, r, sc) in enumerate(_samr_set)],
+                                         "#FF9800", "#3a2600", "#FFB74D"), unsafe_allow_html=True)
+            render_section_header_with_copy(
+                lambda: st.markdown(f"**Exit: RSI2 > 70, sell at tomorrow's open ({len(_samr_ex)})**"),
+                [x[0] for x in _samr_ex])
+            if _samr_ex:
+                st.markdown(_samr_badges([(s, f"RSI2 {r:.0f} · {(cl / en - 1) * 100:+.1f}%") for s, en, cl, r in _samr_ex],
+                                         "#00C853", "#0f2d1a", "#69F0AE"), unsafe_allow_html=True)
+            render_section_header_with_copy(
+                lambda: st.markdown(f"**Stop: closed 10 % below the entry, sell at tomorrow's open ({len(_samr_st)})**"),
+                [x[0] for x in _samr_st])
+            if _samr_st:
+                st.markdown(_samr_badges([(s, f"RSI2 {r:.0f} · {(cl / en - 1) * 100:+.1f}%") for s, en, cl, r in _samr_st],
+                                         "#FF5252", "#3a0f0f", "#FF8A80"), unsafe_allow_html=True)
+        # st.caption("Setups are ranked by Close / Close[200] (#1 = highest): with 10 slots, place limits for the best-ranked ones "
+        #            "your free slots allow, 10 % of the account each; most limits do not fill. Exit and stop use each stock's own "
+        #            "paper position (filled where the backtest would fill); if you hold it at a different price, use your own "
+        #            "entry for the stop (a close more than 10 % below it). Prices are not dividend-adjusted, as on TradingView "
+        #            f"and in the backtest. Drug makers and biotech are left out ({len(_SAMR_BLOCKED)} stocks), except an allow list.")
+        timed("save_setupalpha_mr_setups_to_public_repo", _samr_persist, _samr_day, _samr_set, _samr_n, _samr_spy)
+    except Exception as _samr_e:
+        st.warning(f"SetupAlpha MR badges unavailable right now: {_samr_e}")
 
 # ==============================================================================
 # CHOPPY-MARKET RSI(2) DIP LIST (added 20 Dec 2026)
@@ -29554,7 +29559,7 @@ _AMV_TYPES = [   # key, name, trend or overlay, what it means for trading
     ("co", "⚠️ Bigger correction", "trend", "Fewer and smaller positions; wait for a follow-through day"),
     ("dn", "📉 Downtrend", "trend", "Mostly cash; short setups; no breakout buying"),
     ("mr", "🔁 Mean reversion", "overlay", "Buy oversold dips with a limit order, sell the bounce"),
-    ("iv", "🎲 Volatility / option selling", "overlay", "Option premium is rich: see the Extreme-IV screener below"),
+    ("iv", "🎲 Volatility / option selling", "overlay", "Option premium is rich: see the Extreme-IV screener above"),
     ("os", "🌊 Oversold rally", "overlay", "Washout bounce: quick entries, quick profits"),
     ("ps", "🎢 Parabolic short", "overlay", "Climax runs: watch for the first red reversal day; tighten stops on extended longs"),
 ]
@@ -30930,21 +30935,22 @@ def _ivx_render():
         f"{snap_txt}.")
 
 
-st.markdown("---")
-st.markdown('#### 🌋 Extreme-IV Option-Selling Screener <span style="color:#888; font-size:12px;">'
-            '(stocks only · IV Rank / IV Percentile / HV, moomoo formulas)</span>', unsafe_allow_html=True)
-st.markdown(
-    "<div style='background:#2a1212;border:2px solid #4a1f1f;border-radius:8px;padding:8px 12px;font-size:12px;"
-    "color:#ccc;line-height:1.5;margin-bottom:8px;'><b style='color:#ff5252;'>Screener only, not financial advice.</b> "
-    "Selling options collects a small, capped premium against a large loss: a naked short put can lose almost the "
-    "whole strike value if the stock collapses, and a naked short call (or strangle) has <b>unlimited</b> risk. "
-    "Extreme IV often comes with real news (guidance, lawsuits, M&amp;A, FDA, a crash still under way); IV can stay "
-    "high or go higher, and stocks gap through strikes. Brokers require margin approval for naked options, and "
-    "early assignment is possible. Size small or use defined-risk spreads.</div>", unsafe_allow_html=True)
-try:
-    timed("ivx_extreme_iv_screener", _ivx_render)
-except Exception as _ivx_e:
-    st.caption(f"Extreme-IV screener unavailable right now: {type(_ivx_e).__name__}: {str(_ivx_e)[:150]}")
+with _ivx_slot:                        # shown above Calm in Turbulence (1 Jan 2027), not here
+    st.markdown("---")
+    st.markdown('#### 🌋 Extreme-IV Option-Selling Screener <span style="color:#888; font-size:12px;">'
+                '(stocks only · IV Rank / IV Percentile / HV, moomoo formulas)</span>', unsafe_allow_html=True)
+    st.markdown(
+        "<div style='background:#2a1212;border:2px solid #4a1f1f;border-radius:8px;padding:8px 12px;font-size:12px;"
+        "color:#ccc;line-height:1.5;margin-bottom:8px;'><b style='color:#ff5252;'>Screener only, not financial advice.</b> "
+        "Selling options collects a small, capped premium against a large loss: a naked short put can lose almost the "
+        "whole strike value if the stock collapses, and a naked short call (or strangle) has <b>unlimited</b> risk. "
+        "Extreme IV often comes with real news (guidance, lawsuits, M&amp;A, FDA, a crash still under way); IV can stay "
+        "high or go higher, and stocks gap through strikes. Brokers require margin approval for naked options, and "
+        "early assignment is possible. Size small or use defined-risk spreads.</div>", unsafe_allow_html=True)
+    try:
+        timed("ivx_extreme_iv_screener", _ivx_render)
+    except Exception as _ivx_e:
+        st.caption(f"Extreme-IV screener unavailable right now: {type(_ivx_e).__name__}: {str(_ivx_e)[:150]}")
 
 # ==============================================================================
 # GROUP CANDLE CHARTS — an industry group drawn as a single stock (added 28 Dec 2026)
