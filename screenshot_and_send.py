@@ -154,6 +154,7 @@ SECTION_KEYWORDS = [
     "Refresh Theme Insight",
     #"Setup =",
     "Distribution Cluster [",
+    "New Highs / New Lows by Theme",
     "Weekly vs Monthly",
     "Stages",
     #"Market Regime",
@@ -162,7 +163,8 @@ SECTION_KEYWORDS = [
     #"Retry AI Analysis",
     "True Market Leader",
     "PPP = Opportunity",
-    "Downtrend Line Breakout =",
+    #"Downtrend Line Breakout =",
+    "Short Playbook (",
     #"KY v1 New Strategies",
     "RS NH B4 Price = Opportunity",
     #"Gapper Earning Drift = Opportunity",
@@ -226,14 +228,13 @@ SECTION_KEYWORDS = [
     "TML Alert (TV 1230)",
     "Test Time",
     "Asia Themes vs Top US Industry Groups",
-    "New Highs / New Lows by Theme",
 ]
 
-# The very last section to appear on the page. Its presence anywhere in the
+# The very last text on the page (last line of app.py). Its presence anywhere in the
 # DOM (main frame or iframes) is used as the "whole page has fully loaded"
 # signal -- we hold off on ALL screenshots (including the top-of-page one)
 # until this is found, so we never capture a section that's still streaming in.
-FINAL_SECTION_KEYWORD = SECTION_KEYWORDS[-1]
+FINAL_SECTION_KEYWORD = "End of page"
 
 # How long to wait for FINAL_SECTION_KEYWORD to show up before giving up and
 # capturing anyway (falls back gracefully rather than blocking forever).

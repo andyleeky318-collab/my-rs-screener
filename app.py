@@ -6736,6 +6736,147 @@ def compute_setup_avgrank_history(all_data_snapshot, ticker_dfs_all, benchmark_d
     except Exception:
         return pd.DataFrame()
 
+# Stocks only: the ETFs in KNOWN_STOCKS (the Short Candidate groups, Choppy / Oversold boxes and SetupAlpha MR use it too).
+_SAMR_ETFS = frozenset((
+    "ARKF ARKG ARKK ARKQ ARKW ARKX BETZ BITO BOTZ BUG CIBR CLOU COPX DRAM EEM ETHA EUV EWJ EWY FOTO GDX GLD GRID GXC HACK "
+    "HBMX HYDR IAI IAT IBB IBIT ICLN IGV IHF IHI IPAY IPO ITA ITB IWM IYT IYZ JETS KBE KBWB KRE KWEB LIT LYTE MAGS MJ NASA "
+    "NCLD NLR PALL PBW PEJ PICK PLTM QQQ QTUM REMX RSP SHLD SIL SLV SLX SMH SOLT SOXX SPHB SPMO SPY TAN TLT TQQQ UFO URA "
+    "USO VTV VUG WGMI XAR XBI XHB XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY XMAG XME XOP XRT XTL XTN XXRP").split())
+# _SAMR_ETFS + the INDUSTRIES funds it does not list (the Short Candidate groups and the group candle charts use it too).
+GROUP_CHART_SKIP = _SAMR_ETFS | frozenset((
+    "ARGT BLOK BOAT CNBS EDEN EFNL EIRL ENOR EPOL EWD EWG EWI EWK EWL EWN EWO EWP EWQ EWU IEUR IEV KIE MOO MSOS PPLT WQTM").split())
+
+# ==============================================================================
+# NEW HIGHS / LOWS BY THEME (added 30 Dec 2026, moved here from the bottom of the page 1 Jan 2027): today's 52-week highs
+# and lows grouped by INDUSTRIES group.
+# Read-only and no download of its own:
+#   main-list stocks : new_high_tickers / new_low_tickers, exactly the lists of the "New Highs vs New Lows" bar at the top
+#   other group stocks: the same rule (close >= highest high / <= lowest low of the prior year, liquidity filter) on the
+#                       prices the industry RS table already downloaded (cache hit)
+# Funds are left out (GROUP_CHART_SKIP). % = share of all new highs (or lows). A stock can be in more than one group, so
+# the shares can add up to more than 100 %. Shows its own time; it is not in the timing total at the bottom.
+# ==============================================================================
+import html as _nht_html
+
+NHT_HIGH, NHT_LOW = "#3b6fe0", "#c2368f"
+NHT_NO_THEME = "Not in any group"
+
+
+def _nht_hits():
+    """-> ({ticker: day %} at a new high, {ticker: day %} at a new low, number of stocks checked, newest bar date,
+    groups without prices on this run)."""
+    main = {t for t in KNOWN_STOCKS if t not in GROUP_CHART_SKIP and ticker_dfs_shared.get(t) is not None}
+
+    def day_pct(t):
+        c = ticker_dfs_shared[t]["Close"]
+        return float((c.iloc[-1] / c.iloc[-2] - 1) * 100)
+
+    highs = {t: day_pct(t) for t in new_high_tickers if t in main}
+    lows = {t: day_pct(t) for t in new_low_tickers if t in main}
+    checked, newest, no_prices = set(main), max(ticker_dfs_shared[t].index[-1] for t in main), []
+    for name, tickers in INDUSTRIES.items():
+        extra = [t for t in dict.fromkeys(tickers) if t not in checked and t not in GROUP_CHART_SKIP]
+        if not extra:
+            continue
+        try:
+            raw = download_industry_ohlc(tuple(tickers))
+            px = {k: raw[k] for k in ("High", "Low", "Close", "Volume")}
+        except Exception:
+            no_prices.append(name)
+            continue
+        for t in extra:
+            if t not in px["Close"].columns:
+                continue
+            h, l, c, v = (px[k][t].to_numpy(dtype=float) for k in px)
+            ok = ~(np.isnan(h) | np.isnan(l) | np.isnan(c) | np.isnan(v))
+            if ok.sum() < 50 or not ok[-2:].any():                  # too new for the liquidity filter, or no longer trading
+                continue
+            h, l, c, v = h[ok], l[ok], c[ok], v[ok]
+            checked.add(t)
+            last = c[-1]
+            if not (LIQ_MIN_PRICE <= last < LIQ_MAX_PRICE and v[-50:].mean() * last / 1e6 >= LIQ_MIN_DOLLAR_VOL_M):
+                continue
+            if last >= h[-260:-1].max():
+                highs[t] = float((last / c[-2] - 1) * 100)
+            if last <= l[-261:-1].min():
+                lows[t] = float((last / c[-2] - 1) * 100)
+    return highs, lows, len(checked), newest, no_prices
+
+
+def _nht_themes(hits):
+    """-> [(group, its tickers in hits, number of stocks in the group), ...], most hits first."""
+    out, placed = [], set()
+    for name, tickers in INDUSTRIES.items():
+        stocks = [t for t in dict.fromkeys(tickers) if t not in GROUP_CHART_SKIP]
+        found = [t for t in stocks if t in hits]
+        placed.update(found)
+        if found:
+            out.append((name, found, len(stocks)))
+    out.sort(key=lambda g: (-len(g[1]), -len(g[1]) / g[2], g[0]))
+    rest = [t for t in hits if t not in placed]
+    return out + ([(NHT_NO_THEME, rest, 0)] if rest else [])
+
+
+def _nht_side_html(title, hits, themes, color, biggest_first):
+    """One side: the 3 leading groups, then every group with its tickers and their day %."""
+    total = len(hits)
+    lead = "".join(
+        f"<div style='display:flex;justify-content:space-between;font-size:13px;line-height:1.7;'><span>{_nht_html.escape(n)}</span>"
+        f"<b style='color:{color};filter:brightness(1.5);'>{len(f) / total * 100:.0f}%</b></div>"
+        for n, f, size in themes[:3] if size)
+    body = ""
+    for name, found, size in themes:
+        chips = "".join(
+            f"<span style='display:inline-block;min-width:104px;margin:3px 10px 3px 0;white-space:nowrap;'><b>{t}</b> "
+            f"<span style='font-size:11px;color:{'#4cd07d' if hits[t] >= 0 else '#ff7b7b'};'>{hits[t]:+.1f}%</span></span>"
+            for t in sorted(found, key=lambda t: (-hits[t] if biggest_first else hits[t], t)))
+        of = f"<span style='color:#888;font-size:12px;'> of {size} stocks</span>" if size else ""
+        body += (f"<div style='margin-top:14px;'><div style='display:flex;justify-content:space-between;border-bottom:2px solid {color};"
+                 f"padding-bottom:3px;'><span style='font-weight:600;'>{_nht_html.escape(name)}</span>"
+                 f"<span style='white-space:nowrap;'>{len(found)}{of} · {len(found) / total * 100:.0f}%</span></div>"
+                 f"<div style='padding:5px 6px 0;font-size:13px;'>{chips}</div></div>")
+    return (f"<div style='color:#aaa;font-size:13px;margin-bottom:2px;'>{title}</div>"
+            + (lead + body if total else "<div style='color:#888;font-size:13px;'>None today</div>"))
+
+
+def _nht_render():
+    t0 = time.perf_counter()
+    highs, lows, checked, newest, no_prices = _nht_hits()
+    nh, nl = len(highs), len(lows)
+    share = nh / (nh + nl) * 100 if nh + nl else 50
+    if nh and nl:
+        share = min(max(share, 12), 88)         # keeps both labels readable
+    themes_h, themes_l = _nht_themes(highs), _nht_themes(lows)
+    if themes_h and themes_h[0][2]:
+        n, f, size = themes_h[0]
+        st.markdown(f"<div style='font-size:14px;margin-bottom:6px;'>Leading today: <b>{_nht_html.escape(n)}</b> makes up "
+                    f"<b>{len(f) / nh * 100:.0f}%</b> of the new highs ({len(f)} of {nh}).</div>", unsafe_allow_html=True)
+    st.markdown(
+        f"<div style='display:flex;justify-content:space-between;align-items:center;height:30px;border-radius:7px;padding:0 12px;"
+        f"color:#fff;font-weight:700;font-size:13px;margin-bottom:10px;"
+        f"background:linear-gradient(90deg,{NHT_HIGH} {share:.1f}%,{NHT_LOW} {share:.1f}%);'>"
+        f"<span>New Highs {nh}</span><span>{nl} New Lows</span></div>", unsafe_allow_html=True)
+    left, right = st.columns(2, gap="large")
+    left.markdown(_nht_side_html("Leading themes", highs, themes_h, NHT_HIGH, True), unsafe_allow_html=True)
+    right.markdown(_nht_side_html("Lagging themes", lows, themes_l, NHT_LOW, False), unsafe_allow_html=True)
+    st.caption(
+        f"{checked:,} stocks checked, prices to {newest:%d %b %Y}: the main list plus every other stock in your industry groups, so the counts "
+        f"differ from the bar at the top (main list only, funds included). Same rule: close at or above the prior 52-week high, or at or below the prior "
+        f"52-week low, with the usual price and volume filter. Funds are left out. % after a ticker = move today; % on a group = its share of all "
+        f"new highs or lows. A stock can be in more than one group, so the shares can add up to more than 100%. "
+        + (f"⚠️ Prices missing on this run, so some stocks are not checked: {', '.join(no_prices)}. " if no_prices else "")
+        + f"This section took {time.perf_counter() - t0:.1f} s.")
+
+
+st.markdown("---")
+st.markdown("#### 🏔️ New Highs / New Lows by Theme <span style='color:#888;font-size:12px;'>today's 52-week highs and lows, "
+            "grouped by industry group</span>", unsafe_allow_html=True)
+try:
+    _nht_render()
+except Exception as _nht_e:
+    st.warning(f"New Highs / New Lows by Theme unavailable right now: {type(_nht_e).__name__}: {str(_nht_e)[:150]}")
+
+
 st.markdown("---")
 
 #st.markdown("#### 📊 Industry RS Quadrant Map (Weekly vs Monthly)")
@@ -8397,16 +8538,17 @@ if not tml_hist.empty:
             # Days with no leaders count as 0% (the line stays flat)
             _tml_px = (1 + _tml_day.fillna(0) / 100).cumprod() * 100
             _tml_total = _tml_px.iloc[-1] - 100
-            st.markdown(
-                f"###### 👑 True Market Leader Price Index "
-                f"({_tml_total:+.2f}% over {len(_tml_px)} sessions, start = 100)"
-            )
+            # st.markdown(
+            #     f"###### 👑 True Market Leader Price Index "
+            #     f"({_tml_total:+.2f}% over {len(_tml_px)} sessions, start = 100)"
+            # )
             _tml_fig = go.Figure(go.Scatter(
                 x=chart_df_tml_rise["Date"], y=_tml_px, mode="lines",
                 line=dict(color="#00FF00", width=2),
                 customdata=_tml_day,
                 hovertemplate="%{x}<br>Index %{y:.2f}<br>Day %{customdata:+.2f}%<extra></extra>",
             ))
+            _tml_fig.add_hline(y=100, line=dict(color="#FFFFFF", width=4), layer="below")   # start level, behind the green line
             _tml_fig.update_layout(
                 height=350, margin=dict(l=4, r=4, t=8, b=18),
                 plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
@@ -9830,16 +9972,7 @@ SHORT_GRP_MIN_ATR = 7.0
 SHORT_GRP_MIN_STOCKS = 3
 SHORT_GRP_MIN_SHARE = 33.0
 
-# Stocks only: the ETFs in KNOWN_STOCKS (moved up from the Choppy / Oversold boxes; the SetupAlpha MR section uses it too).
-_SAMR_ETFS = frozenset((
-    "ARKF ARKG ARKK ARKQ ARKW ARKX BETZ BITO BOTZ BUG CIBR CLOU COPX DRAM EEM ETHA EUV EWJ EWY FOTO GDX GLD GRID GXC HACK "
-    "HBMX HYDR IAI IAT IBB IBIT ICLN IGV IHF IHI IPAY IPO ITA ITB IWM IYT IYZ JETS KBE KBWB KRE KWEB LIT LYTE MAGS MJ NASA "
-    "NCLD NLR PALL PBW PEJ PICK PLTM QQQ QTUM REMX RSP SHLD SIL SLV SLX SMH SOLT SOXX SPHB SPMO SPY TAN TLT TQQQ UFO URA "
-    "USO VTV VUG WGMI XAR XBI XHB XLB XLC XLE XLF XLI XLK XLP XLRE XLU XLV XLY XMAG XME XOP XRT XTL XTN XXRP").split())
-# _SAMR_ETFS + the INDUSTRIES funds it does not list (moved up from the group candle charts, which use it too).
-GROUP_CHART_SKIP = _SAMR_ETFS | frozenset((
-    "ARGT BLOK BOAT CNBS EDEN EFNL EIRL ENOR EPOL EWD EWG EWI EWK EWL EWN EWO EWP EWQ EWU IEUR IEV KIE MOO MSOS PPLT WQTM").split())
-
+# GROUP_CHART_SKIP (the funds) is defined further up (New Highs / New Lows by Theme).
 
 def _short_grp_scan(raw, tickers):
     """-> (number of counted stocks, [(ticker, ATR multiple, day %, red reversal today), ...] of the extended ones)."""
@@ -31584,9 +31717,8 @@ except Exception as _tml_e:
     st.warning(f"TML alert section unavailable right now: {type(_tml_e).__name__}: {str(_tml_e)[:150]}")
 
 # ── Timing Summary ───────────────────────────────────────────────────────────
-# Keep this below every other section: it then covers every timed() call above, and screenshot_and_send.py waits
-# for its title (last entry of SECTION_KEYWORDS) as the sign that the whole page has rendered.
-# Only the Asia themes section comes after it, on purpose (own time, not in this total, not in the screenshots).
+# Keep this below every other section: it then covers every timed() call above.
+# Only the Asia themes section comes after it, on purpose (own time, not in this total).
 st.markdown("---")
 st.markdown("#### ⏱ Test Time")
 
@@ -31986,131 +32118,6 @@ except Exception as _asia_e:
     st.warning(f"Asia themes unavailable right now: {type(_asia_e).__name__}: {str(_asia_e)[:150]}")
 
 
-# ==============================================================================
-# NEW HIGHS / LOWS BY THEME (added 30 Dec 2026): today's 52-week highs and lows grouped by INDUSTRIES group.
-# Read-only and no download of its own:
-#   main-list stocks : new_high_tickers / new_low_tickers, exactly the lists of the "New Highs vs New Lows" bar at the top
-#   other group stocks: the same rule (close >= highest high / <= lowest low of the prior year, liquidity filter) on the
-#                       prices the industry RS table already downloaded (cache hit)
-# Funds are left out (GROUP_CHART_SKIP). % = share of all new highs (or lows). A stock can be in more than one group, so
-# the shares can add up to more than 100 %. Below Test Time on purpose, like the Asia section: not in that total.
-# ==============================================================================
-import html as _nht_html
-
-NHT_HIGH, NHT_LOW = "#3b6fe0", "#c2368f"
-NHT_NO_THEME = "Not in any group"
-
-
-def _nht_hits():
-    """-> ({ticker: day %} at a new high, {ticker: day %} at a new low, number of stocks checked, newest bar date,
-    groups without prices on this run)."""
-    main = {t for t in KNOWN_STOCKS if t not in GROUP_CHART_SKIP and ticker_dfs_shared.get(t) is not None}
-
-    def day_pct(t):
-        c = ticker_dfs_shared[t]["Close"]
-        return float((c.iloc[-1] / c.iloc[-2] - 1) * 100)
-
-    highs = {t: day_pct(t) for t in new_high_tickers if t in main}
-    lows = {t: day_pct(t) for t in new_low_tickers if t in main}
-    checked, newest, no_prices = set(main), max(ticker_dfs_shared[t].index[-1] for t in main), []
-    for name, tickers in INDUSTRIES.items():
-        extra = [t for t in dict.fromkeys(tickers) if t not in checked and t not in GROUP_CHART_SKIP]
-        if not extra:
-            continue
-        try:
-            raw = download_industry_ohlc(tuple(tickers))
-            px = {k: raw[k] for k in ("High", "Low", "Close", "Volume")}
-        except Exception:
-            no_prices.append(name)
-            continue
-        for t in extra:
-            if t not in px["Close"].columns:
-                continue
-            h, l, c, v = (px[k][t].to_numpy(dtype=float) for k in px)
-            ok = ~(np.isnan(h) | np.isnan(l) | np.isnan(c) | np.isnan(v))
-            if ok.sum() < 50 or not ok[-2:].any():                  # too new for the liquidity filter, or no longer trading
-                continue
-            h, l, c, v = h[ok], l[ok], c[ok], v[ok]
-            checked.add(t)
-            last = c[-1]
-            if not (LIQ_MIN_PRICE <= last < LIQ_MAX_PRICE and v[-50:].mean() * last / 1e6 >= LIQ_MIN_DOLLAR_VOL_M):
-                continue
-            if last >= h[-260:-1].max():
-                highs[t] = float((last / c[-2] - 1) * 100)
-            if last <= l[-261:-1].min():
-                lows[t] = float((last / c[-2] - 1) * 100)
-    return highs, lows, len(checked), newest, no_prices
-
-
-def _nht_themes(hits):
-    """-> [(group, its tickers in hits, number of stocks in the group), ...], most hits first."""
-    out, placed = [], set()
-    for name, tickers in INDUSTRIES.items():
-        stocks = [t for t in dict.fromkeys(tickers) if t not in GROUP_CHART_SKIP]
-        found = [t for t in stocks if t in hits]
-        placed.update(found)
-        if found:
-            out.append((name, found, len(stocks)))
-    out.sort(key=lambda g: (-len(g[1]), -len(g[1]) / g[2], g[0]))
-    rest = [t for t in hits if t not in placed]
-    return out + ([(NHT_NO_THEME, rest, 0)] if rest else [])
-
-
-def _nht_side_html(title, hits, themes, color, biggest_first):
-    """One side: the 3 leading groups, then every group with its tickers and their day %."""
-    total = len(hits)
-    lead = "".join(
-        f"<div style='display:flex;justify-content:space-between;font-size:13px;line-height:1.7;'><span>{_nht_html.escape(n)}</span>"
-        f"<b style='color:{color};filter:brightness(1.5);'>{len(f) / total * 100:.0f}%</b></div>"
-        for n, f, size in themes[:3] if size)
-    body = ""
-    for name, found, size in themes:
-        chips = "".join(
-            f"<span style='display:inline-block;min-width:104px;margin:3px 10px 3px 0;white-space:nowrap;'><b>{t}</b> "
-            f"<span style='font-size:11px;color:{'#4cd07d' if hits[t] >= 0 else '#ff7b7b'};'>{hits[t]:+.1f}%</span></span>"
-            for t in sorted(found, key=lambda t: (-hits[t] if biggest_first else hits[t], t)))
-        of = f"<span style='color:#888;font-size:12px;'> of {size} stocks</span>" if size else ""
-        body += (f"<div style='margin-top:14px;'><div style='display:flex;justify-content:space-between;border-bottom:2px solid {color};"
-                 f"padding-bottom:3px;'><span style='font-weight:600;'>{_nht_html.escape(name)}</span>"
-                 f"<span style='white-space:nowrap;'>{len(found)}{of} · {len(found) / total * 100:.0f}%</span></div>"
-                 f"<div style='padding:5px 6px 0;font-size:13px;'>{chips}</div></div>")
-    return (f"<div style='color:#aaa;font-size:13px;margin-bottom:2px;'>{title}</div>"
-            + (lead + body if total else "<div style='color:#888;font-size:13px;'>None today</div>"))
-
-
-def _nht_render():
-    t0 = time.perf_counter()
-    highs, lows, checked, newest, no_prices = _nht_hits()
-    nh, nl = len(highs), len(lows)
-    share = nh / (nh + nl) * 100 if nh + nl else 50
-    if nh and nl:
-        share = min(max(share, 12), 88)         # keeps both labels readable
-    themes_h, themes_l = _nht_themes(highs), _nht_themes(lows)
-    if themes_h and themes_h[0][2]:
-        n, f, size = themes_h[0]
-        st.markdown(f"<div style='font-size:14px;margin-bottom:6px;'>Leading today: <b>{_nht_html.escape(n)}</b> makes up "
-                    f"<b>{len(f) / nh * 100:.0f}%</b> of the new highs ({len(f)} of {nh}).</div>", unsafe_allow_html=True)
-    st.markdown(
-        f"<div style='display:flex;justify-content:space-between;align-items:center;height:30px;border-radius:7px;padding:0 12px;"
-        f"color:#fff;font-weight:700;font-size:13px;margin-bottom:10px;"
-        f"background:linear-gradient(90deg,{NHT_HIGH} {share:.1f}%,{NHT_LOW} {share:.1f}%);'>"
-        f"<span>New Highs {nh}</span><span>{nl} New Lows</span></div>", unsafe_allow_html=True)
-    left, right = st.columns(2, gap="large")
-    left.markdown(_nht_side_html("Leading themes", highs, themes_h, NHT_HIGH, True), unsafe_allow_html=True)
-    right.markdown(_nht_side_html("Lagging themes", lows, themes_l, NHT_LOW, False), unsafe_allow_html=True)
-    st.caption(
-        f"{checked:,} stocks checked, prices to {newest:%d %b %Y}: the main list plus every other stock in your industry groups, so the counts "
-        f"differ from the bar at the top (main list only, funds included). Same rule: close at or above the prior 52-week high, or at or below the prior "
-        f"52-week low, with the usual price and volume filter. Funds are left out. % after a ticker = move today; % on a group = its share of all "
-        f"new highs or lows. A stock can be in more than one group, so the shares can add up to more than 100%. "
-        + (f"⚠️ Prices missing on this run, so some stocks are not checked: {', '.join(no_prices)}. " if no_prices else "")
-        + f"This section took {time.perf_counter() - t0:.1f} s (not in Test Time).")
-
-
-st.markdown("---")
-st.markdown("#### 🏔️ New Highs / New Lows by Theme <span style='color:#888;font-size:12px;'>today's 52-week highs and lows, "
-            "grouped by industry group</span>", unsafe_allow_html=True)
-try:
-    _nht_render()
-except Exception as _nht_e:
-    st.warning(f"New Highs / New Lows by Theme unavailable right now: {type(_nht_e).__name__}: {str(_nht_e)[:150]}")
+# Keep this as the very last line of the page: screenshot_and_send.py waits for this text (FINAL_SECTION_KEYWORD) as the
+# sign that everything above it has rendered.
+st.caption("End of page")
