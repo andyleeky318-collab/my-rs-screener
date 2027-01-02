@@ -22408,7 +22408,7 @@ def compute_market_verdict():
         ma20 = np.mean(counts_list[-20:]) if len(counts_list) >= 20 else np.mean(counts_list)
         current_c = counts_list[-1]
         if ma5 > ma20 and current_c >= ma20:
-            p5_score, p5_label = 90, "Expanding momentum"
+            p5_score, p5_label = 100, "Expanding momentum"
         elif ma5 < ma20 and current_c <= ma20:
             p5_score, p5_label = 15, "Deteriorating breadth"
         else:
@@ -22954,6 +22954,70 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+with st.expander("Lazy Exposure points breakdown"):
+    # Raw pillar ceilings. The live weights and scores come from compute_market_verdict().
+    pillar_maximums = {
+        "1 Month Leading Theme": (100, "Every tracked theme has a positive one-month return."),
+        "Pine RS Table Breadth": (100, "Every theme with a valid RS21 reading scores at least 80."),
+        "RS Quadrant Map": (100, "Every industry has weekly RS ≥ 50, placing it in Strong or Improving."),
+        "Pie Chart RSI (Sector Momentum)": (100, "Average 14-day sector ETF RSI approaches 100."),
+        "ETF Risk Appetite": (100, "Average normalized slope across the risk-on ETF ratios is at least +1% per session."),
+        "Sector Heatmap Breadth": (100, "Every included sector ETF has a positive 21-session return."),
+        "RRG Rotation": (100, "Every included ETF has RS Momentum ≥ 100, placing it in Leading or Improving."),
+        "Accumulation Rating": (100, "Every theme with a valid reading has an average up/down volume ratio ≥ 1.0."),
+        "ETF Stage2/4 (watchlist)": (100, "Average Stage 2 share across the watchlist exceeds Stage 4 share by at least 50 percentage points."),
+        "Stage Breadth": (100, "Stage 2 share exceeds Stage 4 share by at least 50 percentage points."),
+        "Market Regime": (100, "More than 70% of stocks are above their 200 EMA."),
+        "Minervini Breadth Trend": (100, "The 5-day average count is above the 20-day average, and the latest count is at or above the 20-day average."),
+        "Market Internal": (95, "MCSI is above its level five sessions ago and its 10-day SMA, with MCO ≤ −1σ."),
+        "Healthy Pullback vs Deterioration": (100, "Every evaluated pullback is labeled Healthy."),
+        "Breakout Health": (100, "Every scored breakout avoids −1R within 3 sessions, hits +1R within 5 and +2R within 10, and passes the day-5 pivot check."),
+        "Distribution Days": (100, "SPY, QQQ, SMH, and IWM each have zero distribution days."),
+        "VIX Term Structure": (100, "VIX divided by VIX3M is 0.95 or lower."),
+        "Credit Spread (HYG/LQD)": (100, "HYG/LQD is at least 1.25% above its 20-day moving average."),
+        "Equity Risk Premium (ERP)": (100, "S&P 500 forward earnings yield exceeds the 10-year Treasury yield by at least 2.8 percentage points."),
+        "S&P 500 Valuation (P/E vs 10Y)": (100, "Each available P/E measure ranks at the 0th percentile of its 10-year reference sample."),
+    }
+    point_rows = []
+    for name, score, _, _ in pillar_breakdown:
+        weight = pillar_weights[name]
+        max_score, max_condition = pillar_maximums[name]
+        current_points = score * weight
+        max_points = max_score * weight
+        point_rows.append({
+            "Pillar": pillar_display_names.get(name, name),
+            "Weight": weight,
+            "Current points": current_points,
+            "Max points": max_points,
+            "Points below max": max(0.0, max_points - current_points),
+            "Condition for max": max_condition,
+        })
+    max_total = sum(row["Max points"] for row in point_rows)
+    point_rows.append({
+        "Pillar": "Total",
+        "Weight": sum(row["Weight"] for row in point_rows),
+        "Current points": composite_score,
+        "Max points": max_total,
+        "Points below max": max(0.0, max_total - composite_score),
+        "Condition for max": "Theoretical total if all weighted pillars reach their ceilings.",
+    })
+    points_table = pd.DataFrame(point_rows).set_index("Pillar")
+
+    def highlight_largest_gaps(gaps):
+        pillar_gaps = gaps.drop(index="Total").round(2)
+        largest = pillar_gaps[pillar_gaps > 0].nlargest(3, keep="all").index
+        return ["color: #FF6B6B; font-weight: bold" if pillar in largest else "" for pillar in gaps.index]
+
+    st.table(points_table.style.format({
+        "Weight": "{:.0%}", "Current points": "{:.2f}", "Max points": "{:.2f}", "Points below max": "{:.2f}",
+    }).apply(highlight_largest_gaps, subset=["Points below max"]))
+    st.caption(
+        "The three largest positive pillar gaps are shown in red, including ties at the cutoff. "
+        "Points equal the raw pillar score multiplied by its weight. The RSI and valuation figures are theoretical ceilings. "
+        "Zero average RSI loss is treated as missing, and the Yahoo valuation fallback uses a static band."
+    )
+
 
 def _lazy_exposure_trading_date():
     """Last US trading day in the price data (latest SPY bar), like KQ_Breakout_Healthy.txt (29 Dec 2026).
