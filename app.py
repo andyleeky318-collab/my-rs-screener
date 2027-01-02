@@ -16888,12 +16888,12 @@ def explain_volatility_hits(tickers_tuple):
 # Drop this in place of the existing "📅 Upcoming Earnings" section.
 # ==============================================================================
 
-@st.cache_data(ttl=21600)
+@st.cache_data(ttl=3600)
 def fetch_known_stocks_weekly_earnings(stocks_tuple):
     """
     Fetch KNOWN_STOCKS earnings for the current (or upcoming, if it's the
     weekend) Mon-Fri week from Finnhub.
-    Returns (df, monday_date, friday_date). df columns: Ticker, Date, Hour.
+    Returns (df, monday_date, friday_date), including reported and estimated EPS and revenue.
     """
     finnhub_key = st.secrets.get("FINNHUB_API_KEY")
 
@@ -16922,7 +16922,7 @@ def fetch_known_stocks_weekly_earnings(stocks_tuple):
         data = resp.json()
         rows = data.get("earningsCalendar", []) or []
     except Exception as e:
-        st.warning(f"Finnhub earnings fetch error: {e}")
+        st.warning(f"Finnhub weekly earnings fetch failed ({type(e).__name__}).")
         return pd.DataFrame(), monday, friday
 
     filtered = [r for r in rows if r.get("symbol") in known_set]
@@ -16933,6 +16933,10 @@ def fetch_known_stocks_weekly_earnings(stocks_tuple):
         "Ticker": r.get("symbol"),
         "Date": r.get("date"),
         "Hour": r.get("hour"),  # bmo / amc / dmh
+        "EPS Actual": r.get("epsActual"),
+        "EPS Estimate": r.get("epsEstimate"),
+        "Revenue Actual": r.get("revenueActual"),
+        "Revenue Estimate": r.get("revenueEstimate"),
     } for r in filtered])
 
     return df.reset_index(drop=True), monday, friday
@@ -17602,6 +17606,146 @@ else:
             analyst_grades_df.sort_values("Date", ascending=False),
             use_container_width=True, hide_index=True
         )
+
+
+def _earnings_surprise(actual, estimate):
+    """Return the surprise direction and display text, including for zero or negative estimates."""
+    actual, estimate = pd.to_numeric([actual, estimate], errors="coerce")
+    if not (np.isfinite(actual) and np.isfinite(estimate)):
+        return None, "—"
+    delta = actual - estimate
+    direction = 0 if np.isclose(actual, estimate, rtol=1e-9, atol=1e-9) else int(np.sign(delta))
+    label = {-1: "Miss", 0: "Met", 1: "Beat"}[direction]
+    if direction == 0:
+        return direction, "Met"
+    if estimate == 0:
+        return direction, f"{label} ({delta:+,.4g} vs 0 est.)"
+    return direction, f"{label} {delta / abs(estimate):+.2%}"
+
+
+def _earnings_close_reaction(day, hour, sessions, prices):
+    """Compare consecutive US session closes around the scheduled release."""
+    if hour not in ("bmo", "amc", "dmh"):
+        return None, "Release time unknown"
+    after_close = hour == "amc"
+    i = sessions.searchsorted(day, side="right" if after_close else "left")
+    if i == len(sessions):
+        return None, "Waiting for reaction close"
+    if i == 0 or sessions[i if not after_close else i - 1] != day:
+        return None, "Release session unavailable"
+    if prices is None or prices.empty:
+        return None, "Price data unavailable"
+    close = prices["Close"].copy()
+    close.index = close.index.date
+    close = close[~close.index.duplicated(keep="last")]
+    before, after = close.reindex([sessions[i - 1], sessions[i]])
+    if not (np.isfinite(before) and np.isfinite(after) and before > 0 and after > 0):
+        return None, "Price data unavailable"
+    return 100 * (after / before - 1), sessions[i].isoformat()
+
+
+def render_weekly_earnings_reactions(calendar, stock_prices, benchmark_prices):
+    if calendar.empty:
+        st.info("No earnings entries for the displayed week.")
+        return
+
+    now_ny = datetime.datetime.now(ZoneInfo("America/New_York"))
+    last_allowed_day = now_ny.date()
+    if now_ny.hour < 16:
+        last_allowed_day -= datetime.timedelta(days=1)
+    sessions = pd.Index(benchmark_prices["Close"].dropna().index.date).unique().sort_values()
+    sessions = sessions[sessions <= last_allowed_day]
+
+    rows = []
+    for _, event in calendar.sort_values(["Date", "Ticker"]).iterrows():
+        day = pd.to_datetime(event["Date"], errors="coerce")
+        if pd.isna(day):
+            continue
+        hour = event["Hour"]
+        ticker = event["Ticker"]
+        eps, eps_text = _earnings_surprise(event["EPS Actual"], event["EPS Estimate"])
+        rev, rev_text = _earnings_surprise(event["Revenue Actual"], event["Revenue Estimate"])
+        reported = pd.notna(event["EPS Actual"]) or pd.notna(event["Revenue Actual"])
+        move, reaction_day = (None, "—")
+
+        if not reported:
+            result, verdict = "Awaiting actuals", "Awaiting report data"
+        else:
+            move, reaction_day = _earnings_close_reaction(day.date(), hour, sessions, stock_prices.get(ticker))
+            if eps is None or rev is None:
+                result = "Incomplete"
+            elif eps * rev < 0:
+                result = "Mixed"
+            else:
+                result = "Positive" if eps + rev > 0 else "Negative" if eps + rev < 0 else "In line"
+
+            if move is None:
+                verdict = reaction_day
+            else:
+                price = "Flat" if abs(move) < 0.10 else "Up" if move > 0 else "Down"
+                if result in ("Mixed", "Incomplete", "In line"):
+                    verdict = f"{result} earnings · price {price.lower()}"
+                elif price == "Flat":
+                    verdict = f"Flat price · {result.lower()} earnings"
+                else:
+                    aligned = (price == "Up") == (result == "Positive")
+                    verdict = f"{'Aligned' if aligned else 'Opposite'} · {price.lower()} on {result.lower()} earnings"
+
+        rows.append({
+            "Ticker": ticker, "Report date": day.date().isoformat(),
+            "Release": {"bmo": "Before open", "amc": "After close", "dmh": "During session"}.get(hour, "Unknown"),
+            "EPS surprise": eps_text, "Revenue surprise": rev_text, "Earnings": result,
+            "Price move": move, "Reaction close": reaction_day if move is not None else "—", "Verdict": verdict,
+        })
+
+    if not rows:
+        st.info("No dated earnings entries for the displayed week.")
+        return
+
+    verdict_colors = {"Aligned": "#00e676", "Opposite": "#FF6B6B", "Mixed": "#FFD54F"}
+    earnings_colors = {
+        "Beat": "#00e676", "Miss": "#FF6B6B",
+        "Positive": "#00e676", "Negative": "#FF6B6B", "Mixed": "#FFD54F",
+    }
+
+    def earnings_style(value):
+        color = earnings_colors.get(value.split(" ", 1)[0])
+        return f"color: {color}; font-weight: bold" if color else ""
+
+    def reaction_styles(row):
+        move = row["Price move"]
+        move_style = ""
+        if pd.notna(move) and abs(move) >= 0.10:
+            move_style = f"color: {'#00e676' if move > 0 else '#FF6B6B'}; font-weight: bold"
+        verdict_color = verdict_colors.get(row["Verdict"].split(" ", 1)[0])
+        verdict_style = f"color: {verdict_color}; font-weight: bold" if verdict_color else ""
+        return [move_style, verdict_style]
+
+    reactions = pd.DataFrame(rows)
+    verdict_counts = reactions["Verdict"].str.split(n=1).str[0].value_counts()
+    verdict_summary = " · ".join(
+        f"<strong style='color:{color};'>{label} ({verdict_counts.get(label, 0)})</strong>"
+        for label, color in verdict_colors.items()
+    )
+    st.markdown(verdict_summary, unsafe_allow_html=True)
+
+    styled_reactions = reactions.style.apply(reaction_styles, axis=1, subset=["Price move", "Verdict"])
+    styled_reactions = styled_reactions.map(earnings_style, subset=["EPS surprise", "Revenue surprise", "Earnings"])
+    st.dataframe(
+        styled_reactions, hide_index=True, width="stretch",
+        column_config={"Price move": st.column_config.NumberColumn(format="%+.2f%%")},
+    )
+    st.caption(
+        "Price move uses adjusted closes. Before-open and during-session releases use the report day's close versus the prior close. "
+        "After-close releases use the next trading close versus the report day's close. Moves under 0.10% in either direction count as flat. "
+        "Surprises use (actual − estimate) ÷ |estimate|, or the raw difference when the estimate is zero. "
+        "A beat and a miss make a mixed result. Alignment describes direction only."
+    )
+
+
+st.markdown("---")
+st.markdown(f"#### 📊 Earnings Price Reactions ({week_label})")
+render_weekly_earnings_reactions(weekly_earnings_df, ticker_dfs_shared, benchmark_df_shared)
 
 # ==============================================================================
 # 22. RELATIVE ROTATION GRAPH (RRG) — LIME_STOCKS vs SPY
@@ -18785,20 +18929,11 @@ except Exception:
 # Same visual style as the Distribution/Stalling boxes above.
 # ==============================================================================
 
-@st.cache_data(ttl=3600)
-def compute_atr_multiple_above_ma50(ticker):
-    """
-    atr_multiple = (% gain from 50-day MA) / (ATR14 as % of price)
-    Same formula used elsewhere in the app (PowerTrend / Value Trap sections).
-    """
-    df = index_daily_bars(ticker, "6mo")[0]
-    df = df[["High", "Low", "Close"]].dropna()
-
+def _index_atr_extension(df, average):
+    """Distance from a moving average, in units of ATR as a share of price."""
     close = df["Close"]
     high = df["High"]
     low = df["Low"]
-
-    sma50 = close.rolling(50).mean()
 
     tr = pd.concat([
         high - low,
@@ -18808,10 +18943,14 @@ def compute_atr_multiple_above_ma50(ticker):
     atr14 = tr.rolling(14).mean()
     atr_pct = (atr14 / close) * 100
 
-    pct_gain = ((close - sma50) / sma50) * 100
-    atr_multiple = pct_gain / atr_pct.replace(0, np.nan)
+    pct_gain = ((close - average) / average) * 100
+    return pct_gain / atr_pct.replace(0, np.nan)
 
-    val = atr_multiple.iloc[-1]
+
+@st.cache_data(ttl=3600)
+def compute_atr_multiple_above_ma50(ticker):
+    df = index_daily_bars(ticker, "6mo")[0][["High", "Low", "Close"]].dropna()
+    val = _index_atr_extension(df, df["Close"].rolling(50).mean()).iloc[-1]
     return None if pd.isna(val) else float(val)
 
 
@@ -18821,27 +18960,8 @@ def compute_ema21_atr_multiple(ticker):
     but measured from the 21-day EMA instead of the 50-day SMA — a faster,
     tighter reference line, so this reads the SHORT-TERM extension level.
     """
-    df = index_daily_bars(ticker, "6mo")[0]
-    df = df[["High", "Low", "Close"]].dropna()
-
-    close = df["Close"]
-    high = df["High"]
-    low = df["Low"]
-
-    ema21 = close.ewm(span=21, adjust=False).mean()
-
-    tr = pd.concat([
-        high - low,
-        (high - close.shift(1)).abs(),
-        (low - close.shift(1)).abs()
-    ], axis=1).max(axis=1)
-    atr14 = tr.rolling(14).mean()
-    atr_pct = (atr14 / close) * 100
-
-    pct_gain = ((close - ema21) / ema21) * 100
-    atr_multiple = pct_gain / atr_pct.replace(0, np.nan)
-
-    val = atr_multiple.iloc[-1]
+    df = index_daily_bars(ticker, "6mo")[0][["High", "Low", "Close"]].dropna()
+    val = _index_atr_extension(df, df["Close"].ewm(span=21, adjust=False).mean()).iloc[-1]
     return None if pd.isna(val) else float(val)
 
 
@@ -29576,8 +29696,39 @@ _AMV_TYPES = [   # key, name, trend or overlay, what it means for trading
     ("iv", "🎲 Volatility / option selling", "overlay", "Option premium is rich: see the Extreme-IV screener below"),
     ("os", "🌊 Oversold rally", "overlay", "Washout bounce: quick entries, quick profits"),
     ("ra", "🌱 Rally attempt", "overlay", "A status, not a buy signal: start small, add only as the checks turn green"),
-    ("ps", "🎢 Parabolic short", "overlay", "Climax runs: watch for the first red reversal day; tighten stops on extended longs"),
+    ("ps", "🎢 Parabolic short", "overlay", "Climax runs: review exposure when indexes are stretched; watch for reversal evidence before flagging a short setup"),
 ]
+
+
+def _amv_index_reversal(ticker, sma_threshold, ema_threshold, completed_sessions):
+    """Check for a red close after a stretched session, using finished daily bars."""
+    try:
+        bars = index_daily_bars(ticker, "6mo")[0][["Open", "High", "Low", "Close"]].dropna().sort_index()
+    except IndexDataMissing:
+        return ticker, "Reversal data unavailable", None
+    if len(completed_sessions) < 2:
+        return ticker, "Completed sessions unavailable", None
+    last_day = completed_sessions[-1].date()
+    bars = bars[bars.index.date <= last_day]
+    expected = tuple(session.date() for session in completed_sessions[-2:])
+    if len(bars) < 51 or tuple(bars.index[-2:].date) != expected:
+        return ticker, "Reversal data unavailable", None
+
+    close = bars["Close"]
+    sma_distance = _index_atr_extension(bars, close.rolling(50).mean()).iloc[-2:]
+    ema_distance = _index_atr_extension(bars, close.ewm(span=21, adjust=False).mean()).iloc[-2:]
+    if not (np.isfinite(sma_distance).all() and np.isfinite(ema_distance).all()):
+        return ticker, "Reversal data unavailable", None
+
+    stretched = (sma_distance >= sma_threshold) | (ema_distance >= ema_threshold)
+    red_close = close.iloc[-1] < min(bars["Open"].iloc[-1], close.iloc[-2])
+    if stretched.iloc[-2] and red_close:
+        status = "Reversal confirmed · potential short setup"
+    elif stretched.any():
+        status = "Extended · no reversal confirmation"
+    else:
+        status = "No qualifying stretch in the last two sessions"
+    return ticker, status, last_day
 
 
 def _amv_market_types():
@@ -29658,7 +29809,23 @@ def _amv_market_types():
     in_corr = [r.get("state") == "correction" for r in ftd.values() if isinstance(r, dict) and r.get("state")]
     s2, s4 = sc.get(2), sc.get(4)
     tilt_bo = None if n_bo is None or n_pb is None or not n_bo + n_pb else n_bo > n_pb
-    q_atr = [x for x in (osx.get("spy_atrm"), osx.get("qqq_atrm")) if x is not None and np.isfinite(x)]
+    index_extensions = (
+        ("SPY 50 SMA", val("spy_atr_mult"), SPY_ATR_THRESHOLD),
+        ("SPY 21 EMA", val("spy_ema21_atr_mult"), SPY_EMA21_ATR_THRESHOLD),
+        ("QQQ 50 SMA", val("qqq_atr_mult"), QQQ_ATR_THRESHOLD),
+        ("QQQ 21 EMA", val("qqq_ema21_atr_mult"), QQQ_EMA21_ATR_THRESHOLD),
+    )
+    extension_summary = ", ".join(
+        f"{label} {_amv_f(value, '{:+.1f}')} ATR (stretch threshold {threshold:g})"
+        for label, value, threshold in index_extensions
+    )
+    extension_met = any(value is not None and value >= threshold for _, value, threshold in index_extensions)
+    index_stretched = True if extension_met else None if any(value is None for _, value, _ in index_extensions) else False
+    completed_sessions = _index_sessions_done()
+    index_reversals = (
+        _amv_index_reversal("SPY", SPY_ATR_THRESHOLD, SPY_EMA21_ATR_THRESHOLD, completed_sessions),
+        _amv_index_reversal("QQQ", QQQ_ATR_THRESHOLD, QQQ_EMA21_ATR_THRESHOLD, completed_sessions),
+    )
 
     # ---- the trend type: exactly one, from closes only ----
     down = p < m200 and (m50 < m200 or not up200)
@@ -29739,7 +29906,7 @@ def _amv_market_types():
             ck("distribution days since the follow-through", ra_dist, lambda x: x <= 1)]},
         "ps": {"rule": "3+ parabolic stocks, or an extended group", "met": ps_on, "checks": [
             ck("parabolic stocks", n_ext, lambda x: x >= 3), ck("extended groups", n_grp, lambda x: x >= 1), ck("short playbook", n_play, lambda x: x >= 3),
-            ck("index ATR multiple", max(q_atr) if q_atr else None, lambda x: x >= 4, "{:.1f}"),
+            (f"Index stretch ({extension_summary})", index_stretched),
             (f"leveraged ETF mood {mood or 'n/a'}", None if not mood or "Building" in mood else "Euphoria" in mood)]},
     }
     for r in rows.values():
@@ -29747,7 +29914,12 @@ def _amv_market_types():
         r["yes"], r["of"] = sum(known), len(known)
         r["score"] = round((50 if r["met"] else 0) + (50 * r["yes"] / r["of"] if r["of"] else 0))
     return {"main": main, "on": [k for k in ("mr", "iv", "os", "ra", "ps") if rows[k]["met"]], "rows": rows, "px": px, "counts": n,
-            "vix": (v, v_rank, hv20, term), "dd": dd, "rsi2": rsi2}
+            "vix": (v, v_rank, hv20, term), "dd": dd, "rsi2": rsi2, "index_extension": extension_summary,
+            "index_reversals": index_reversals}
+
+
+def _amv_reversal_text(ticker, status, day):
+    return f"{ticker} {status}" + (f" ({day:%d %b})" if day else "")
 
 
 def _amv_types_text(mt):
@@ -29760,6 +29932,7 @@ def _amv_types_text(mt):
         out.append(f"  - {name[k]} ({grp}): score {r['score']}/100, rule [{r['rule']}] {'MET' if r['met'] else 'no data' if r['met'] is None else 'not met'}, "
                    f"{r['yes']} of {r['of']} other readings agree; for: {', '.join(t for t, x in r['checks'] if x) or 'none'}; "
                    f"against: {', '.join(t for t, x in r['checks'] if x is False) or 'none'}. Use: {mean}")
+    out.append("Parabolic short index confirmation: " + "; ".join(_amv_reversal_text(*r) for r in mt["index_reversals"]))
     return out
 
 
@@ -29772,6 +29945,11 @@ def _amv_types_html(mt):
         lit = k == mt["main"] or k in mt["on"]
         chk = " · ".join(f"<span style='color:{'#00e676' if x else '#FF6B6B' if x is False else '#666'};'>{'✓' if x else '✗' if x is False else '–'}</span> "
                          f"{_amv_esc(t)}" for t, x in r["checks"])
+        if k == "ps":
+            for ticker, status, day in mt["index_reversals"]:
+                color = "#FF6B6B" if status.startswith("Reversal confirmed") else "#FFD54F" if status.startswith("Extended") else "#aaa"
+                chk += f"<br><span style='color:{color};'>{_amv_esc(_amv_reversal_text(ticker, status, day))}</span>"
+            chk += "<br>Confirmation requires prior-session stretch and a completed close below the open and prior close."
         h += (f"<tr style='background:{'#10301c' if k == mt['main'] else '#2b2508' if lit else 'transparent'};color:{'#fff' if lit else '#999'};'>"
               f"<td style='{td}white-space:nowrap;font-weight:{'bold' if lit else 'normal'};'>{nm}{' ◀ now' if k == mt['main'] else ' ◀ also' if lit else ''}</td>"
               f"<td style='{td}font-weight:bold;'>{r['score']}</td>"
@@ -29807,6 +29985,7 @@ def _amv_more(mt):
     add(lambda: f"Volatility: VIX {mt['vix'][0]:.1f}, 1-year percentile {mt['vix'][1]:.0f}, S&P 500 20-day realised volatility {mt['vix'][2]:.1f}"
                 + (f", VIX / VIX3M {mt['vix'][3]:.2f}" if mt["vix"][3] else ""))
     add(lambda: f"Index RSI(2) {mt['rsi2']:.0f}; choppy box {'ON' if (_amv_g('_mkt_chop') or {}).get('on') else 'off'}; washout signs {(_amv_g('_mkt_os') or {}).get('score')} of 4")
+    add(lambda: f"SPY/QQQ extension for exposure review: {mt['index_extension']}")
     add(lambda: f"Pullback quality: {_amv_g('_hp_regime')}" if _amv_g("_hp_regime") else None)
     add(lambda: f"Leveraged ETF heat gauge: mood {_amv_g('_lh_mood')}, activity {_amv_g('_lh_heat')}" if _amv_g("_lh_mood") else None)
     add(lambda: (lambda sc: f"Stage counts: stage 2 {sc.get(2)}, stage 4 {sc.get(4)}")(_amv_g("stage_counts")))
@@ -29830,6 +30009,7 @@ HOW TO READ IT
 - Connect the readings instead of listing them: index trend -> breadth and new highs / lows -> leaders and groups -> which strategies find tickers -> volatility -> risk.
 - A strategy with many tickers in a market type that does not suit it is a trap, not an opportunity; say so when it happens.
 - The number of tickers per strategy shows where the setups are; Breakout Health and pullback quality show whether they work.
+- Discuss SPY/QQQ stretch in Tactical Takeaway when an index reaches its displayed 50 SMA or 21 EMA threshold or has a confirmed reversal after stretch. Cite which readings crossed if supplied. Frame extension by itself as a reason to review exposure or trim extended longs. For SPY or QQQ, discuss a possible climax short only if that index is marked Reversal confirmed. Do not infer a peak or reversal from extension alone.
 
 Respond with EXACTLY these 13 lines, each starting with the bolded label below followed by a colon, then the content on the SAME line. No extra bullets, headers or commentary. Do not rename or reorder the labels.
 
