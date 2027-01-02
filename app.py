@@ -1394,8 +1394,8 @@ if lime_perf_rows:
 
     headers_html = (
         col_header(X0_1d, f"DAILY ({sgt_now_str})") +
-        col_header(X0_1w, "1 WEEK (Developing)") +
-        col_header(X0_1m, "1 MONTH (Leading Theme)")
+        col_header(X0_1w, "1 WEEK (<tspan fill='#00e676'>Developing</tspan>)") +
+        col_header(X0_1m, "1 MONTH (<tspan fill='#00e676'>Leading Theme</tspan>)")
     )
 
     def row_y(i):
@@ -1997,8 +1997,8 @@ if ark_perf_rows:
 
     ark_headers_html = (
         ark_col_header(ARK_X0_1d, f"DAILY ({ark_sgt_now_str})") +
-        ark_col_header(ARK_X0_1w, "1 WEEK (Developing)") +
-        ark_col_header(ARK_X0_1m, "1 MONTH (Leading Theme)")
+        ark_col_header(ARK_X0_1w, "1 WEEK (<tspan fill='#00e676'>Developing</tspan>)") +
+        ark_col_header(ARK_X0_1m, "1 MONTH (<tspan fill='#00e676'>Leading Theme</tspan>)")
     )
 
     def ark_row_y(i):
@@ -21223,7 +21223,7 @@ try:
 
     _re_col = "#00e676" if _re_on else "#FF6B6B"
     st.markdown(
-        f"<h4>🎚️ Risk Mode <span style='color:{_re_col};font-weight:bold;'>({_re_score}/8 · "
+        f"<h4>🎚️ Risk Boost <span style='color:{_re_col};font-weight:bold;'>({_re_score}/8 · "
         f"{'0.5% ALLOWED' if _re_on else '0.25%'})</span> "
         f"<span style='color:#888;font-size:12px;'>(ON at {RISK_ENV_ON_SCORE}+ of 8, stays ON until {RISK_ENV_OFF_SCORE} or fewer · "
         f"previous day: {_re_prev or 'none'} · risk_env.txt {_re_date},{_re_value})</span></h4>",
@@ -28958,8 +28958,9 @@ with _rsi2_slot:                       # shown above Breakup of Character (1 Jan
             raise ValueError(f"only {len(_spyrsi)} days of SPY RSI")
         _spyrsi_pct = float((_spyrsi < 50).mean() * 100)
         _spyrsi_c = "#00e676" if _spyrsi_pct > 50 else "#FF6B6B"
+        _spyrsi_latest_c = "#00e676" if _spyrsi.iloc[-1] < 50 else "#FF6B6B"
         st.markdown("---")
-        st.markdown(f"#### SPY RSI(2) · {_spyrsi.iloc[-1]:.1f} "
+        st.markdown(f"#### SPY RSI(2) · <span style='color:{_spyrsi_latest_c};'>{_spyrsi.iloc[-1]:.1f}</span> "
                     f"<span style='color:{_spyrsi_c};'>({_spyrsi_pct:.0f}% below 50)</span> "
                     "<span style='color:#888;font-size:12px;font-weight:normal;'>last 60 trading days</span>",
                     unsafe_allow_html=True)
@@ -29860,16 +29861,16 @@ with _amv_slot:                        # shown above CurSir — Sector Rotation 
             _amv_mt = _amv_market_types()
             _amv_nm = {k: nm for k, nm, _g, _m in _AMV_TYPES}
             _amv_r = _amv_mt["rows"][_amv_mt["main"]]
-            st.markdown(f"<div style='font-size:1.25rem;font-weight:700;margin:4px 0;'>Market type now: {_amv_nm[_amv_mt['main']]}"
-                        + (" &nbsp;+&nbsp; " + " &nbsp;+&nbsp; ".join(_amv_nm[k] for k in _amv_mt["on"]) if _amv_mt["on"] else "")
-                        + f"</div><div style='color:#aaa;font-size:13px;margin-bottom:8px;'>{_amv_esc(_amv_mt['px'])}. "
-                        + f"{_amv_r['yes']} of {_amv_r['of']} other readings on this page agree"
-                        + ("." if not _amv_r["of"] or _amv_r["yes"] * 2 >= _amv_r["of"] else ": weak backing, the market may be changing.") + "</div>", unsafe_allow_html=True)
+            # st.markdown(f"<div style='font-size:1.25rem;font-weight:700;margin:4px 0;'>Market type now: {_amv_nm[_amv_mt['main']]}"
+            #             + (" &nbsp;+&nbsp; " + " &nbsp;+&nbsp; ".join(_amv_nm[k] for k in _amv_mt["on"]) if _amv_mt["on"] else "")
+            #             + f"</div><div style='color:#aaa;font-size:13px;margin-bottom:8px;'>{_amv_esc(_amv_mt['px'])}. "
+            #             + f"{_amv_r['yes']} of {_amv_r['of']} other readings on this page agree"
+            #             + ("." if not _amv_r["of"] or _amv_r["yes"] * 2 >= _amv_r["of"] else ": weak backing, the market may be changing.") + "</div>", unsafe_allow_html=True)
             st.markdown(_amv_types_html(_amv_mt), unsafe_allow_html=True)
-            st.caption("Fixed rules, no AI. The trend type (first five) comes from S&P 500 closes, always exactly one; the last five can be lit at the same time. "
-                       "Score = 50 points when the rule is met + up to 50 for the share of the page's other readings that agree. 2007-2026, S&P 500 over the next "
-                       "20 sessions: uptrend +0.4%, pullback +1.1%, choppy +0.7%, bigger correction +1.7% with deeper dips on the way, downtrend +0.5% with the "
-                       "deepest dips; all days +0.75%.")
+            # st.caption("Fixed rules, no AI. The trend type (first five) comes from S&P 500 closes, always exactly one; the last five can be lit at the same time. "
+            #            "Score = 50 points when the rule is met + up to 50 for the share of the page's other readings that agree. 2007-2026, S&P 500 over the next "
+            #            "20 sessions: uptrend +0.4%, pullback +1.1%, choppy +0.7%, bigger correction +1.7% with deeper dips on the way, downtrend +0.5% with the "
+            #            "deepest dips; all days +0.75%.")
             _amv_today = _amv_types_text(_amv_mt) + _amv_today + _amv_more(_amv_mt)
             _amv_sig_parts += [_amv_mt["main"], ",".join(_amv_mt["on"])]
         except Exception as _amv_te:
