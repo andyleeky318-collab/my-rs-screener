@@ -2173,7 +2173,7 @@ if breadth_total > 0:
     if new_high_tickers:
         nh_html = (
             "<div style='display:flex;flex-wrap:wrap;gap:6px;"
-            "padding:12px 4px;'>"
+            "padding:2px 4px;'>"
         )
         for sym in sorted(new_high_tickers):
             if sym in LIME_STOCKS1:
@@ -2200,7 +2200,7 @@ if breadth_total > 0:
     if new_low_tickers:
         nl_html = (
             "<div style='display:flex;flex-wrap:wrap;gap:6px;"
-            "padding:12px 4px;'>"
+            "padding:2px 4px;'>"
         )
         for sym in sorted(new_low_tickers):
             if sym in LIME_STOCKS1:
@@ -6849,8 +6849,8 @@ def _nht_render():
     themes_h, themes_l = _nht_themes(highs), _nht_themes(lows)
     if themes_h and themes_h[0][2]:
         n, f, size = themes_h[0]
-        st.markdown(f"<div style='font-size:14px;margin-bottom:6px;'>Leading today: <b>{_nht_html.escape(n)}</b> makes up "
-                    f"<b>{len(f) / nh * 100:.0f}%</b> of the new highs ({len(f)} of {nh}).</div>", unsafe_allow_html=True)
+        # st.markdown(f"<div style='font-size:14px;margin-bottom:6px;'>Leading today: <b>{_nht_html.escape(n)}</b> makes up "
+        #             f"<b>{len(f) / nh * 100:.0f}%</b> of the new highs ({len(f)} of {nh}).</div>", unsafe_allow_html=True)
     st.markdown(
         f"<div style='display:flex;justify-content:space-between;align-items:center;height:30px;border-radius:7px;padding:0 12px;"
         f"color:#fff;font-weight:700;font-size:13px;margin-bottom:10px;"
@@ -6859,18 +6859,20 @@ def _nht_render():
     left, right = st.columns(2, gap="large")
     left.markdown(_nht_side_html("Leading themes", highs, themes_h, NHT_HIGH, True), unsafe_allow_html=True)
     right.markdown(_nht_side_html("Lagging themes", lows, themes_l, NHT_LOW, False), unsafe_allow_html=True)
-    st.caption(
-        f"{checked:,} stocks checked, prices to {newest:%d %b %Y}: the main list plus every other stock in your industry groups, so the counts "
-        f"differ from the bar at the top (main list only, funds included). Same rule: close at or above the prior 52-week high, or at or below the prior "
-        f"52-week low, with the usual price and volume filter. Funds are left out. % after a ticker = move today; % on a group = its share of all "
-        f"new highs or lows. A stock can be in more than one group, so the shares can add up to more than 100%. "
-        + (f"⚠️ Prices missing on this run, so some stocks are not checked: {', '.join(no_prices)}. " if no_prices else "")
-        + f"This section took {time.perf_counter() - t0:.1f} s.")
+    # st.caption(
+    #     f"{checked:,} stocks checked, prices to {newest:%d %b %Y}: the main list plus every other stock in your industry groups, so the counts "
+    #     f"differ from the bar at the top (main list only, funds included). Same rule: close at or above the prior 52-week high, or at or below the prior "
+    #     f"52-week low, with the usual price and volume filter. Funds are left out. % after a ticker = move today; % on a group = its share of all "
+    #     f"new highs or lows. A stock can be in more than one group, so the shares can add up to more than 100%. "
+    #     + (f"⚠️ Prices missing on this run, so some stocks are not checked: {', '.join(no_prices)}. " if no_prices else "")
+    #     + f"This section took {time.perf_counter() - t0:.1f} s.")
 
 
 st.markdown("---")
-st.markdown("#### 🏔️ New Highs / New Lows by Theme <span style='color:#888;font-size:12px;'>today's 52-week highs and lows, "
-            "grouped by industry group</span>", unsafe_allow_html=True)
+# st.markdown("#### 🏔️ New Highs / New Lows by Theme <span style='color:#888;font-size:12px;'>today's 52-week highs and lows, "
+#             "grouped by industry group</span>", unsafe_allow_html=True)
+st.markdown("#### 🏔️ New Highs / New Lows by Theme")
+
 try:
     _nht_render()
 except Exception as _nht_e:
@@ -7919,12 +7921,12 @@ _rsleader_avg_str = (
 render_section_header_with_copy(
     lambda: st.markdown(
         f"#### 🏆 RS Leader = Long Term ({len(leader_list)}{_rsleader_avg_str}) "
-        f"<span style='color:#888; font-size:12px;'>(Be vigilant of the strikethrough)</span>",
+        f"<span style='color:#888; font-size:12px;'>(Be vigilant of the strikethrough ; Blue Dot = Short term)</span>",
         unsafe_allow_html=True,
     ),
     leader_list
 )
-st.markdown(f"#### 🔵 Blue Dot = Short term ({len([s for s in leader_rs_nh_matches if s != 'SPY'])})")
+#st.markdown(f"#### 🔵 Blue Dot = Short term ({len([s for s in leader_rs_nh_matches if s != 'SPY'])})")
 
 if leader_list or leader_yest:
 
@@ -9145,7 +9147,7 @@ render_section_header_with_copy(
         "<span style='color:#888; font-size:12px; font-weight:normal;'>"
         "(<span style='color:#FF4B4B;'>Red glow</span> = Top 20 industry, "
         "<span style='color:#00FF00;'>Lime glow</span> = also in Value Trap, "
-        "red border if also Top 20 industry)</span></h4>",
+        "<span style='color:#FF4B4B;'>red border</span> if also Top 20 industry)</span></h4>",
         unsafe_allow_html=True,
     ),
     bottom_hunt_list
@@ -31061,10 +31063,10 @@ def _grpc_render(group, label, key):
     first = {t: closes[t].first_valid_index() for t in members}
     late = [f"{t} {d.strftime('%d %b %Y')}" for t, d in first.items() if d > comp.index[0] + pd.Timedelta(days=10)]
     left_out = [t for t in tickers if t not in members]
-    st.caption(f"Index, start of the 2-year data = 100. {int(n.iloc[-1])} of {len(members)} members have a bar on the last day."
-               + (f" Joined later, when their prices start: {', '.join(late)}." if late else "")
-               + (f" Left out (funds, or no prices): {', '.join(left_out)}." if left_out else "")
-               + " Highs and lows of the members are averaged, so the wicks are slightly longer than those of a real basket.")
+    # st.caption(f"Index, start of the 2-year data = 100. {int(n.iloc[-1])} of {len(members)} members have a bar on the last day."
+    #            + (f" Joined later, when their prices start: {', '.join(late)}." if late else "")
+    #            + (f" Left out (funds, or no prices): {', '.join(left_out)}." if left_out else "")
+    #            + " Highs and lows of the members are averaged, so the wicks are slightly longer than those of a real basket.")
 
 
 with _grpc_slot:                       # shown above the Weekly vs Monthly RS quadrant (1 Jan 2027), not here
@@ -31786,7 +31788,7 @@ with _tml_slot:                        # shown above PPP = Opportunity (1 Jan 20
         _tml_groups = _tml_top_groups()
         _ns4_header("🥇 TML Alert (TV 1230)", [r["ticker"] for r in _tml_rows],
                     f"Leader or TML with RS 90+, $20+, $50M+ volume, ADR 2.95-8.05%, above 50 & 200 SMA · red glow = group in the top {TML_TOP_GROUPS} "
-                    f"of either industry RS table ({sum(r['ticker'] in _tml_groups for r in _tml_rows)}) · A to Z")
+                    f"of either industry RS table ({sum(r['ticker'] in _tml_groups for r in _tml_rows)})")
         if _tml_rows:
             st.markdown('<div style="line-height:2.3;">' + "".join(
                 f'<div class="ticker-badge" style="margin:2px 6px;{TML_GLOW if r["ticker"] in _tml_groups else ""}" title="'
