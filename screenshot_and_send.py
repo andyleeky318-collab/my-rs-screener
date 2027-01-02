@@ -195,7 +195,7 @@ SECTION_KEYWORDS = [
     "Quant Sentiment",
     #"Setup Quality",
     "Tickers named on X",
-    "Ticker mentions per day", #TBR
+    #"Ticker mentions per day", #TBR
     "Upcoming Earnings",
     "Relative Rotation Graph",
     "Sector Strength Heatmap",

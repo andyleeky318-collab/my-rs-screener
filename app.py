@@ -9446,7 +9446,7 @@ render_section_header_with_copy(
         f"""
         <h4>
             📐 Downtrend Line Breakout = Pure technical <span style="color:{'#FF6B6B' if len(downtrend_today) == 0 else 'inherit'}; font-weight:bold;">({len(downtrend_today)})</span>
-            <span style="color:#888; font-size:12px; font-weight:normal;">(Star = High Volume, Green glow = PPP breakout)</span>
+            <span style="color:#888; font-size:12px; font-weight:normal;">(Star = High Volume, <span style="color:#00FF00;">Green glow</span> = PPP breakout)</span>
         </h4>
         """,
         unsafe_allow_html=True,
@@ -10366,11 +10366,11 @@ try:
         st.markdown("".join(setup_badge(s, extra_suffix=f"{kd} {e:.1f}") for s, kd, e in _ns4_bh), unsafe_allow_html=True)
     else:
         st.info("None")
-    st.caption(
-        "RS rating = percentile of KNOWN_STOCKS (TradingView uses its own seed data), so the RS 90 minimum and strucCond3 can "
-        "differ from the chart for borderline stocks. Gap Hold also lists gaps that held; the TradingView alert fires on recovered ones only. It needs yesterday to be D+5 of the gap; Gap PEG / Gap Hold also need "
-        "today's high above the first 5-minute bar's high."
-    )
+    # st.caption(
+    #     "RS rating = percentile of KNOWN_STOCKS (TradingView uses its own seed data), so the RS 90 minimum and strucCond3 can "
+    #     "differ from the chart for borderline stocks. Gap Hold also lists gaps that held; the TradingView alert fires on recovered ones only. It needs yesterday to be D+5 of the gap; Gap PEG / Gap Hold also need "
+    #     "today's high above the first 5-minute bar's high."
+    # )
 except Exception as _ns4_e:
     st.warning(f"KY v1 New Strategies unavailable right now: {_ns4_e}")
 
@@ -11936,7 +11936,7 @@ value_trap_count_color = _title_count_color(len(vt_list), value_trap_hist, "Valu
 render_section_header_with_copy(
     lambda: st.markdown(
         f"<h4>⚠️ Value Trap = MAG7 & MOAT <span style='color:{value_trap_count_color}; font-weight:bold;'>({len(vt_list)})</span> "
-        f"<span style='color:#888; font-size:12px; font-weight:normal;'>[Green border = Stopped Bleeding , Purple = Strong Moat , Red glow = Top 20 industry]</span></h4>",
+        f"<span style='color:#888; font-size:12px; font-weight:normal;'>[<span style='color:#00FF00;'>Lime glow</span> = Stopped Bleeding , Purple = Strong Moat , <span style='color:#FF4B4B;'>Red glow</span> = Top 20 industry]</span></h4>",
         unsafe_allow_html=True
     ),
     vt_list
@@ -19761,7 +19761,7 @@ st.markdown(
     """
     <h4>
         🧮 Accumulation Rating
-        <span style="color:#888; font-size:12px;">(Gold glow style = Accumulation A+)</span>
+        <span style="color:#888; font-size:12px;">(<span style="color:#FFD700;">Gold glow</span> = Accumulation A+)</span>
     </h4>
     """,
     unsafe_allow_html=True
@@ -20888,11 +20888,11 @@ try:
     _corr_dd = (_corr_spx.iloc[-1] / _corr_spx.max() - 1) * 100
     _corr_clr = lambda v: "#FF6B6B" if v >= _CORR_HEDGE else ("#FFD54F" if v >= _CORR_WATCH else "#00e676")
     _corr_word = ("CONSIDER A HEDGE" if _corr_score >= _CORR_HEDGE else "WATCH" if _corr_score >= _CORR_WATCH else "CALM")
+    _corr_missing_html = (f"<span style='color:#888;font-size:12px;'>{_corr_nodata} signal(s) without data, counted as off</span>"
+                          if _corr_nodata else "")
     st.markdown("---")
     st.markdown(f"#### 🪂 Correction Tracker <span style='color:{_corr_clr(_corr_score)};'>({_corr_score} of {len(_corr_rows)} · {_corr_word})</span> "
-                f"<span style='color:#888;font-size:12px;'>daily bar of {_corr_spx.index[-1].strftime('%d %b %Y')} · S&P 500 "
-                f"{abs(_corr_dd):.1f}% below its 2-year high"
-                f"{f' · {_corr_nodata} signal(s) without data, counted as off' if _corr_nodata else ''}</span>", unsafe_allow_html=True)
+                f"{_corr_missing_html}", unsafe_allow_html=True)
     _corr_td = "padding:5px 10px;border-bottom:1px solid #333;font-size:13px;"
     _corr_html = ("<table style='width:100%;border-collapse:collapse;'><thead><tr style='background:#1e1e1e;color:#ccc;'>"
                   + "".join(f"<th style='{_corr_td}text-align:left;'>{h}</th>" for h in
@@ -21227,8 +21227,8 @@ try:
     st.markdown(
         f"<h4>🎚️ Risk Boost <span style='color:{_re_col};font-weight:bold;'>({_re_score}/8 · "
         f"{'0.5% ALLOWED' if _re_on else '0.25%'})</span> "
-        f"<span style='color:#888;font-size:12px;'>(ON at {RISK_ENV_ON_SCORE}+ of 8, stays ON until {RISK_ENV_OFF_SCORE} or fewer · "
-        f"previous day: {_re_prev or 'none'} · risk_env.txt {_re_date},{_re_value})</span></h4>",
+        f"<span style='color:#888;font-size:12px;'>(ON at {RISK_ENV_ON_SCORE}+ of 8, stays ON until {RISK_ENV_OFF_SCORE} or fewer "
+        f"· risk_env.txt {_re_date},{_re_value})</span></h4>",
         unsafe_allow_html=True,
     )
     _cell = "padding:5px 10px;border-bottom:1px solid #333;font-size:13px;"
@@ -21381,10 +21381,10 @@ try:
             break
         _kqo_days += 1
     st.markdown("---")
-    st.markdown("#### KQ condition odds (QQQ) "
-                f"<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
-                f"{pd.Timestamp(_kqo_s.index[-1]).strftime('%d %b %Y')} · from every run of the Nasdaq-100, 1985-2026</span>",
-                unsafe_allow_html=True)
+    st.markdown("#### KQ condition odds (QQQ) ")
+                # f"<span style='color:#888;font-size:12px;font-weight:normal;'>daily bar of "
+                # f"{pd.Timestamp(_kqo_s.index[-1]).strftime('%d %b %Y')} · from every run of the Nasdaq-100, 1985-2026</span>",
+                # unsafe_allow_html=True)
     _kqo_col = {"cond1": "#00e676", "cond2": "#FFB74D", "cond3": "#FF5252"}[_kqo_cond]
     if _kqo_cond == "cond2":
         st.markdown(f"<span style='color:{_kqo_col};font-weight:bold;'>cond2 · day {_kqo_days}</span> — a transition, "
@@ -25853,7 +25853,7 @@ def _secular_bb_high_low_pcts(ticker_dfs, tickers, ref_date):
 
 st.markdown("---")
 st.markdown(
-    f"### Secular Bull Bear <span style='color:#888; font-size:12px;'>({SECULAR_BB_REF_DATE.strftime('%d %b %Y')}, subject to change)</span>",
+    f"### Secular Bull Bear <span style='color:#888; font-size:12px;'>({SECULAR_BB_REF_DATE.strftime('%d %b %Y')}, date subject to change)</span>",
     unsafe_allow_html=True
 )
 try:
@@ -26745,10 +26745,10 @@ st.markdown("---")
 st.markdown(
     "#### 🌡️ Leveraged ETF Heat Gauge "
     "<span style='font-size:12px;font-weight:normal;color:#888;'>"
-    "(daily $ volume of the Leveraged ETF Bull / Bear Table tickers · "
     "high bear share = anxiety, low bear share = euphoria)</span>",
     unsafe_allow_html=True,
 )
+#    "(daily $ volume of the Leveraged ETF Bull / Bear Table tickers · "
 try:
     _lh_sides = tuple(sorted(
         (t, "bear" if t in LEV_HEAT_FEAR_TICKERS
@@ -27621,7 +27621,7 @@ try:
     st.markdown(
         "<h4>📊 Stage Distribution History "
         "<span style='color:#888; font-size:12px; font-weight:normal;'>"
-        "(last 60 sessions)</span></h4>",
+        "</span></h4>",
         unsafe_allow_html=True,
     )
     _sdh = timed(
@@ -28483,7 +28483,7 @@ def _tsf_atr_ext(d, ma_len=50, atr_len=14):
 
 st.markdown("---")
 st.markdown("#### 🌡️ SetupFactory - Breadth Tiers & Risk-On Ratios "
-            "<span style='color:#888;font-size:12px;'>(KNOWN_STOCKS universe · ideas from The Setup Factory)</span>",
+            "<span style='color:#888;font-size:12px;'>(KNOWN_STOCKS universe)</span>",
             unsafe_allow_html=True)
 
 # ---- breadth tiers -----------------------------------------------------------------
@@ -28770,7 +28770,7 @@ def _tsf_disp_corr(_ticker_dfs, data_key, win=21):
 
 st.markdown("---")
 st.markdown("#### 🧮 SetupFactory - Regime Score, Dispersion & Titanic Warning "
-            "<span style='color:#888;font-size:12px;'>(ideas from The Setup Factory · reconstruction, not backtested)</span>",
+            "<span style='color:#888;font-size:12px;'>(reconstruction, not backtested)</span>",
             unsafe_allow_html=True)
 
 # ---- regime score -------------------------------------------------------------------
@@ -28964,7 +28964,7 @@ with _rsi2_slot:                       # shown above Breakup of Character (1 Jan
         st.markdown("---")
         st.markdown(f"#### SPY RSI(2) · <span style='color:{_spyrsi_latest_c};'>{_spyrsi.iloc[-1]:.1f}</span> "
                     f"<span style='color:{_spyrsi_c};'>({_spyrsi_pct:.0f}% below 50)</span> "
-                    "<span style='color:#888;font-size:12px;font-weight:normal;'>last 60 trading days</span>",
+                    "<span style='color:#888;font-size:12px;font-weight:normal;'></span>",
                     unsafe_allow_html=True)
         _spyrsi_fig = go.Figure(go.Scatter(x=_spyrsi.index, y=_spyrsi, name="RSI(2)",
                                            line=dict(color="#378ADD", width=1.6)))
@@ -29388,9 +29388,9 @@ with _rsi2_slot:                       # shown above Breakup of Character, below
                 st.markdown(_samr_badges([(s, f"since {pd.Timestamp(d).strftime('%d %b')} · {(cl / en - 1) * 100:+.1f}%")
                                           for s, d, en, cl in _dip_holds],
                                          "#90A4AE", "#1e2a30", "#CFD8DC"), unsafe_allow_html=True)
-        st.caption("Index-level test (SPY 2018-2026): 68 % winners, about +0.5 % per trade, in the market about 1 day in 8. "
-                   "Positions here are this list's own paper trades (bought at the open after the setup), not your account. "
-                   "Prices are not dividend-adjusted, as on TradingView.")
+        # st.caption("Index-level test (SPY 2018-2026): 68 % winners, about +0.5 % per trade, in the market about 1 day in 8. "
+        #            "Positions here are this list's own paper trades (bought at the open after the setup), not your account. "
+        #            "Prices are not dividend-adjusted, as on TradingView.")
     except Exception as _dip_e:
         st.warning(f"RSI(2) dip list unavailable right now: {_dip_e}")
 
@@ -29855,9 +29855,9 @@ Be direct, quote numbers, no fluff. Each line's content 1-2 sentences max.
 with _amv_slot:                        # shown above CurSir — Sector Rotation (1 Jan 2027), not here
     try:
         st.markdown("---")
-        st.markdown("#### 🧠 AI Market Verdict — Today + Week-over-Week "
-                    "<span style='color:#888;font-size:12px;'>(reads this page's signals and the GitHub history files; "
-                    "where they agree, where they conflict, what changed)</span>", unsafe_allow_html=True)
+        st.markdown("#### 🧠 AI Market Verdict — Today + Week-over-Week ")
+                    # "<span style='color:#888;font-size:12px;'>(reads this page's signals and the GitHub history files; "
+                    # "where they agree, where they conflict, what changed)</span>", unsafe_allow_html=True)
         _amv_today, _amv_hist, _amv_sig_parts = _amv_snapshot()
         try:
             _amv_mt = _amv_market_types()
@@ -29900,8 +29900,8 @@ with _amv_slot:                        # shown above CurSir — Sector Rotation 
             render_ai_points_table(st.session_state["ai_market_verdict_result"])
         with st.expander("Data sent to the AI"):
             st.text("TODAY:\n" + _amv_today_txt + "\n\nCHANGE OVER TIME:\n" + _amv_hist_txt)
-        st.caption("AI summary of this page's readings, not a new signal: check it against the sections it quotes. "
-                   "Re-runs once per trading day, or when the market type, Lazy Exposure verdict, Risk Mode score or regime changes.")
+        # st.caption("AI summary of this page's readings, not a new signal: check it against the sections it quotes. "
+        #            "Re-runs once per trading day, or when the market type, Lazy Exposure verdict, Risk Mode score or regime changes.")
     except Exception as _amv_e:
         st.warning(f"AI Market Verdict unavailable right now: {_amv_e}")
 
@@ -30977,15 +30977,15 @@ def _ivx_render():
 with _ivx_slot:                        # shown above Calm in Turbulence (1 Jan 2027), not here
     st.markdown("---")
     st.markdown('#### 🌋 Extreme-IV Option-Selling Screener <span style="color:#888; font-size:12px;">'
-                '(stocks only · IV Rank / IV Percentile / HV, moomoo formulas)</span>', unsafe_allow_html=True)
-    st.markdown(
-        "<div style='background:#2a1212;border:2px solid #4a1f1f;border-radius:8px;padding:8px 12px;font-size:12px;"
-        "color:#ccc;line-height:1.5;margin-bottom:8px;'><b style='color:#ff5252;'>Screener only, not financial advice.</b> "
-        "Selling options collects a small, capped premium against a large loss: a naked short put can lose almost the "
-        "whole strike value if the stock collapses, and a naked short call (or strangle) has <b>unlimited</b> risk. "
-        "Extreme IV often comes with real news (guidance, lawsuits, M&amp;A, FDA, a crash still under way); IV can stay "
-        "high or go higher, and stocks gap through strikes. Brokers require margin approval for naked options, and "
-        "early assignment is possible. Size small or use defined-risk spreads.</div>", unsafe_allow_html=True)
+                '(IV Rank / IV Percentile / HV, moomoo formulas)</span>', unsafe_allow_html=True)
+    # st.markdown(
+    #     "<div style='background:#2a1212;border:2px solid #4a1f1f;border-radius:8px;padding:8px 12px;font-size:12px;"
+    #     "color:#ccc;line-height:1.5;margin-bottom:8px;'><b style='color:#ff5252;'>Screener only, not financial advice.</b> "
+    #     "Selling options collects a small, capped premium against a large loss: a naked short put can lose almost the "
+    #     "whole strike value if the stock collapses, and a naked short call (or strangle) has <b>unlimited</b> risk. "
+    #     "Extreme IV often comes with real news (guidance, lawsuits, M&amp;A, FDA, a crash still under way); IV can stay "
+    #     "high or go higher, and stocks gap through strikes. Brokers require margin approval for naked options, and "
+    #     "early assignment is possible. Size small or use defined-risk spreads.</div>", unsafe_allow_html=True)
     try:
         timed("ivx_extreme_iv_screener", _ivx_render)
     except Exception as _ivx_e:
@@ -31676,7 +31676,7 @@ def _xtk_render():
 with _xtk_slot:                        # shown above Upcoming Earnings (1 Jan 2027), not here
     st.markdown("---")
     st.markdown(f"#### 🐦 Tickers named on X <span style='color:#888;font-size:12px;'>by at least {XTK_MIN_PEOPLE} of {len(XTK_ACCOUNTS)} "
-                f"followed traders in the last {XTK_WINDOW} days · FxTwitter API</span>", unsafe_allow_html=True)
+                f"followed traders in the last {XTK_WINDOW} days</span>", unsafe_allow_html=True)
     try:
         _XTK_TOP = {_XTK_ALIAS.get(t, t).replace("-", "."): g for t, g in _tml_top_groups().items()}
         _xtk_start(_xtk_state(), _ivx_repo_cfg())
@@ -31787,7 +31787,7 @@ with _tml_slot:                        # shown above PPP = Opportunity (1 Jan 20
         _tml_rows = timed("compute_tml_alert", compute_tml_alert, _tml_known, _tml_key, _tml_levels, ticker_dfs_shared, benchmark_df_shared)
         _tml_groups = _tml_top_groups()
         _ns4_header("🥇 TML Alert (TV 1230)", [r["ticker"] for r in _tml_rows],
-                    f"Leader or TML with RS 90+, $20+, $50M+ volume, ADR 2.95-8.05%, above 50 & 200 SMA · red glow = group in the top {TML_TOP_GROUPS} "
+                    f"Leader or TML with RS 90+, $20+, $50M+ volume, ADR 2.95-8.05%, above 50 & 200 SMA · <span style='color:#FF4B4B;'>red glow</span> = group in the top {TML_TOP_GROUPS} "
                     f"of either industry RS table ({sum(r['ticker'] in _tml_groups for r in _tml_rows)})")
         if _tml_rows:
             st.markdown('<div style="line-height:2.3;">' + "".join(
